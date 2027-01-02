@@ -1,9 +1,12 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +17,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -140,6 +144,17 @@ int APS5_VABI UnexpectedPosixAlign_nid_no_patch(void**, std::size_t, std::size_t
 }
 
 template <typename Function>
+bool Faults(Function function, std::string_view name) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        return message.starts_with(name) && message.find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+template <typename Function>
 bool Throws(Function function) {
     try {
         function();
@@ -148,6 +163,28 @@ bool Throws(Function function) {
     }
     return false;
 }
+
+struct TempDirectory {
+    std::filesystem::path path;
+
+    explicit TempDirectory(std::string_view prefix) {
+        static std::atomic<std::uint64_t> next{0};
+        const auto base = std::filesystem::temp_directory_path();
+        for (;;) {
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            const auto suffix = std::to_string(stamp) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed));
+            path = base / (std::string(prefix) + "-" + suffix);
+            std::error_code error;
+            if (std::filesystem::create_directory(path, error)) return;
+            Require(!error || error == std::errc::file_exists);
+        }
+    }
+
+    ~TempDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
 
 std::string WriteFile(const std::string& path, const std::string& contents) {
     FileStream* stream = fopen_nid_postfix(path.c_str(), "wb");
@@ -181,6 +218,17 @@ const LibreSslX509Object* StoredObject(const LibreSslX509Store* store, int index
     const auto* stack = static_cast<const LibreSslStack*>(store->objects);
     Require(stack != nullptr && index < stack->num && stack->data != nullptr);
     return reinterpret_cast<const LibreSslX509Object*>(stack->data[index]);
+}
+
+void CheckDecodedCertificateRelease(const unsigned char* der, std::int64_t length) {
+    const unsigned char* input = der;
+    LibreSslX509* certificate = d2i_X509_nid_postfix(nullptr, &input, length);
+    Require(certificate != nullptr && input == der + length);
+    auto* key = X509_get_pubkey_nid_disambig1_nid_postfix(reinterpret_cast<const LibreSsl3Certificate*>(certificate));
+    Require(key != nullptr && key->references == 2);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+    Require(key->references == 1);
+    X509_free_nid_disambig1_nid_postfix(certificate);
 }
 
 void TestFileBundle() {
@@ -218,9 +266,10 @@ void TestFileBundle() {
         for (std::size_t byte = 0; byte < sizeof(derDigest); ++byte)
             std::snprintf(text + byte * 2, 3, "%02x", derDigest[byte]);
         Require(std::string(text) == expected);
+        CheckDecodedCertificateRelease(der, 748);
         free_nid_postfix(der);
     }
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -233,7 +282,7 @@ void TestDuplicateCertificate() {
     Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == 1);
     Require(ObjectCount(store) == 1);
     Require(LookupCount(store) == 1);
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -243,7 +292,8 @@ void TestNullArguments() {
     Require(X509_STORE_load_locations_nid_postfix(store, nullptr, nullptr) == 0);
     Require(LookupCount(store) == 0);
     X509_STORE_free_nid_postfix(store);
-    Require(Throws([] { X509_STORE_load_locations_nid_postfix(nullptr, "missing.pem", nullptr); }));
+    Require(Faults([] { X509_STORE_load_locations_nid_postfix(nullptr, "missing.pem", nullptr); }, "X509_STORE_load_locations_nid_postfix"));
+    Require(Faults([] { X509_STORE_load_locations_nid_postfix(nullptr, nullptr, "missing"); }, "X509_STORE_load_locations_nid_postfix"));
 }
 
 void TestMissingFile() {
@@ -284,6 +334,117 @@ MIIB
     Require(remove_nid_postfix(notACertificate.c_str()) == 0);
 }
 
+constexpr const char* RevocationList = R"(-----BEGIN X509 CRL-----
+MIGuMFUCAQEwCgYIKoZIzj0EAwIwFjEUMBIGA1UEAwwLVGVzdCBDUkwgQ0EXDTI2
+MTEyMTE1MjI1NVoXDTM2MTExODE1MjI1NVqgDjAMMAoGA1UdFAQDAgEBMAoGCCqG
+SM49BAMCA0kAMEYCIQCP12Sr5s2pjAdUMvd6yUFCtgwdJWwkFWmJscniYJWVXAIh
+ANO8Nc/Po/a1Gxr3TdbTUv0sRf/cj173cilVRS8CHN2l
+-----END X509 CRL-----
+)";
+
+using Codes = std::vector<std::uint64_t>;
+
+constexpr std::uint64_t Error(std::uint64_t library, std::uint64_t reason) {
+    return library << 24 | 0xfffull << 12 | reason;
+}
+
+constexpr std::uint64_t EarlierError = Error(20, 67);
+constexpr std::uint64_t PemNoStartLine = Error(9, 108);
+constexpr std::uint64_t PemBadEndLine = Error(9, 102);
+constexpr std::uint64_t PemBadBase64 = Error(9, 100);
+constexpr std::uint64_t PemAsn1 = Error(9, 13);
+constexpr std::uint64_t X509Pem = Error(11, 9);
+constexpr std::uint64_t X509System = Error(11, 2);
+constexpr std::uint64_t X509NothingFound = Error(11, 136);
+constexpr std::uint64_t SystemNoEntry = Error(2, 2);
+constexpr std::uint64_t SystemNotDirectory = Error(2, 20);
+constexpr std::uint64_t BioNoSuchFile = Error(32, 128);
+constexpr std::uint64_t BioSystem = Error(32, 2);
+
+Codes Drain() {
+    Codes codes;
+    while (const std::uint64_t code = ERR_get_error_nid_postfix()) codes.push_back(code);
+    return codes;
+}
+
+Codes ErrorsOf(const std::string& path, std::uint64_t earlier, int expectedResult, int expectedObjects) {
+    LibreSslX509Store* store = NewStore();
+    ERR_clear_error_nid_postfix();
+    LibreSslPutError_nid_no_patch(static_cast<int>(earlier >> 24), 0xfff, static_cast<int>(earlier & 0xfff));
+    Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == expectedResult);
+    const Codes codes = Drain();
+    Require(ObjectCount(store) == expectedObjects);
+    X509_STORE_free_nid_postfix(store);
+    return codes;
+}
+
+Codes ErrorsAfter(const std::string& contents, std::uint64_t earlier, int expectedResult, int expectedObjects) {
+    const std::string path = WriteFile("libressl3-load-locations-errors.pem", contents);
+    const Codes codes = ErrorsOf(path, earlier, expectedResult, expectedObjects);
+    Require(remove_nid_postfix(path.c_str()) == 0);
+    return codes;
+}
+
+void TestFileErrorQueue() {
+    const std::string unclosed = "-----BEGIN CERTIFICATE-----\nMIIB\n";
+    const std::string badBase64 = "-----BEGIN CERTIFICATE-----\nMIIB!!!\n-----END CERTIFICATE-----\n";
+    const std::string badDer = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    const std::string emptyRecord = "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n";
+    const std::string otherRecord = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
+
+    Require(ErrorsAfter(std::string(CertificateA) + CertificateB, EarlierError, 1, 2).empty());
+    Require(ErrorsAfter(std::string(CertificateA) + CertificateA, EarlierError, 1, 1).empty());
+    Require(ErrorsAfter(std::string(CertificateA) + otherRecord + RevocationList, EarlierError, 1, 1).empty());
+
+    Require(ErrorsAfter("", EarlierError, 0, 0) == Codes{X509NothingFound});
+    Require(ErrorsAfter("no certificates here\n", EarlierError, 0, 0) == Codes{X509NothingFound});
+    Require(ErrorsAfter(otherRecord, EarlierError, 0, 0) == Codes{X509NothingFound});
+    Require(ErrorsAfter(RevocationList, EarlierError, 0, 0).empty());
+
+    Require(ErrorsAfter(unclosed, EarlierError, 0, 0) == (Codes{EarlierError, PemBadEndLine, X509Pem}));
+    Require(ErrorsAfter(std::string(CertificateA) + unclosed, EarlierError, 0, 0)
+        == (Codes{EarlierError, PemBadEndLine, X509Pem}));
+    Require(ErrorsAfter(badBase64, EarlierError, 0, 0) == (Codes{EarlierError, PemBadBase64, X509Pem}));
+    Require(ErrorsAfter(std::string(CertificateA) + badBase64 + CertificateB, EarlierError, 0, 0)
+        == (Codes{EarlierError, PemBadBase64, X509Pem}));
+
+    const Codes decode = ErrorsAfter(std::string(CertificateA) + badDer, EarlierError, 0, 0);
+    Require(decode.size() >= 4 && decode.front() == EarlierError);
+    Require(decode[decode.size() - 2] == PemAsn1 && decode.back() == X509Pem);
+    for (std::size_t index = 1; index + 2 < decode.size(); ++index) Require(decode[index] >> 24 == 13);
+
+    Require(ErrorsAfter(emptyRecord, EarlierError, 0, 0) == (Codes{EarlierError, X509Pem}));
+    Require(ErrorsAfter(std::string(CertificateA) + emptyRecord + CertificateB, EarlierError, 0, 0)
+        == (Codes{EarlierError, X509Pem}));
+    Require(ErrorsAfter(emptyRecord, PemNoStartLine, 0, 0) == Codes{X509NothingFound});
+    Require(ErrorsAfter(emptyRecord, Error(20, 108), 0, 0) == Codes{X509NothingFound});
+    Require(ErrorsAfter(emptyRecord, PemBadEndLine, 0, 0) == (Codes{PemBadEndLine, X509Pem}));
+    Require(ErrorsAfter(std::string(CertificateA) + emptyRecord + CertificateB, PemNoStartLine, 1, 1).empty());
+    Require(ErrorsAfter(emptyRecord + RevocationList, PemNoStartLine, 0, 0) == Codes{X509NothingFound});
+    Require(ErrorsAfter(unclosed, PemNoStartLine, 0, 0) == (Codes{PemNoStartLine, PemBadEndLine, X509Pem}));
+
+    Require(ErrorsOf("libressl3-load-locations-absent.pem", EarlierError, 0, 0)
+        == (Codes{EarlierError, SystemNoEntry, BioNoSuchFile, X509System}));
+    const TempDirectory plainDir("anyps5-libressl3-load-locations-plain");
+    const std::filesystem::path plain = plainDir.path / "plain";
+    std::FILE* hostFile = std::fopen(plain.string().c_str(), "wb");
+    Require(hostFile != nullptr);
+    Require(std::fclose(hostFile) == 0);
+    AddPathAlias_nid_no_patch("/load-locations-plain", plain.string().c_str());
+    Require(ErrorsOf("/load-locations-plain/inner.pem", EarlierError, 0, 0)
+        == (Codes{EarlierError, SystemNotDirectory, BioSystem, X509System}));
+    RemovePathAlias_nid_no_patch("/load-locations-plain");
+
+    LibreSslX509Store* store = NewStore();
+    ERR_clear_error_nid_postfix();
+    LibreSslPutError_nid_no_patch(20, 0xfff, 67);
+    Require(X509_STORE_load_locations_nid_postfix(store, reinterpret_cast<const char*>(static_cast<std::uintptr_t>(1)), nullptr) == 0);
+    Require(Drain() == Codes{EarlierError});
+    Require(X509_STORE_load_locations_nid_postfix(store, nullptr, nullptr) == 0);
+    Require(Drain().empty());
+    X509_STORE_free_nid_postfix(store);
+}
+
 std::string WithLineEnding(const char* pem, const std::string& ending) {
     std::string result;
     for (const char* p = pem; *p; ++p) {
@@ -298,8 +459,7 @@ int LoadedFrom(const std::string& name, const std::string& contents, int expecte
     LibreSslX509Store* store = NewStore();
     Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == expectedResult);
     const int count = ObjectCount(store);
-    if (count) Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
-    else X509_STORE_free_nid_postfix(store);
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
     return count;
 }
@@ -316,9 +476,9 @@ void TestPemLines() {
     Require(LoadedFrom("libressl3-load-locations-short-begin.pem", std::string("-----BEGIN ----\n-----BEGIN CERTIFICATE---\n") + CertificateA, 1) == 1);
     Require(LoadedFrom("libressl3-load-locations-only-open.pem", "-----BEGIN CERTIFICATE\nMIIB\n", 0) == 0);
     const std::string broken = "-----BEGIN CERTIFICATE-----\nMIIB!!!\n-----END CERTIFICATE-----\n";
-    Require(LoadedFrom("libressl3-load-locations-kept.pem", std::string(CertificateA) + broken, 0) == 1);
-    Require(LoadedFrom("libressl3-load-locations-kept-two.pem", std::string(CertificateA) + CertificateB + broken + CertificateA, 0) == 2);
-    Require(LoadedFrom("libressl3-load-locations-unclosed.pem", std::string(CertificateA) + "-----BEGIN CERTIFICATE-----\nMIIB\n", 0) == 1);
+    Require(LoadedFrom("libressl3-load-locations-dropped.pem", std::string(CertificateA) + broken, 0) == 0);
+    Require(LoadedFrom("libressl3-load-locations-dropped-two.pem", std::string(CertificateA) + CertificateB + broken + CertificateA, 0) == 0);
+    Require(LoadedFrom("libressl3-load-locations-unclosed.pem", std::string(CertificateA) + "-----BEGIN CERTIFICATE-----\nMIIB\n", 0) == 0);
     Require(LoadedFrom("libressl3-load-locations-first-broken.pem", broken + CertificateA, 0) == 0);
     Require(LoadedFrom("libressl3-load-locations-end-label.pem", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END X509 CRL-----\n", 0) == 0);
 }
@@ -348,11 +508,8 @@ std::string HashedFileName(const unsigned char* encoding, std::size_t length) {
 
 void TestHashedDirectory() {
     Require(std::string(HashedFileName(SubjectEncodingA, sizeof(SubjectEncodingA))) == HashedNameA);
-    const std::filesystem::path directory = std::filesystem::temp_directory_path() / "anyps5-libressl3-hashed-ca";
-    std::error_code ignored;
-    std::filesystem::remove_all(directory, ignored);
-    Require(std::filesystem::create_directories(directory));
-    AddPathAlias_nid_no_patch("/ca-test", directory.string().c_str());
+    const TempDirectory directory("anyps5-libressl3-hashed-ca");
+    AddPathAlias_nid_no_patch("/ca-test", directory.path.string().c_str());
     const std::string guestDir = "/ca-test";
     WriteFile(guestDir + "/" + HashedNameA, CertificateA);
 
@@ -383,11 +540,26 @@ void TestHashedDirectory() {
     LibreSslX509Object result{};
     const auto bySubject = reinterpret_cast<int (APS5_VABI*)(LibreSslX509Lookup*, int, LibreSslX509Name*, LibreSslX509Object*)>(
         lookup->method->getBySubject);
+    ERR_clear_error_nid_postfix();
     Require(bySubject(lookup, LibreSslX509LookupX509, &name, &result) == 1);
+    Require(Drain().empty());
     Require(result.type == LibreSslX509LookupX509 && result.data != nullptr);
     Require(ObjectCount(store) == 1);
     Require(result.data == StoredObject(store, 0)->data);
     Require(bySubject(lookup, LibreSslX509LookupX509, nullptr, &result) == 0);
+
+    const TempDirectory partialDirectory("anyps5-libressl3-hashed-ca-partial");
+    AddPathAlias_nid_no_patch("/ca-partial", partialDirectory.path.string().c_str());
+    WriteFile(std::string("/ca-partial/") + HashedNameA, std::string(CertificateA) + "-----BEGIN CERTIFICATE-----\nMIIB\n");
+    LibreSslX509Store* partial = NewStore();
+    Require(X509_STORE_load_locations_nid_postfix(partial, nullptr, "/ca-partial") == 1);
+    auto* partialLookup = reinterpret_cast<LibreSslX509Lookup*>(static_cast<const LibreSslStack*>(partial->lookupMethods)->data[0]);
+    LibreSslX509Object kept{};
+    Require(bySubject(partialLookup, LibreSslX509LookupX509, &name, &kept) == 1);
+    Require(ObjectCount(partial) == 1 && kept.data == StoredObject(partial, 0)->data);
+    X509_STORE_free_nid_postfix(partial);
+    RemovePathAlias_nid_no_patch("/ca-partial");
+
     unsigned char bmpSubject[] = {0x00, 'T', 0x00, 'E', 0x00, 'S', 0x00, 'T', 0x00, ' ', 0x00, '\t', 0x00, 'C', 0x00, 'a',
         0x00, ' ', 0x00, 'A', 0x00, ' '};
     value = {static_cast<int>(sizeof(bmpSubject)), 30, bmpSubject};
@@ -402,8 +574,8 @@ void TestHashedDirectory() {
     LibreSslX509Store* empty = NewStore();
     Require(X509_STORE_load_locations_nid_postfix(empty, nullptr, "") == 0);
     X509_STORE_free_nid_postfix(empty);
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
-    std::filesystem::remove_all(directory, ignored);
+    X509_STORE_free_nid_postfix(store);
+    RemovePathAlias_nid_no_patch("/ca-test");
 }
 
 void TestAddCertificate() {
@@ -417,7 +589,7 @@ void TestAddCertificate() {
     Require(certificate->references == 1);
     Require(X509_STORE_add_cert_nid_postfix(store, nullptr) == 0);
     Require(Throws([certificate] { X509_STORE_add_cert_nid_postfix(nullptr, certificate); }));
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -435,7 +607,7 @@ void TestNegativeControl() {
     Require(!HoldsCertificates(store, 2));
     stack->num += 1;
     Require(HoldsCertificates(store, 2));
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -465,9 +637,9 @@ Bytes Attribute(unsigned char type, unsigned char tag, const Bytes& value) {
     return Element(0x30, Concat({Element(0x06, {0x55, 0x04, type}), Element(tag, value)}));
 }
 
-std::string CertificatePem(const Bytes& name) {
+std::string CertificatePem(const Bytes& name, unsigned char timeTag = 0x17, const std::string& notBefore = UtcStart) {
     const Bytes algorithm = Element(0x30, Element(0x06, {0x2b, 0x65, 0x70}));
-    const Bytes validity = Element(0x30, Concat({Element(0x17, Bytes(UtcStart, UtcStart + 13)),
+    const Bytes validity = Element(0x30, Concat({Element(timeTag, Bytes(notBefore.begin(), notBefore.end())),
         Element(0x17, Bytes(UtcEnd, UtcEnd + 13))}));
     const Bytes key = Element(0x30, Concat({algorithm, Element(0x03, Concat({{0x00}, Bytes(32, 0x11)}))}));
     const Bytes info = Element(0x30, Concat({Element(0xa0, Element(0x02, {0x02})), Element(0x02, {0x01}), algorithm,
@@ -528,7 +700,7 @@ void TestConvertedNameStrings() {
             Require(std::memcmp(name->canonEnc, test.canonical.data(), test.canonical.size()) == 0);
             Require(HashedFileName(name->canonEnc, test.canonical.size()) == test.hashedName);
         }
-        Throws([store] { X509_STORE_free_nid_postfix(store); });
+        X509_STORE_free_nid_postfix(store);
         Require(remove_nid_postfix(path.c_str()) == 0);
     }
 }
@@ -566,12 +738,40 @@ void TestRejectedNameStrings() {
     }
 }
 
+void TestDecodedTimes() {
+    const struct {
+        unsigned char tag;
+        const char* text;
+        bool accepted;
+    } cases[] = {
+        {0x17, "240229235959Z", true},
+        {0x18, "20500101000000Z", true},
+        {0x17, "250229000000Z", false},
+        {0x17, "261301000000Z", false},
+        {0x17, "260101240000Z", false},
+        {0x17, "260101000060Z", false},
+        {0x17, "2601010000Z", false},
+        {0x17, "260101000000+", false},
+        {0x17, "20260101000000Z", false},
+        {0x18, "260101000000Z", false},
+    };
+    const Bytes name = Element(0x30, Element(0x31, Attribute(0x03, 12, {'t'})));
+    for (const auto& test : cases) {
+        const std::string path = WriteFile("libressl3-load-locations-time.pem", CertificatePem(name, test.tag, test.text));
+        LibreSslX509Store* store = NewStore();
+        ERR_clear_error_nid_postfix();
+        Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == (test.accepted ? 1 : 0));
+        Require(ObjectCount(store) == (test.accepted ? 1 : 0));
+        if (!test.accepted) Require(ERR_get_error_nid_postfix() == 0x0dfff084);
+        ERR_clear_error_nid_postfix();
+        X509_STORE_free_nid_postfix(store);
+        Require(remove_nid_postfix(path.c_str()) == 0);
+    }
+}
+
 void TestLatin1LookupName() {
-    const std::filesystem::path directory = std::filesystem::temp_directory_path() / "anyps5-libressl3-latin1-ca";
-    std::error_code ignored;
-    std::filesystem::remove_all(directory, ignored);
-    Require(std::filesystem::create_directories(directory));
-    AddPathAlias_nid_no_patch("/ca-latin1", directory.string().c_str());
+    const TempDirectory directory("anyps5-libressl3-latin1-ca");
+    AddPathAlias_nid_no_patch("/ca-latin1", directory.path.string().c_str());
     const Bytes stored = Element(0x30, Element(0x31, Attribute(0x03, 19, {'C', 'a', 'f', 0xe9})));
     WriteFile("/ca-latin1/3008ee67.0", CertificatePem(stored));
 
@@ -601,8 +801,8 @@ void TestLatin1LookupName() {
     result = {};
     Require(Throws([&] { bySubject(lookup, LibreSslX509LookupX509, &name, &result); }));
     sk_free_nid_postfix(entries);
-    Throws([store] { X509_STORE_free_nid_postfix(store); });
-    std::filesystem::remove_all(directory, ignored);
+    X509_STORE_free_nid_postfix(store);
+    RemovePathAlias_nid_no_patch("/ca-latin1");
 }
 
 }
@@ -619,6 +819,7 @@ int main() {
     TestNullArguments();
     TestMissingFile();
     TestEmptyAndMalformedFiles();
+    TestFileErrorQueue();
     TestPemLines();
     TestAddCertificate();
     TestUnreadablePath();
@@ -626,6 +827,7 @@ int main() {
     TestNegativeControl();
     TestConvertedNameStrings();
     TestRejectedNameStrings();
+    TestDecodedTimes();
     TestLatin1LookupName();
     std::puts("libSceLibreSsl3 X509_STORE_load_locations tests passed");
     return 0;

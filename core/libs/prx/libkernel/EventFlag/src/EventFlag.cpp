@@ -5,7 +5,11 @@
 #include <atomic>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PrimedSharedMutex.hpp"
+#include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <chrono>
@@ -52,9 +56,11 @@ struct WaiterNode {
 
     uint64_t bitPattern = 0;
     uint32_t waitMode = 0;
+    int priority = 0;
     uint64_t resultPattern = 0;
+    uint64_t restorePattern = 0;
     Outcome outcome = Outcome::Pending;
-    TimedWait::Condition wake;
+    TimedWait::SingleWaiterCondition wake;
     WaiterNode* prev = nullptr;
     WaiterNode* next = nullptr;
 };
@@ -65,21 +71,21 @@ struct KernelEventFlagPrivate {
     std::string _name;
     uint64_t _pattern = 0;
     bool _multipleWaiters = false;
+    bool _priorityOrder = false;
     bool _shared = false;
     bool _deleted = false;
+    WaiterNode* _grantHead = nullptr;
     int _waiters = 0;
     WaiterNode* _waiterHead = nullptr;
     WaiterNode* _waiterTail = nullptr;
 
     void pushWaiter(WaiterNode* node) {
-        node->prev = _waiterTail;
-        node->next = nullptr;
-        if (_waiterTail) {
-            _waiterTail->next = node;
-        } else {
-            _waiterHead = node;
-        }
-        _waiterTail = node;
+        WaiterNode* previous = _waiterTail;
+        while (_priorityOrder && previous && previous->priority > node->priority) previous = previous->prev;
+        node->prev = previous;
+        node->next = previous ? previous->next : _waiterHead;
+        (node->prev ? node->prev->next : _waiterHead) = node;
+        (node->next ? node->next->prev : _waiterTail) = node;
     }
 
     void removeWaiter(WaiterNode* node) {
@@ -87,6 +93,8 @@ struct KernelEventFlagPrivate {
             node->prev->next = node->next;
         } else if (_waiterHead == node) {
             _waiterHead = node->next;
+        } else if (_grantHead == node) {
+            _grantHead = node->next;
         }
         if (node->next) {
             node->next->prev = node->prev;
@@ -95,6 +103,21 @@ struct KernelEventFlagPrivate {
         }
         node->prev = nullptr;
         node->next = nullptr;
+    }
+
+    void maskGrants(uint64_t mask) {
+        for (auto* node = _grantHead; node; node = node->next) node->restorePattern &= mask;
+    }
+
+    void releaseWaiter(WaiterNode* node, WaiterNode::Outcome outcome) {
+        removeWaiter(node);
+        if (node->restorePattern != 0) {
+            node->next = _grantHead;
+            if (_grantHead) _grantHead->prev = node;
+            _grantHead = node;
+        }
+        node->outcome = outcome;
+        node->wake.NotifyOne();
     }
 };
 
@@ -116,7 +139,9 @@ std::shared_ptr<EventFlagHandle> ResolveEventFlag(KernelEventFlag handle) {
 }
 
 KernelEventFlag RegisterEventFlag(const std::shared_ptr<EventFlagHandle>& entry, KernelEventFlag* output) {
-    const auto handle = reinterpret_cast<KernelEventFlag>(entry.get());
+    static std::uintptr_t lastHandle{};
+    if (lastHandle == UINTPTR_MAX) throw std::bad_alloc();
+    const auto handle = reinterpret_cast<KernelEventFlag>(++lastHandle);
     eventFlagRegistry.emplace(handle, entry);
     if (!GuestCopyOut_nid_no_patch(output, &handle, sizeof(handle))) {
         eventFlagRegistry.erase(handle);
@@ -135,8 +160,13 @@ bool RetireEventFlag(KernelEventFlag handle, const std::shared_ptr<EventFlagHand
 
 }
 
+static int FailWithErrno(int result) {
+    *__error_nid_postfix() = result & 0xffff;
+    return result;
+}
+
 static bool TraceSync() {
-    static const bool enabled = std::getenv("APS5_TRACE_SYNC") != nullptr;
+    static const bool enabled = std::getenv("APS5_TRACE_SYNC") != nullptr && SyncTraceRingMode_nid_no_patch() == 0;
     return enabled;
 }
 
@@ -158,29 +188,103 @@ static int CopyEventFlagName(const char* name, std::string& copy) {
     return SCE_KERNEL_ERROR_EFAULT;
 }
 
-static bool StoreWaitCount(int* destination, int value) {
+template <typename T>
+static bool StoreGuest(T* destination, T value) {
     const int savedErrno = errno;
     const bool stored = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
     errno = savedErrno;
     return stored;
 }
 
-static void Consume(KernelEventFlagPrivate* flag, uint64_t bitPattern, uint32_t waitMode, uint64_t* resultPattern) {
-    if (resultPattern) *resultPattern = flag->_pattern;
-    if (waitMode & EVF_WAITMODE_CLEAR_ALL) flag->_pattern = 0;
-    else if (waitMode & EVF_WAITMODE_CLEAR_PAT) flag->_pattern &= ~bitPattern;
+static bool LoadGuest(KernelUseconds* source, KernelUseconds& value) {
+    const int savedErrno = errno;
+    const bool loaded = GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
+    errno = savedErrno;
+    return loaded;
+}
+
+static int ReportPattern(uint64_t* destination, uint64_t value, int result) {
+    return destination && !StoreGuest(destination, value) ? SCE_KERNEL_ERROR_EFAULT : result;
+}
+
+static int FailWithPattern(uint64_t* destination, uint64_t value, int result) {
+    const int reported = ReportPattern(destination, value, result);
+    return reported == result ? FailWithErrno(result) : reported;
+}
+
+static bool WritableForWait(void* destination, std::size_t bytes) {
+    if (!destination || GuestWritable_nid_no_patch(destination, bytes)) return true;
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+    errno = savedErrno;
+    return writable;
+}
+
+static bool Consume(KernelEventFlagPrivate* flag, uint64_t bitPattern, uint32_t waitMode, uint64_t* resultPattern) {
+    if (resultPattern && !StoreGuest(resultPattern, flag->_pattern)) return false;
+    if (waitMode & EVF_WAITMODE_CLEAR_ALL) {
+        flag->_pattern = 0;
+        flag->maskGrants(0);
+    } else if (waitMode & EVF_WAITMODE_CLEAR_PAT) {
+        flag->_pattern &= ~bitPattern;
+        flag->maskGrants(~bitPattern);
+    }
+    return true;
+}
+
+void WakeSatisfiedWaiters(KernelEventFlagPrivate* flag) {
+    for (auto* waiter = flag->_waiterHead; waiter != nullptr;) {
+        auto* const next = waiter->next;
+        if (IsSatisfied(flag->_pattern, waiter->bitPattern, waiter->waitMode)) {
+            waiter->resultPattern = flag->_pattern;
+            if (waiter->waitMode & EVF_WAITMODE_CLEAR_ALL) {
+                flag->_pattern = 0;
+            } else if (waiter->waitMode & EVF_WAITMODE_CLEAR_PAT) {
+                flag->_pattern &= ~waiter->bitPattern;
+            }
+            waiter->restorePattern = waiter->resultPattern & ~flag->_pattern;
+            flag->releaseWaiter(waiter, WaiterNode::Outcome::Satisfied);
+        }
+        waiter = next;
+    }
+}
+
+struct EventFlagWaiterExit {
+    KernelEventFlagPrivate* flag;
+    WaiterNode* node;
+    bool* cleaned;
+};
+
+void ReleaseEventFlagWaiterOnThreadExit(void* raw) {
+    auto* context = static_cast<EventFlagWaiterExit*>(raw);
+    KernelEventFlagPrivate* flag = context->flag;
+    WaiterNode* node = context->node;
+    std::lock_guard lock(flag->_mutex);
+    *context->cleaned = true;
+    --flag->_waiters;
+    flag->removeWaiter(node);
+    if (node->restorePattern != 0 && !flag->_deleted) {
+        flag->_pattern |= node->restorePattern;
+        WakeSatisfiedWaiters(flag);
+    }
+    if (flag->_deleted) flag->_changed.NotifyAll();
 }
 
 extern "C" {
 
 int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, uint32_t attr, uint64_t init_pattern, const void* param) {
     (void)param;
-    if (!ef || !name) return SCE_KERNEL_ERROR_EINVAL;
-    if ((attr & EVF_ATTR_SINGLE) && (attr & EVF_ATTR_MULTI)) return SCE_KERNEL_ERROR_EINVAL;
-    if ((attr & EVF_ATTR_TH_FIFO) && (attr & EVF_ATTR_TH_PRIO)) return SCE_KERNEL_ERROR_EINVAL;
-    if ((attr & ~(EVF_ATTR_TH_FIFO | EVF_ATTR_TH_PRIO | EVF_ATTR_SINGLE | EVF_ATTR_MULTI | EVF_ATTR_SHARED)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    if (!ef) return SCE_KERNEL_ERROR_EINVAL;
+    if (!name) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
+    if ((attr & EVF_ATTR_SINGLE) && (attr & EVF_ATTR_MULTI)) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
+    if ((attr & EVF_ATTR_TH_FIFO) && (attr & EVF_ATTR_TH_PRIO)) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
+    if ((attr & ~(EVF_ATTR_TH_FIFO | EVF_ATTR_TH_PRIO | EVF_ATTR_SINGLE | EVF_ATTR_MULTI | EVF_ATTR_SHARED)) != 0) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
     std::string nameCopy;
-    if (const int error = CopyEventFlagName(name, nameCopy)) return error;
+    if (const int error = CopyEventFlagName(name, nameCopy)) return error == SCE_KERNEL_ERROR_ENAMETOOLONG ? FailWithErrno(error) : error;
     KernelEventFlag handle = nullptr;
     std::shared_ptr<KernelEventFlagPrivate> flag;
     try {
@@ -188,6 +292,7 @@ int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, ui
         flag->_name = nameCopy;
         flag->_pattern = init_pattern;
         flag->_multipleWaiters = (attr & EVF_ATTR_MULTI) != 0;
+        flag->_priorityOrder = (attr & EVF_ATTR_TH_PRIO) != 0;
         flag->_shared = (attr & EVF_ATTR_SHARED) != 0;
         auto entry = std::make_shared<EventFlagHandle>(EventFlagHandle{flag, false});
         std::unique_lock lock(eventFlagRegistryMutex);
@@ -246,12 +351,7 @@ int APS5_VABI sceKernelDeleteEventFlag(KernelEventFlag ef) {
     std::unique_lock lock(flag->_mutex);
     if (flag->_deleted) return SCE_KERNEL_ERROR_ESRCH;
     flag->_deleted = true;
-    for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) {
-        if (waiter->outcome == WaiterNode::Outcome::Pending) {
-            waiter->outcome = WaiterNode::Outcome::Deleted;
-            waiter->wake.NotifyOne();
-        }
-    }
+    while (flag->_waiterHead) flag->releaseWaiter(flag->_waiterHead, WaiterNode::Outcome::Deleted);
     flag->_changed.Wait(lock, [&] { return flag->_waiters == 0; });
     lock.unlock();
     RetireEventFlag(ef, entry);
@@ -260,24 +360,14 @@ int APS5_VABI sceKernelDeleteEventFlag(KernelEventFlag ef) {
 
 int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
     const auto entry = ResolveEventFlag(ef);
+    if (!ef) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
     if (!entry) return SCE_KERNEL_ERROR_ESRCH;
     KernelEventFlagPrivate* flag = entry->flag.get();
     std::lock_guard lock(flag->_mutex);
     if (flag->_deleted) return entry->opened ? SCE_OK : SCE_KERNEL_ERROR_ESRCH;
     flag->_pattern |= bit_pattern;
     if (TraceSync()) std::fprintf(stderr, "[evf] set %p '%s' |=0x%llx -> 0x%llx\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), static_cast<unsigned long long>(flag->_pattern));
-    for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) {
-        if (waiter->outcome == WaiterNode::Outcome::Pending && IsSatisfied(flag->_pattern, waiter->bitPattern, waiter->waitMode)) {
-            waiter->outcome = WaiterNode::Outcome::Satisfied;
-            waiter->resultPattern = flag->_pattern;
-            if (waiter->waitMode & EVF_WAITMODE_CLEAR_ALL) {
-                flag->_pattern = 0;
-            } else if (waiter->waitMode & EVF_WAITMODE_CLEAR_PAT) {
-                flag->_pattern &= ~waiter->bitPattern;
-            }
-            waiter->wake.NotifyOne();
-        }
-    }
+    WakeSatisfiedWaiters(flag);
     return SCE_OK;
 }
 
@@ -288,6 +378,7 @@ int APS5_VABI sceKernelClearEventFlag(KernelEventFlag ef, uint64_t bit_pattern) 
     std::lock_guard lock(flag->_mutex);
     if (flag->_deleted) return entry->opened ? SCE_OK : SCE_KERNEL_ERROR_ESRCH;
     flag->_pattern &= bit_pattern;
+    flag->maskGrants(bit_pattern);
     return SCE_OK;
 }
 
@@ -298,112 +389,133 @@ int APS5_VABI sceKernelCancelEventFlag(KernelEventFlag ef, uint64_t set_pattern,
     std::lock_guard lock(flag->_mutex);
     if (flag->_deleted) {
         if (!entry->opened) return SCE_KERNEL_ERROR_ESRCH;
-        if (num_wait_threads && !StoreWaitCount(num_wait_threads, 0)) return SCE_KERNEL_ERROR_EFAULT;
+        if (num_wait_threads && !StoreGuest(num_wait_threads, 0)) return SCE_KERNEL_ERROR_EFAULT;
         return SCE_OK;
     }
-    if (num_wait_threads && !StoreWaitCount(num_wait_threads, flag->_waiters)) return SCE_KERNEL_ERROR_EFAULT;
+    int waiting = 0;
+    for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) ++waiting;
+    if (num_wait_threads && !StoreGuest(num_wait_threads, waiting)) return SCE_KERNEL_ERROR_EFAULT;
     flag->_pattern = set_pattern;
-    for (auto* waiter = flag->_waiterHead; waiter != nullptr; waiter = waiter->next) {
-        if (waiter->outcome == WaiterNode::Outcome::Pending) {
-            waiter->outcome = WaiterNode::Outcome::Canceled;
-            waiter->wake.NotifyOne();
-        }
-    }
+    flag->maskGrants(0);
+    while (flag->_waiterHead) flag->releaseWaiter(flag->_waiterHead, WaiterNode::Outcome::Canceled);
     return SCE_OK;
 }
 
 int APS5_VABI sceKernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, uint32_t wait_mode, uint64_t* result_pat) {
     const auto entry = ResolveEventFlag(ef);
-    if (!entry) return SCE_KERNEL_ERROR_ESRCH;
-    if (bit_pattern == 0 || !IsValidWaitMode(wait_mode)) return SCE_KERNEL_ERROR_EINVAL;
+    if (!entry) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
+    if (bit_pattern == 0 || !IsValidWaitMode(wait_mode)) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
     KernelEventFlagPrivate* flag = entry->flag.get();
     std::lock_guard lock(flag->_mutex);
     if (flag->_deleted) {
-        if (!entry->opened) return SCE_KERNEL_ERROR_ESRCH;
-        if (result_pat) *result_pat = 0;
-        return SCE_KERNEL_ERROR_EACCES;
+        if (!entry->opened) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
+        return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EACCES);
     }
-    if (!flag->_multipleWaiters && flag->_waiters != 0) {
-        if (result_pat) *result_pat = 0;
-        return SCE_KERNEL_ERROR_EPERM;
-    }
-    if (!IsSatisfied(flag->_pattern, bit_pattern, wait_mode)) {
-        if (result_pat) *result_pat = flag->_pattern;
-        return SCE_KERNEL_ERROR_EBUSY;
-    }
-    Consume(flag, bit_pattern, wait_mode, result_pat);
+    if (!flag->_multipleWaiters && flag->_waiterHead) return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EPERM);
+    if (!IsSatisfied(flag->_pattern, bit_pattern, wait_mode)) return FailWithPattern(result_pat, flag->_pattern, SCE_KERNEL_ERROR_EBUSY);
+    if (!Consume(flag, bit_pattern, wait_mode, result_pat)) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
 
 int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, uint32_t wait_mode, uint64_t* result_pat, KernelUseconds* timeout) {
     const auto entry = ResolveEventFlag(ef);
-    if (!entry) return SCE_KERNEL_ERROR_ESRCH;
-    if (bit_pattern == 0 || !IsValidWaitMode(wait_mode)) return SCE_KERNEL_ERROR_EINVAL;
+    if (!entry) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
+    if (bit_pattern == 0 || !IsValidWaitMode(wait_mode)) return FailWithErrno(SCE_KERNEL_ERROR_EINVAL);
     KernelEventFlagPrivate* flag = entry->flag.get();
+#ifndef _WIN32
+    struct DeliverAfterUnlock {
+        ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+    } deliverAfterUnlock;
+    TimedWait::DeliveryDeferral deferral;
+#endif
     std::unique_lock lock(flag->_mutex);
     if (flag->_deleted) {
-        if (!entry->opened) return SCE_KERNEL_ERROR_ESRCH;
-        if (result_pat) *result_pat = 0;
-        return SCE_KERNEL_ERROR_EACCES;
+        if (!entry->opened) return FailWithErrno(SCE_KERNEL_ERROR_ESRCH);
+        return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EACCES);
     }
-    if (!flag->_multipleWaiters && flag->_waiters != 0) {
-        if (result_pat) *result_pat = 0;
-        return SCE_KERNEL_ERROR_EPERM;
-    }
+    if (!flag->_multipleWaiters && flag->_waiterHead) return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EPERM);
+    const bool trace = TraceSync();
+    const void* const caller = trace ? __builtin_return_address(0) : nullptr;
+    const auto finish = [&](int result, uint64_t observed, bool queued = false) {
+        if (trace) {
+            const int savedErrno = errno;
+            std::fprintf(stderr, "[evf] wait end %p '%s' want=0x%llx mode=0x%x result=0x%x observed=0x%llx have=0x%llx queued=%d caller=%p\n",
+                         static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode, static_cast<unsigned>(result),
+                         static_cast<unsigned long long>(observed), static_cast<unsigned long long>(flag->_pattern), queued, caller);
+            errno = savedErrno;
+        }
+        return result;
+    };
     if (IsSatisfied(flag->_pattern, bit_pattern, wait_mode)) {
-        Consume(flag, bit_pattern, wait_mode, result_pat);
-        return SCE_OK;
+        const uint64_t observed = flag->_pattern;
+        return finish(Consume(flag, bit_pattern, wait_mode, result_pat) ? SCE_OK : SCE_KERNEL_ERROR_EFAULT, observed);
     }
-    if (TraceSync()) std::fprintf(stderr, "[evf] wait %p '%s' want=0x%llx mode=0x%x have=0x%llx timeout=%d caller=%p outer=%p\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode, static_cast<unsigned long long>(flag->_pattern), timeout ? static_cast<int>(*timeout) : -1, __builtin_return_address(0), static_cast<void**>(static_cast<void**>(__builtin_frame_address(0))[0])[1]);
-    if (timeout && *timeout == 0) {
+    KernelUseconds limit = 0;
+    if (timeout && !LoadGuest(timeout, limit)) return finish(SCE_KERNEL_ERROR_EFAULT, 0);
+    if (trace) {
+        const int savedErrno = errno;
+        std::fprintf(stderr, "[evf] wait %p '%s' want=0x%llx mode=0x%x have=0x%llx timeout=%d caller=%p\n",
+                     static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode,
+                     static_cast<unsigned long long>(flag->_pattern), timeout ? static_cast<int>(limit) : -1, caller);
+        errno = savedErrno;
+    }
+    if (timeout && limit == 0) {
         if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), 0, true);
-        if (result_pat) *result_pat = flag->_pattern;
-        return SCE_KERNEL_ERROR_ETIMEDOUT;
+        return finish(ReportPattern(result_pat, flag->_pattern, SCE_KERNEL_ERROR_ETIMEDOUT), flag->_pattern);
     }
-    ++flag->_waiters;
+    if (!WritableForWait(timeout, sizeof(*timeout)) ||
+        !WritableForWait(result_pat, sizeof(*result_pat))) return finish(SCE_KERNEL_ERROR_EFAULT, 0);
     WaiterNode waiter;
     waiter.bitPattern = bit_pattern;
     waiter.waitMode = wait_mode;
+    if (flag->_priorityOrder) waiter.priority = scePthreadSelf()->priority.load(std::memory_order_relaxed);
+    ++flag->_waiters;
     flag->pushWaiter(&waiter);
+    bool cleanedUp = false;
     struct WaiterGuard {
         KernelEventFlagPrivate* flag;
         WaiterNode* node;
+        bool* cleaned;
         ~WaiterGuard() {
+            if (*cleaned) return;
             flag->removeWaiter(node);
             --flag->_waiters;
             if (flag->_deleted) flag->_changed.NotifyAll();
         }
-    } waiterGuard{flag, &waiter};
+    } waiterGuard{flag, &waiter, &cleanedUp};
+    EventFlagWaiterExit exitContext{flag, &waiter, &cleanedUp};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(ReleaseEventFlagWaiterOnThreadExit, &exitContext);
     const auto released = [&] { return waiter.outcome != WaiterNode::Outcome::Pending; };
     bool timedOut = false;
+    bool remainingStored = true;
     const bool traceWaits = KernelTraceWaitEnabled();
     const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (timeout) {
-        const std::uint64_t deadline = TimedWait::DeadlineNanos(*timeout);
+        const std::uint64_t deadline = TimedWait::DeadlineNanos(limit);
         timedOut = !waiter.wake.WaitUntil(lock, deadline, released);
-        *timeout = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
+        exitCleanup.Unregister();
+        remainingStored = StoreGuest(timeout, static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline)));
     } else {
         waiter.wake.Wait(lock, released);
+        exitCleanup.Unregister();
     }
     if (traceWaits) KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
-    if (waiter.outcome == WaiterNode::Outcome::Satisfied) {
-        if (result_pat) *result_pat = waiter.resultPattern;
-        return SCE_OK;
-    }
+    int result = SCE_OK;
+    uint64_t pattern = waiter.resultPattern;
     if (waiter.outcome == WaiterNode::Outcome::Deleted) {
-        if (result_pat) *result_pat = 0;
-        return SCE_KERNEL_ERROR_EACCES;
+        result = SCE_KERNEL_ERROR_EACCES;
+        pattern = 0;
+    } else if (waiter.outcome == WaiterNode::Outcome::Canceled) {
+        result = SCE_KERNEL_ERROR_ECANCELED;
+        pattern = 0;
+    } else if (waiter.outcome != WaiterNode::Outcome::Satisfied && timedOut) {
+        result = SCE_KERNEL_ERROR_ETIMEDOUT;
+        pattern = flag->_pattern;
     }
-    if (waiter.outcome == WaiterNode::Outcome::Canceled) {
-        if (result_pat) *result_pat = 0;
-        return SCE_KERNEL_ERROR_ECANCELED;
-    }
-    if (timedOut) {
-        if (result_pat) *result_pat = flag->_pattern;
-        return SCE_KERNEL_ERROR_ETIMEDOUT;
-    }
-    if (result_pat) *result_pat = waiter.resultPattern;
-    return SCE_OK;
+    result = ReportPattern(result_pat, pattern, result);
+    if (!remainingStored) result = SCE_KERNEL_ERROR_EFAULT;
+    return finish(result == SCE_KERNEL_ERROR_ETIMEDOUT ? FailWithErrno(result) : result, pattern, true);
 }
 
 }

@@ -9,6 +9,16 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -24,7 +34,9 @@ constexpr int InvalidType = static_cast<int>(0x80550711u);
 constexpr int LookupSynchronousRequest = static_cast<int>(0x80550307u);
 constexpr int PollFinished = 0;
 constexpr int PollRunning = 1;
-constexpr int WordFilterTitleCtxBase = 0x01000000;
+constexpr int LookupTitleCtxBase = 0x40000000;
+constexpr int LookupRequestBase = 0x20000000;
+constexpr int WordFilterTitleCtxBase = 0x04000000;
 constexpr int WordFilterRequestBase = 0x02000000;
 
 int failures = 0;
@@ -46,10 +58,10 @@ void CheckLookup() {
     std::strcpy(onlineId.data, "player_1");
     Require(sceNpLookupCreateTitleCtx(nullptr) == InsufficientArgument, "sceNpLookupCreateTitleCtx", "a null NpId was taken");
     const int context = sceNpLookupCreateTitleCtx(selfNpId);
-    Require(context == 1, "sceNpLookupCreateTitleCtx", "the first lookup context is not id 1");
+    Require(context == LookupTitleCtxBase + 1, "sceNpLookupCreateTitleCtx", "the first lookup context is not 0x40000001");
     Require(sceNpLookupCreateRequest(context + 100) == InvalidId, "sceNpLookupCreateRequest", "an unknown context was taken");
     const int req = sceNpLookupCreateRequest(context);
-    Require(req == 1, "sceNpLookupCreateRequest", "the first lookup request is not id 1");
+    Require(req == LookupRequestBase + 1, "sceNpLookupCreateRequest", "the first lookup request is not 0x20000001");
     std::memset(npId, 0xA5, sizeof(npId));
     Require(sceNpLookupNpId(req, nullptr, nullptr, &onlineId) == InvalidArgument, "sceNpLookupNpId", "an option was not refused before the null arguments");
     Require(sceNpLookupNpId(req, nullptr, npId, nullptr) == InsufficientArgument, "sceNpLookupNpId", "a null online ID was taken");
@@ -69,7 +81,7 @@ void CheckLookup() {
     Require(sceNpLookupDeleteTitleCtx(context) == InvalidId, "sceNpLookupDeleteTitleCtx", "a deleted context was found");
     int contexts[32];
     for (int& entry : contexts) entry = sceNpLookupCreateTitleCtx(selfNpId);
-    Require(contexts[0] == 2 && contexts[31] == 33, "sceNpLookupCreateTitleCtx", "lookup context ids do not keep counting from 2");
+    Require(contexts[0] == LookupTitleCtxBase + 2 && contexts[31] == LookupTitleCtxBase + 33, "sceNpLookupCreateTitleCtx", "lookup context ids do not keep counting from 0x40000002");
     Require(sceNpLookupCreateTitleCtx(selfNpId) == TooManyObjects, "sceNpLookupCreateTitleCtx", "a 33rd context did not return TOO_MANY_OBJECTS");
     for (const int entry : contexts) sceNpLookupDeleteTitleCtx(entry);
 }
@@ -77,7 +89,7 @@ void CheckLookup() {
 void CheckWordFilter() {
     Require(sceNpWordFilterCreateTitleCtx(nullptr) == InsufficientArgument, "sceNpWordFilterCreateTitleCtx", "a null NpId was taken");
     const int context = sceNpWordFilterCreateTitleCtx(selfNpId);
-    Require(context == WordFilterTitleCtxBase + 1, "sceNpWordFilterCreateTitleCtx", "the first word filter context is not 0x01000001");
+    Require(context == WordFilterTitleCtxBase + 1, "sceNpWordFilterCreateTitleCtx", "the first word filter context is not 0x04000001");
     Require(sceNpWordFilterCreateAsyncRequest(context, nullptr) == InvalidArgument, "sceNpWordFilterCreateAsyncRequest", "a null parameter was taken");
     errno = 71;
     Require(sceNpWordFilterCreateAsyncRequest(context, reinterpret_cast<const std::uint64_t*>(0x10)) == InvalidArgument, "sceNpWordFilterCreateAsyncRequest", "an unmapped parameter was taken");
@@ -377,6 +389,51 @@ void CheckTitleMetadataRequests() {
     Require(sceNpTitleMetadataIntDeleteRequest(req2) == TitleMetadataNotFound, "sceNpTitleMetadataIntDeleteRequest", "duplicate delete of request 2 was accepted");
 }
 
+template <typename Init, typename Finalize, typename Create, typename Destroy, typename GetNum>
+void CheckAppLaunchLinkRequestCap(const char* name, Init init, Finalize finalize, Create create, Destroy destroy, GetNum getNum, int notInitialized) {
+    const int param[4] = {};
+    std::int32_t boundaryId = 0;
+    Require(init(0) == 0, name, "initialization for request cap check failed");
+    for (std::uint32_t index = 0; index < 0x1000; ++index) {
+        Require(create(1, param, &boundaryId) == 0, name, "a request below the host limit was refused");
+    }
+    const std::int32_t lastId = boundaryId;
+    Require(create(1, param, &boundaryId) == TooManyObjects, name, "the host request limit was not enforced");
+    Require(boundaryId == lastId, name, "the request output changed on refusal");
+    std::int32_t num = -1;
+    Require(getNum(lastId, &num) == 0 && num == 0, name, "an existing request was lost at the host limit");
+    Require(destroy(lastId) == 0, name, "destroying a request at the host limit failed");
+    Require(create(1, param, reinterpret_cast<std::int32_t*>(0x10)) != 0, name, "unwritable request output was accepted");
+    Require(create(1, param, &boundaryId) == 0 && boundaryId != lastId, name, "creating a request after destroy failed");
+    Require(destroy(boundaryId) == 0, name, "destroying the replacement request failed");
+    finalize();
+    Require(create(1, param, &boundaryId) == notInitialized, name, "a request was created after finalization");
+}
+
+void CheckRequestTableCaps() {
+    constexpr int LaunchNotInitialized = static_cast<int>(0x8055AE02u);
+    constexpr int Launch2NotInitialized = static_cast<int>(0x8055C602u);
+    constexpr int ServiceNotInitialized = static_cast<int>(0x8055AD02u);
+    CheckAppLaunchLinkRequestCap("sceNpAppLaunchLink", sceNpAppLaunchLinkIntInitialize, sceNpAppLaunchLinkIntFinalize, sceNpAppLaunchLinkIntCreateRequest, sceNpAppLaunchLinkIntDestroyRequest, sceNpAppLaunchLinkIntGetCompatibleTitleIdNum, LaunchNotInitialized);
+    CheckAppLaunchLinkRequestCap("sceNpAppLaunchLink2", sceNpAppLaunchLink2IntInitialize, sceNpAppLaunchLink2IntFinalize, sceNpAppLaunchLink2IntCreateRequest, sceNpAppLaunchLink2IntDestroyRequest, sceNpAppLaunchLink2IntGetCompatibleTitleIdNum, Launch2NotInitialized);
+    std::int32_t boundaryId = 0;
+    Require(sceNpServiceCheckerIntInitialize(0) == 0, "sceNpServiceChecker", "initialization for request cap check failed");
+    for (std::uint32_t index = 0; index < 0x1000; ++index) {
+        Require(sceNpServiceCheckerIntCreateRequest(selfNpId, &boundaryId) == 0, "sceNpServiceCheckerIntCreateRequest", "a request below the host limit was refused");
+    }
+    const std::int32_t lastId = boundaryId;
+    Require(sceNpServiceCheckerIntCreateRequest(selfNpId, &boundaryId) == TooManyObjects, "sceNpServiceCheckerIntCreateRequest", "the host request limit was not enforced");
+    Require(boundaryId == lastId, "sceNpServiceCheckerIntCreateRequest", "the request output changed on refusal");
+    std::uint32_t availability = 0xA5A5A5A5;
+    Require(sceNpServiceCheckerIntGetAvailability(lastId, selfNpId, &availability) == SignedOut, "sceNpServiceCheckerIntGetAvailability", "an existing request was lost at the host limit");
+    Require(sceNpServiceCheckerIntDestroyRequest(lastId) == 0, "sceNpServiceCheckerIntDestroyRequest", "destroying a request at the host limit failed");
+    Require(sceNpServiceCheckerIntCreateRequest(selfNpId, reinterpret_cast<std::int32_t*>(0x10)) != 0, "sceNpServiceCheckerIntCreateRequest", "unwritable request output was accepted");
+    Require(sceNpServiceCheckerIntCreateRequest(selfNpId, &boundaryId) == 0 && boundaryId != lastId, "sceNpServiceCheckerIntCreateRequest", "creating a request after destroy failed");
+    Require(sceNpServiceCheckerIntDestroyRequest(boundaryId) == 0, "sceNpServiceCheckerIntDestroyRequest", "destroying the replacement request failed");
+    sceNpServiceCheckerIntFinalize();
+    Require(sceNpServiceCheckerIntCreateRequest(selfNpId, &boundaryId) == ServiceNotInitialized, "sceNpServiceCheckerIntCreateRequest", "a request was created after finalization");
+}
+
 void CheckLookupNet() {
     constexpr int NotInitialized = static_cast<int>(0x80550702u);
     constexpr int InsufficientArgumentNet = static_cast<int>(0x8055070Cu);
@@ -642,7 +699,7 @@ void CheckTitleContextsA() {
     while (created < 32) {
         const int context = sceNpLookupCreateTitleCtxA(created == 0 ? -1 : 1);
         if (context == TooManyObjects) break;
-        Require(context > 0 && context < WordFilterTitleCtxBase, "sceNpLookupCreateTitleCtxA", "a lookup context id was not returned");
+        Require(context > 0 && (static_cast<std::uint32_t>(context) & 0xF0000000u) == static_cast<std::uint32_t>(LookupTitleCtxBase), "sceNpLookupCreateTitleCtxA", "a lookup context id was not returned");
         lookups[created++] = context;
     }
     Require(created > 0, "sceNpLookupCreateTitleCtxA", "no context was created");
@@ -651,9 +708,171 @@ void CheckTitleContextsA() {
     for (int index = 0; index < created; ++index) Require(sceNpLookupDeleteTitleCtx(lookups[index]) == 0, "sceNpLookupCreateTitleCtxA", "an A context could not be deleted");
 
     const int filter = sceNpWordFilterCreateTitleCtxA(-1);
-    Require(filter > WordFilterTitleCtxBase, "sceNpWordFilterCreateTitleCtxA", "a word filter context id was not returned");
+    Require(filter > 0 && (static_cast<std::uint32_t>(filter) & 0xFF000000u) == static_cast<std::uint32_t>(WordFilterTitleCtxBase), "sceNpWordFilterCreateTitleCtxA", "a word filter context id was not returned");
     Require(sceNpLookupDeleteTitleCtx(filter) == InvalidId, "sceNpWordFilterCreateTitleCtxA", "the context was created among the lookup contexts");
     Require(sceNpWordFilterDeleteTitleCtx(filter) == 0, "sceNpWordFilterCreateTitleCtxA", "the context could not be deleted");
+}
+
+void CheckTruncatedAsyncParam() {
+    std::size_t pageSize = 0;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    pageSize = static_cast<std::size_t>(info.dwPageSize);
+    auto* pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    pageSize = rawPageSize > 0 ? static_cast<std::size_t>(rawPageSize) : 4096;
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* pages = mapped == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(mapped);
+#endif
+    Require(pages != nullptr, "CheckTruncatedAsyncParam", "allocating two pages failed");
+    if (!pages) return;
+    bool guarded = false;
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    guarded = VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0;
+#else
+    guarded = mprotect(pages + pageSize, pageSize, PROT_NONE) == 0;
+#endif
+    Require(guarded, "CheckTruncatedAsyncParam", "protecting guard page failed");
+    if (guarded) {
+        auto* truncatedParam = reinterpret_cast<std::uint64_t*>(pages + pageSize - sizeof(std::uint64_t));
+        *truncatedParam = 0x18;
+        const int lookupCtx = sceNpLookupCreateTitleCtx(selfNpId);
+        const int wordFilterCtx = sceNpWordFilterCreateTitleCtx(selfNpId);
+        Require(lookupCtx > 0 && (static_cast<std::uint32_t>(lookupCtx) & 0xF0000000u) == static_cast<std::uint32_t>(LookupTitleCtxBase) &&
+                    wordFilterCtx > 0 && (static_cast<std::uint32_t>(wordFilterCtx) & 0xFF000000u) == static_cast<std::uint32_t>(WordFilterTitleCtxBase),
+                "CheckTruncatedAsyncParam", "creating contexts failed");
+        errno = 71;
+        Require(sceNpLookupCreateAsyncRequest(lookupCtx, truncatedParam) == InvalidArgument, "sceNpLookupCreateAsyncRequest", "a truncated 0x18-byte async parameter crossing a guard page was taken");
+        Require(errno == 71, "sceNpLookupCreateAsyncRequest", "errno was not preserved on truncated async parameter");
+        errno = 71;
+        Require(sceNpWordFilterCreateAsyncRequest(wordFilterCtx, truncatedParam) == InvalidArgument, "sceNpWordFilterCreateAsyncRequest", "a truncated 0x18-byte async parameter crossing a guard page was taken");
+        Require(errno == 71, "sceNpWordFilterCreateAsyncRequest", "errno was not preserved on truncated async parameter");
+        Require(sceNpLookupDeleteTitleCtx(lookupCtx) == 0, "sceNpLookupDeleteTitleCtx", "deleting lookup context failed");
+        Require(sceNpWordFilterDeleteTitleCtx(wordFilterCtx) == 0, "sceNpWordFilterDeleteTitleCtx", "deleting word filter context failed");
+    }
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 2);
+#endif
+}
+
+using CopyStoredTimeout = int (*)(int, int*, std::uint32_t*, std::uint32_t*, std::uint32_t*, std::uint32_t*);
+
+CopyStoredTimeout FindCopyStoredTimeout() {
+#ifdef _WIN32
+    HMODULE module = GetModuleHandleA("libSceNpUtility.prx");
+    if (!module) return nullptr;
+    return reinterpret_cast<CopyStoredTimeout>(GetProcAddress(module, "NpUtilityCopyStoredTimeout_nid_no_patch"));
+#else
+    void* handle = dlopen(nullptr, RTLD_NOW);
+    if (!handle) return nullptr;
+    auto* found = reinterpret_cast<CopyStoredTimeout>(dlsym(handle, "NpUtilityCopyStoredTimeout_nid_no_patch"));
+    dlclose(handle);
+    return found;
+#endif
+}
+
+void StartWordFilter(int reqId) {
+    sceNpWordFilterCensorComment(reqId, "word", nullptr);
+}
+
+struct NpServiceCalls {
+    const char* name;
+    int (APS5_VABI *createTitleCtx)(const void*);
+    int (APS5_VABI *createRequest)(int);
+    int (APS5_VABI *createAsyncRequest)(int, const std::uint64_t*);
+    int (APS5_VABI *setTimeout)(int, int, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
+    int (APS5_VABI *abortRequest)(int);
+    int (APS5_VABI *pollAsync)(int, int*);
+    int (APS5_VABI *waitAsync)(int, int*);
+    int (APS5_VABI *deleteRequest)(int);
+    int (APS5_VABI *deleteTitleCtx)(int);
+    void (*start)(int);
+    std::uint32_t titleCtxMask;
+    std::uint32_t titleCtxBits;
+    std::uint32_t requestMask;
+    std::uint32_t requestBits;
+    int synchronousPoll;
+};
+
+void RequireStoredTimeout(CopyStoredTimeout copyStoredTimeout, int id, int resolveRetry, std::uint32_t resolveTimeout, std::uint32_t connTimeout, std::uint32_t sendTimeout, std::uint32_t recvTimeout, const char* name) {
+    int storedRetry = -1;
+    std::uint32_t storedResolve = 1;
+    std::uint32_t storedConn = 1;
+    std::uint32_t storedSend = 1;
+    std::uint32_t storedRecv = 1;
+    Require(copyStoredTimeout != nullptr, name, "stored timeouts cannot be read");
+    if (!copyStoredTimeout) return;
+    Require(copyStoredTimeout(id, &storedRetry, &storedResolve, &storedConn, &storedSend, &storedRecv) == 0, name, "reading a stored timeout failed");
+    Require(storedRetry == resolveRetry && storedResolve == resolveTimeout && storedConn == connTimeout && storedSend == sendTimeout && storedRecv == recvTimeout,
+            name, "the stored timeout values did not match");
+}
+
+void CheckLookupWordFilterIdsAndTimeouts() {
+    const NpServiceCalls services[] = {
+        {"sceNpLookup", sceNpLookupCreateTitleCtx, sceNpLookupCreateRequest, sceNpLookupCreateAsyncRequest, sceNpLookupSetTimeout, sceNpLookupAbortRequest, sceNpLookupPollAsync, sceNpLookupWaitAsync, sceNpLookupDeleteRequest, sceNpLookupDeleteTitleCtx, StartLookup, 0xF0000000u, 0x40000000u, 0xF0000000u, 0x20000000u, LookupSynchronousRequest},
+        {"sceNpWordFilter", sceNpWordFilterCreateTitleCtx, sceNpWordFilterCreateRequest, sceNpWordFilterCreateAsyncRequest, sceNpWordFilterSetTimeout, sceNpWordFilterAbortRequest, sceNpWordFilterPollAsync, sceNpWordFilterWaitAsync, sceNpWordFilterDeleteRequest, sceNpWordFilterDeleteTitleCtx, StartWordFilter, 0xFF000000u, 0x04000000u, 0xFF000000u, 0x02000000u, InvalidId},
+    };
+    const CopyStoredTimeout copyStoredTimeout = FindCopyStoredTimeout();
+    Require(sceNpLookupSetTimeout(1, 1, 0, 0, 0, 0) == InvalidId, "sceNpLookupSetTimeout", "an id with no service bits was taken");
+    Require(sceNpWordFilterSetTimeout(1, 1, 0, 0, 0, 0) == InvalidId, "sceNpWordFilterSetTimeout", "an id with no service bits was taken");
+    Require(sceNpLookupAbortRequest(1) == InvalidId, "sceNpLookupAbortRequest", "an id with no service bits was taken");
+    int unused = 7;
+    Require(sceNpLookupPollAsync(1, &unused) == InvalidId && unused == 7, "sceNpLookupPollAsync", "an id with no service bits was taken");
+    Require(sceNpWordFilterWaitAsync(1, &unused) == InvalidId && unused == 7, "sceNpWordFilterWaitAsync", "an id with no service bits was taken");
+
+    for (const NpServiceCalls& owner : services) {
+        const int context = owner.createTitleCtx(selfNpId);
+        Require(context > 0 && (static_cast<std::uint32_t>(context) & owner.titleCtxMask) == owner.titleCtxBits, owner.name, "a title context id did not carry its service bits");
+        const int sync = owner.createRequest(context);
+        Require(sync > 0 && (static_cast<std::uint32_t>(sync) & owner.requestMask) == owner.requestBits, owner.name, "a request id did not carry its service bits");
+        const int async = owner.createAsyncRequest(context, asyncParam);
+        Require(async > 0 && (static_cast<std::uint32_t>(async) & owner.requestMask) == owner.requestBits, owner.name, "an asynchronous request id did not carry its service bits");
+
+        for (const NpServiceCalls& caller : services) {
+            Require(caller.setTimeout(context, 3, 1000000, 10000000, 10000000, 10000000) == 0, caller.name, "SetTimeout did not find a title context by its service bits");
+            RequireStoredTimeout(copyStoredTimeout, context, 3, 1000000, 10000000, 10000000, 10000000, caller.name);
+            Require(caller.setTimeout(async, 4, 2000000, 20000000, 20000000, 20000000) == 0, caller.name, "SetTimeout did not find a request by its service bits");
+            RequireStoredTimeout(copyStoredTimeout, async, 4, 2000000, 20000000, 20000000, 20000000, caller.name);
+            Require(caller.setTimeout(context, 0, 0, 0, 0, 0) == InvalidArgument, caller.name, "settings without any effect were taken");
+            RequireStoredTimeout(copyStoredTimeout, context, 3, 1000000, 10000000, 10000000, 10000000, caller.name);
+            Require(caller.abortRequest(context) == InvalidId, caller.name, "AbortRequest took a title context id");
+            int result = 7;
+            Require(caller.pollAsync(context, &result) == InvalidId && result == 7, caller.name, "PollAsync took a title context id");
+            Require(caller.waitAsync(context, &result) == InvalidId && result == 7, caller.name, "WaitAsync took a title context id");
+            Require(caller.pollAsync(sync, &result) == caller.synchronousPoll && result == 7, caller.name, "a synchronous request was not refused");
+            Require(caller.waitAsync(sync, &result) == caller.synchronousPoll && result == 7, caller.name, "a synchronous request was not refused");
+            Require(caller.pollAsync(async, &result) == PollRunning && result == 7, caller.name, "PollAsync did not find a request by its service bits");
+        }
+
+        owner.start(async);
+        for (const NpServiceCalls& caller : services) {
+            int result = 7;
+            Require(caller.pollAsync(async, &result) == PollFinished && result == SignedOut, caller.name, "PollAsync did not see a request finished by its service bits");
+            Require(caller.waitAsync(async, &result) == 0 && result == SignedOut, caller.name, "WaitAsync did not find a request by its service bits");
+        }
+
+        const int aborted = owner.createAsyncRequest(context, asyncParam);
+        Require(aborted > 0, owner.name, "creating an abort request failed");
+        for (const NpServiceCalls& caller : services) {
+            if (caller.abortRequest == owner.abortRequest) continue;
+            Require(caller.abortRequest(aborted) == 0, caller.name, "AbortRequest did not find a request by its service bits");
+            int result = 7;
+            Require(owner.pollAsync(aborted, &result) == PollFinished && result == Aborted, owner.name, "a cross-service abort did not finish the request");
+            break;
+        }
+
+        Require(owner.deleteRequest(sync) == 0, owner.name, "deleting the synchronous request failed");
+        Require(owner.deleteRequest(async) == 0, owner.name, "deleting the asynchronous request failed");
+        Require(owner.deleteRequest(aborted) == 0, owner.name, "deleting the aborted request failed");
+        Require(owner.deleteTitleCtx(context) == 0, owner.name, "deleting the title context failed");
+        Require(sceNpLookupSetTimeout(context, 1, 0, 0, 0, 0) == InvalidId, "sceNpLookupSetTimeout", "a deleted title context was found");
+        Require(sceNpWordFilterSetTimeout(async, 1, 0, 0, 0, 0) == InvalidId, "sceNpWordFilterSetTimeout", "a deleted request was found");
+    }
 }
 
 int main() {
@@ -670,11 +889,14 @@ int main() {
     CheckNpUtilityPayloads();
     CheckServiceChecker2();
     CheckTitleMetadataRequests();
+    CheckRequestTableCaps();
     CheckLookup();
     CheckWordFilter();
     CheckLookupAsync();
     CheckWordFilterAsync();
     CheckTitleContextsA();
+    CheckTruncatedAsyncParam();
+    CheckLookupWordFilterIdsAndTimeouts();
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     if (failures != 0) return 1;

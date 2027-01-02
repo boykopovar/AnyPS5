@@ -1,6 +1,8 @@
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "SceTypes.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
+#include "prx/libSceSystemService/DateTimeLocale.hpp"
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,12 +39,15 @@ constexpr int Throws = -100;
 int Query(int paramId, const char* variable) {
     int value = -12345;
     try {
+        errno = 71;
         Require(sceSystemServiceParamGetInt(paramId, &value) == SYSTEM_SERVICE_OK, "parameter answers");
+        Require(errno == 71, "format query preserves errno");
     } catch (const std::runtime_error& error) {
         const std::string text = error.what();
         Require(value == -12345, "a refused value leaves the output untouched");
         Require(text.find(variable) != std::string::npos, "the error names the variable");
-        Require(text.find("or auto, not") != std::string::npos, "the error says auto is accepted");
+        const char* accepted = std::strcmp(variable, "ANYPS5_TIME_FORMAT") == 0 ? "auto or host, not" : "or auto, not";
+        Require(text.find(accepted) != std::string::npos, "the error lists the accepted words");
         return Throws;
     }
     return value;
@@ -107,6 +112,22 @@ void RequireNeighbours() {
     SetBoth(nullptr, nullptr);
 }
 
+void RequireStrftimeExtensions() {
+    using namespace SystemServiceDateTime;
+    Require(DateFormatOfStrftime("%+4Y-%m-%d") == DATE_FORMAT_YYYYMMDD, "plus flag on YMD strftime date pattern");
+    Require(DateFormatOfStrftime("%d/%m/%+4Y") == DATE_FORMAT_DDMMYYYY, "plus flag on DMY strftime date pattern");
+    Require(DateFormatOfStrftime("%v") == DATE_FORMAT_DDMMYYYY, "BSD %v composite date specifier");
+    Require(TimeFormatOfStrftime("%+2H:%M:%S") == TIME_FORMAT_24HOUR, "plus flag on 24-hour strftime time pattern");
+    Require(TimeFormatOfStrftime("%+2I:%M %p") == TIME_FORMAT_12HOUR, "plus flag on 12-hour strftime time pattern");
+    Require(DateFormatOfStrftime("%v %d") == std::nullopt, "duplicate day after %v is rejected");
+    Require(DateFormatOfStrftime("%+4Y-%m") == std::nullopt, "incomplete date pattern with plus flag is rejected");
+    Require(DateFormatOfStrftime("%+") == std::nullopt, "dangling plus flag in date pattern is rejected");
+    Require(TimeFormatOfStrftime("%+2H:%M %p") == std::nullopt, "ambiguous 12/24-hour pattern with plus flag is rejected");
+    Require(TimeFormatOfStrftime("%+") == std::nullopt, "dangling plus flag in time pattern is rejected");
+    Require(DateFormatOfStrftime("%4+Y-%m-%d") == std::nullopt, "plus flag after width digits in date pattern is rejected");
+    Require(TimeFormatOfStrftime("%2+H:%M:%S") == std::nullopt, "plus flag after width digits in time pattern is rejected");
+}
+
 #ifdef __linux__
 int Notices(const std::string& path) {
     std::ifstream stream(path);
@@ -155,9 +176,15 @@ int RunHostCase(char** argument) {
 
 int main(int argc, char** argv) {
     if (argc == 1) {
+        SetBoth("auto", "auto");
+        const int date = DateFormat();
+        const int time = TimeFormat();
+        Require(date >= 0 && date <= 2 && time >= 0 && time <= 1, "automatic formats are console values");
+        Require(DateFormat() == date && TimeFormat() == time, "automatic formats agree on repeat");
         RequireExplicitValues();
         RequireRefusedValues();
         RequireNeighbours();
+        RequireStrftimeExtensions();
         return 0;
     }
 #ifdef __linux__

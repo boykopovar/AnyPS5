@@ -6,11 +6,22 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 void SetLanguage(const char* value) {
 #ifdef _WIN32
@@ -22,11 +33,22 @@ void SetLanguage(const char* value) {
 
 int Language() {
     int value = -1;
+    errno = 71;
     Require(sceSystemServiceParamGetInt(SYSTEM_SERVICE_PARAM_ID_LANG, &value) == SYSTEM_SERVICE_OK);
+    Require(errno == 71);
     int sameValue = -1;
+    errno = 71;
     Require(sceSystemServiceParamGetInt(SYSTEM_SERVICE_PARAM_ID_400, &sameValue) == SYSTEM_SERVICE_OK);
+    Require(errno == 71);
     Require(sameValue == value);
     return value;
+}
+
+int HostLanguage() {
+    errno = 71;
+    const int language = SystemServiceHostLanguage();
+    Require(errno == 71);
+    return language;
 }
 
 bool ParameterRejected(int paramId) {
@@ -65,9 +87,14 @@ int main() {
         Require(value == -12345);
     }
     SetLanguage(nullptr);
-    Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ENGLISH_US);
+    const int firstLanguage = Language();
+    Require(firstLanguage == HostLanguage());
     SetLanguage("");
-    Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ENGLISH_US);
+    const int emptyLanguage = Language();
+    Require(emptyLanguage == HostLanguage());
+    SetLanguage("auto");
+    const int autoLanguage = Language();
+    Require(autoLanguage == HostLanguage());
     SetLanguage("21");
     Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ARABIC);
     SetLanguage("0");
@@ -99,8 +126,6 @@ int main() {
         Require(sceSystemServiceParamGetInt(paramId, &value) == SYSTEM_SERVICE_OK);
         Require(value == expected);
         Require(sceSystemServiceParamGetInt(paramId, nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
-        errno = 71;
-        Require(sceSystemServiceParamGetInt(paramId, reinterpret_cast<int*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-        Require(errno == 71);
+        Require(Faults([paramId] { sceSystemServiceParamGetInt(paramId, reinterpret_cast<int*>(0x10)); }));
     }
 }

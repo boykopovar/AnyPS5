@@ -77,6 +77,11 @@ class PrepareInputTests(ReleaseNotesCase):
         self.assertEqual(self.body.read_bytes(), b"hi")
         self.assertEqual(self.full.read_bytes(), b"hi")
 
+    def test_directory_input_is_rejected_before_reading(self):
+        self.source.mkdir()
+        with patch.object(Path, "open", side_effect=AssertionError("attempted to open the directory")):
+            self.assertRejectedWithoutOutputs("release note input must be a regular file")
+
 
 class PrepareBodyLimitTests(ReleaseNotesCase):
     def test_body_still_over_limit_after_stripping_is_rejected_and_outputs_kept(self):
@@ -166,6 +171,27 @@ class PrepareWriteTests(ReleaseNotesCase):
 
 
 class PrepareCheckTests(ReleaseNotesCase):
+    def test_check_detects_oversized_output_without_opening_it(self):
+        self.write_source('{"body":"notes"}')
+        self.body.write_bytes(b"notes")
+        self.full.write_bytes(b"notes with stale trailing content")
+        open_file = Path.open
+
+        def open_checked(path, *args, **kwargs):
+            self.assertNotEqual(path, self.full)
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_checked):
+            self.assertFalse(prepare_release_notes.prepare_notes(self.source, self.body, self.full, check=True))
+        self.assertEqual(self.full.read_bytes(), b"notes with stale trailing content")
+
+    def test_check_rejects_a_nonregular_output_before_opening_it(self):
+        self.write_source('{"body":"notes"}')
+        self.body.write_bytes(b"notes")
+        self.full.mkdir()
+        with self.assertRaisesRegex(ValueError, "release note output must be a regular file"):
+            prepare_release_notes.prepare_notes(self.source, self.body, self.full, check=True)
+
     def test_check_is_true_only_when_both_outputs_match_the_stripped_and_full_text(self):
         notes = "## What's Changed\n* " + "x" * LIMIT + "\n## New Contributors\n* n\n"
         stripped = "## New Contributors\n* n\n"
@@ -188,6 +214,21 @@ class PrepareCheckTests(ReleaseNotesCase):
         self.assertFalse(prepare_release_notes.prepare_notes(self.source, self.body, self.full, check=True))
         self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
         self.assertFalse((self.root / "missing").exists())
+
+    def test_check_diagnostics_identify_each_missing_size_and_content_mismatch(self):
+        self.write_source(json.dumps({"body": "notes"}))
+        self.body.write_bytes(b"other")
+        diagnostics = []
+        self.assertFalse(prepare_release_notes.prepare_notes(
+            self.source, self.body, self.full, check=True, diagnostics=diagnostics))
+        self.assertEqual(diagnostics, [(self.body, "content differs"), (self.full, "missing")])
+
+        self.body.write_bytes(b"n")
+        self.full.write_bytes(b"notes")
+        diagnostics.clear()
+        self.assertFalse(prepare_release_notes.prepare_notes(
+            self.source, self.body, self.full, check=True, diagnostics=diagnostics))
+        self.assertEqual(diagnostics, [(self.body, "size differs")])
 
 
 class PrepareDistinctPathTests(ReleaseNotesCase):
@@ -223,6 +264,15 @@ class PrepareDistinctPathTests(ReleaseNotesCase):
 
 
 class PrepareDestinationTests(ReleaseNotesCase):
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX named pipes")
+    def test_write_preserves_a_named_pipe_destination(self):
+        self.write_source('{"body":"notes"}')
+        os.mkfifo(self.full)
+        with self.assertRaisesRegex(ValueError, "release note output must be a regular file"):
+            prepare_release_notes.prepare_notes(self.source, self.body, self.full)
+        self.assertFalse(self.body.exists())
+        self.assertTrue(self.full.is_fifo())
+
     def link(self, name, target):
         path = self.root / name
         try:
@@ -287,6 +337,13 @@ class PrepareFailureCleanupTests(ReleaseNotesCase):
             prepare_release_notes.prepare_notes(self.source, self.body, self.full)
         self.assertOutputsKept()
 
+    def test_invalid_unicode_leaves_missing_output_directories_uncreated(self):
+        self.write_source('{"body":"\\ud800"}')
+        missing = self.root / "new"
+        with self.assertRaises(UnicodeEncodeError):
+            prepare_release_notes.prepare_notes(self.source, missing / "body.md", missing / "full.md")
+        self.assertFalse(missing.exists())
+
     def test_failed_replace_keeps_outputs_and_removes_temporaries(self):
         self.write_source(json.dumps({"body": "## New Contributors\n* a\n"}))
         with patch.object(prepare_release_notes.os, "replace", side_effect=OSError("replace refused")), \
@@ -335,6 +392,16 @@ class ReleaseBodyTests(unittest.TestCase):
                          prefix + "# Top\nkeep")
         self.assertEqual(prepare_release_notes.release_body(prefix + "## What's Changed\n* a\n"), prefix)
 
+    def test_over_limit_preserves_indented_and_tab_separated_heading(self):
+        changes = "## What's Changed\n* " + "x" * LIMIT + "\n"
+        suffix = "   ##\tNew Contributors ##\r\n* newcomer\n"
+        self.assertEqual(prepare_release_notes.release_body(changes + suffix), suffix)
+
+    def test_decorated_changes_heading_keeps_following_notes(self):
+        changes = "  ##\tWhat's Changed  ##\n* " + "x" * LIMIT + "\n"
+        suffix = "## Upgrade Notes\n* preserved\n"
+        self.assertEqual(prepare_release_notes.release_body(changes + suffix), suffix)
+
 
 class MainTests(ReleaseNotesCase):
     def run_main(self, argv):
@@ -371,6 +438,22 @@ class MainTests(ReleaseNotesCase):
         self.assertEqual(self.run_main(self.arguments())[0], 0)
         self.assertEqual(self.run_main(self.arguments("--check")), (0, "", ""))
 
+    def test_check_details_name_stale_outputs_without_showing_note_text(self):
+        self.write_source(json.dumps({"body": "secret release notes"}))
+        self.body.write_bytes(b"secret release texts")
+        code, stdout, stderr = self.run_main(self.arguments("--check", "--check-details"))
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn(f"{self.body}: content differs", stderr)
+        self.assertIn(f"{self.full}: missing", stderr)
+        self.assertNotIn("secret release", stderr)
+        self.assertEqual(self.body.read_bytes(), b"secret release texts")
+        self.assertFalse(self.full.exists())
+
+    def test_check_details_requires_check_mode(self):
+        code, stdout, stderr = self.run_main(self.arguments("--check-details"))
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("--check-details requires --check", stderr)
+
     def test_input_and_output_errors_exit_two_with_a_message_and_no_traceback(self):
         self.write_source("{")
         code, stdout, stderr = self.run_main(self.arguments("--check"))
@@ -390,6 +473,22 @@ class MainTests(ReleaseNotesCase):
         code, _, stderr = self.run_main(["--input", str(self.source)])
         self.assertEqual(code, 2)
         self.assertIn("--body", stderr)
+
+
+class PrepareOutputPathTests(unittest.TestCase):
+    def test_resolve_output_path_returns_a_regular_file_resolved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'notes.md'
+            path.write_text('x', encoding='utf-8')
+            self.assertEqual(prepare_release_notes.resolve_output_path(path), path.resolve())
+
+    @unittest.skipIf(os.name == 'nt', 'symbolic link loops need POSIX symlinks here')
+    def test_resolve_output_path_refuses_a_symbolic_link_loop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            loop = Path(directory) / 'notes.md'
+            os.symlink(loop, loop)
+            with self.assertRaisesRegex(ValueError, 'symbolic link loop'):
+                prepare_release_notes.resolve_output_path(loop)
 
 
 if __name__ == "__main__":

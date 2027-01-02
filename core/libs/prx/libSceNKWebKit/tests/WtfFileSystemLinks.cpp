@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -28,7 +29,7 @@ using NKWebKit::WtfAbi::String;
 
 void Check(bool condition, int line) {
     if (!condition) {
-        std::fprintf(stderr, "WTF FileSystemImpl hardLinkOrCopyFile check failed at line %d\n", line);
+        std::fprintf(stderr, "WTF FileSystemImpl links check failed at line %d\n", line);
         std::abort();
     }
 }
@@ -139,6 +140,38 @@ int main() {
     Require(!hardLinkOrCopyFile(nullPath, Make(GuestPath("/nkwebkit-hard-link-or-copy", "null-target.bin"))));
     Require(!std::filesystem::exists(rootPath / "null-target.bin"));
     Require(!hardLinkOrCopyFile(Make(GuestPath("/nkwebkit-hard-link-or-copy", "source.bin")), nullPath));
+
+    const auto hardLink = &_ZN3WTF14FileSystemImpl8hardLinkERKNS_6StringES3_;
+    const auto inRoot = [](const char* name) { return Make(GuestPath("/nkwebkit-hard-link-or-copy", name)); };
+    ProgramSdk::Install();
+    ProgramSdk::Use(ProgramSdk::Sdk300);
+    Require(!hardLink(inRoot("source.bin"), inRoot("second.bin")) && !std::filesystem::exists(rootPath / "second.bin"));
+    ProgramSdk::Use(ProgramSdk::Sdk900);
+    Require(hardLink(inRoot("source.bin"), inRoot("second.bin")));
+    Require(std::filesystem::equivalent(rootPath / "source.bin", rootPath / "second.bin"));
+    Require(!hardLink(inRoot("source.bin"), inRoot("existing.bin")));
+    Require(ReadFile(rootPath / "existing.bin") == "keep me\n");
+    Require(!hardLink(inRoot("missing.bin"), inRoot("created.bin")));
+    Require(!std::filesystem::exists(rootPath / "created.bin"));
+    Require(!hardLink(nullPath, inRoot("created.bin")) && !hardLink(inRoot("source.bin"), nullPath));
+
+    const auto append = &_ZN3WTF14FileSystemImpl30appendFileContentsToFileHandleERKNS_6StringERi;
+    std::string large((std::size_t{1} << 19) + 12345, '\0');
+    for (std::size_t index = 0; index < large.size(); ++index) large[index] = static_cast<char>(index * 7 + (index >> 9));
+    const std::string exact = large.substr(0, std::size_t{1} << 19);
+    WriteFile(rootPath / "large.bin", large);
+    WriteFile(rootPath / "exact.bin", exact);
+    int target = _ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(inRoot("joined.bin"), 1, true, false);
+    Require(target != -1);
+    Require(append(inRoot("source.bin"), target) && append(inRoot("large.bin"), target) && append(inRoot("empty.bin"), target) && append(inRoot("exact.bin"), target));
+    Require(!append(inRoot("missing.bin"), target) && !append(nullPath, target));
+    _ZN3WTF14FileSystemImpl9closeFileERi(target);
+    Require(target == -1);
+    Require(ReadFile(rootPath / "joined.bin") == contents + large + exact);
+    Require(!append(inRoot("source.bin"), target));
+    int readOnly = _ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(inRoot("source.bin"), 0, true, false);
+    Require(!append(inRoot("large.bin"), readOnly));
+    _ZN3WTF14FileSystemImpl9closeFileERi(readOnly);
 
 #ifndef _WIN32
     struct stat tempStatus {};

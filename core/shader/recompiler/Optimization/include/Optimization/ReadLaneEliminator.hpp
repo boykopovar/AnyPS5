@@ -13,7 +13,7 @@ struct ReadLaneEliminationStats {
 
 class ReadLaneEliminator {
 public:
-    [[nodiscard]] ReadLaneEliminationStats Eliminate(IrProgram& program, std::uint32_t waveSize) const;
+    [[nodiscard]] ReadLaneEliminationStats Eliminate(IrProgram& program, std::uint32_t waveSize, std::uint32_t hostSubgroupSize) const;
 };
 
 }

@@ -19,12 +19,13 @@ void Require(bool condition, const char* message) {
 }
 
 template<typename TAction>
-void RequireInvalidArgument(TAction action, const char* message) {
+void RequireFault(TAction action, const char* message) {
     try {
         action();
-    } catch (const std::invalid_argument&) {
+    } catch (const std::runtime_error& error) {
+        const std::string text = error.what();
+        Require(text.starts_with("SSL_get_ex_data_nid_postfix") && text.find("faults on") != std::string::npos, message);
         return;
-    } catch (const std::exception&) {
     }
     Require(false, message);
 }
@@ -182,8 +183,8 @@ void VerifySslGetExData() {
     Require(SSL_get_ex_data_nid_postfix(&ssl, -1) == nullptr, "a negative index returns null");
 
     LibreSslSsl noInternal{};
-    RequireInvalidArgument([&] { SSL_get_ex_data_nid_postfix(&noInternal, 0); }, "a null internal state throws");
-    RequireInvalidArgument([&] { SSL_get_ex_data_nid_postfix(nullptr, 0); }, "a null connection throws");
+    RequireFault([&] { SSL_get_ex_data_nid_postfix(&noInternal, 0); }, "a null internal state faults");
+    RequireFault([&] { SSL_get_ex_data_nid_postfix(nullptr, 0); }, "a null connection faults");
 }
 
 int APS5_VABI NewCallback(void*, void*, LibreSslExData*, int, std::int64_t, void*) {

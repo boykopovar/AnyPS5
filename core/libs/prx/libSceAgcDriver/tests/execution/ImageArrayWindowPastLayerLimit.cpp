@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ExecutionHelpers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -52,11 +53,6 @@ alignas(256) constexpr std::array<std::uint32_t, 11> SampleOnlyCode{
     0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf09c0f20, 0x00820602, 0x34020085, 0xbf8c3f70,
     0xe0781000, 0x80010601, 0xbf810000,
 };
-
-std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
-    const auto address = reinterpret_cast<std::uintptr_t>(data);
-    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
-}
 
 std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t baseArray = BaseArray, std::uint32_t lastArray = LastArray, bool dccClear = false) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
@@ -167,11 +163,11 @@ int main() {
         const auto limit = limits.maxImageArrayLayers;
         Require(limit != 0u, "the device reports no maxImageArrayLayers");
         if (limit >= MaxGuestLayers - 1u) {
-            std::fprintf(stderr, "skipped: maxImageArrayLayers %u leaves no encodable over-limit array index below %u\n", limit, MaxGuestLayers);
+            std::fprintf(stderr, "skipped, the device reports maxImageArrayLayers %u, which leaves no encodable over-limit array index below %u\n", limit, MaxGuestLayers);
             return VulkanTestSkipped;
         }
         if (limit + 1u > limits.maxImageDimension2D / 2u) {
-            std::fprintf(stderr, "skipped: maxImageArrayLayers %u needs %u physical rows but maxImageDimension2D %u permits %u\n", limit, 2u * (limit + 1u), limits.maxImageDimension2D, limits.maxImageDimension2D / 2u);
+            std::fprintf(stderr, "skipped, the device reports maxImageArrayLayers %u, which needs %u physical rows, but its maxImageDimension2D permits %u\n", limit, 2u * (limit + 1u), limits.maxImageDimension2D);
             return VulkanTestSkipped;
         }
         const auto clearResource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(1u, limit + 1u, true));

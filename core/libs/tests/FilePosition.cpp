@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <thread>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -29,12 +30,16 @@ static void Check(bool value, int line) {
 }
 #define Require(value) Check((value), __LINE__)
 
+constexpr int UntouchedErrno = 7;
+
 static void CheckFseekBounds() {
     FileStream file(TemporaryFile::Open());
     Require(fwrite_nid_postfix("0123456789", 1, 10, &file) == 10);
     rewind_nid_postfix(&file);
+    errno = UntouchedErrno;
+    Require(fseek_nid_postfix(&file, -1, SEEK_SET) == -1 && errno == UntouchedErrno);
     errno = 0;
-    Require(fseek_nid_postfix(&file, -1, SEEK_SET) == -1 && errno == EINVAL);
+    Require(fseek_nid_postfix(&file, -2, SEEK_SET) == -1 && errno == EINVAL);
     Require(ftello_nid_postfix(&file) == 0);
     Require(fseek_nid_postfix(&file, -3, SEEK_END) == 0 && ftello_nid_postfix(&file) == 7);
     Require(fgetc_nid_postfix(&file) == '7');
@@ -61,15 +66,18 @@ static void CheckRejectedBufferedSeeks() {
     const int endOfFile = feof_nid_postfix(reader);
     const int error = ferror_nid_postfix(reader);
     const std::int64_t negative = -1;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        errno = 0;
+    const std::int64_t belowNegativeOne = -2;
+    for (int attempt = 0; attempt < 7; ++attempt) {
+        errno = UntouchedErrno;
         const int result = attempt == 0 ? fsetpos_nid_postfix(reader, &negative) :
             attempt == 1 ? fseeko_nid_postfix(reader, -1, SEEK_SET) :
-            attempt == 2 ? fseek_nid_postfix(reader, -5, SEEK_CUR) :
-            attempt == 3 ? fseeko_nid_postfix(reader, -9, SEEK_END) :
+            attempt == 2 ? fsetpos_nid_postfix(reader, &belowNegativeOne) :
+            attempt == 3 ? fseeko_nid_postfix(reader, -2, SEEK_SET) :
+            attempt == 4 ? fseek_nid_postfix(reader, -5, SEEK_CUR) :
+            attempt == 5 ? fseeko_nid_postfix(reader, -9, SEEK_END) :
             fseeko_nid_postfix(reader, std::numeric_limits<std::int64_t>::max(), SEEK_CUR);
         Require(result == -1);
-        Require(errno == (attempt == 4 ? 84 : 22));
+        Require(errno == (attempt < 2 ? UntouchedErrno : attempt == 6 ? 84 : 22));
         Require(ftello_nid_postfix(reader) == 4);
         Require(feof_nid_postfix(reader) == endOfFile);
         Require(ferror_nid_postfix(reader) == error);
@@ -83,8 +91,10 @@ static void CheckRejectedBufferedSeeks() {
     Require(ferror_nid_postfix(reader) == error);
     Require(fgetc_nid_postfix(reader) == '5');
     Require(ungetc_nid_postfix('X', reader) == 'X');
+    errno = UntouchedErrno;
+    Require(fseeko_nid_postfix(reader, -1, SEEK_SET) == -1 && errno == UntouchedErrno);
     errno = 0;
-    Require(fseeko_nid_postfix(reader, -1, SEEK_SET) == -1 && errno == 22);
+    Require(fseeko_nid_postfix(reader, -2, SEEK_SET) == -1 && errno == 22);
     Require(ftello_nid_postfix(reader) == 4);
     Require(feof_nid_postfix(reader) == endOfFile);
     Require(ferror_nid_postfix(reader) == error);
@@ -125,8 +135,11 @@ static void CheckFailedSeekKeepsPosition() {
     std::int64_t position = -1;
     Require(fgetpos_nid_postfix(&file, &position) == 0 && position == 4);
     const std::int64_t negative = -1;
+    errno = UntouchedErrno;
+    Require(fsetpos_nid_postfix(&file, &negative) == -1 && errno == UntouchedErrno);
+    const std::int64_t belowNegativeOne = -2;
     errno = 0;
-    Require(fsetpos_nid_postfix(&file, &negative) == -1 && errno == EINVAL);
+    Require(fsetpos_nid_postfix(&file, &belowNegativeOne) == -1 && errno == EINVAL);
     Require(fgetpos_nid_postfix(&file, &position) == 0 && position == 4);
     Require(fgetc_nid_postfix(&file) == '4');
     errno = 0;
@@ -137,6 +150,15 @@ static void CheckFailedSeekKeepsPosition() {
     Require(fseeko_nid_postfix(&file, -9, SEEK_END) == -1 && errno == EINVAL);
     Require(fgetpos_nid_postfix(&file, &position) == 0 && position == 6);
     Require(fgetc_nid_postfix(&file) == '6');
+    Require(ungetc_nid_postfix('X', &file) == 'X');
+    errno = 0;
+    Require(fseeko_nid_postfix(&file, -9, SEEK_END) == -1 && errno == EINVAL);
+    Require(fgetpos_nid_postfix(&file, &position) == 0 && position == 6);
+    errno = 0;
+    Require(fseeko_nid_postfix(&file, std::numeric_limits<std::int64_t>::max(), SEEK_END) == -1 && errno == 84);
+    Require(fgetpos_nid_postfix(&file, &position) == 0 && position == 6);
+    Require(fgetc_nid_postfix(&file) == 'X');
+    Require(fgetc_nid_postfix(&file) == '7');
     file.Close();
 }
 
@@ -152,7 +174,117 @@ static void CheckSeekFromEndAfterBufferedWrite() {
     file.Close();
 }
 
+#ifdef _WIN32
+using Seek = int (APS5_VABI*)(FileStream*, std::int64_t, int);
+
+struct Pipe {
+    int ends[2] = {-1, -1};
+
+    Pipe() {
+        Require(::_pipe(ends, 4096, _O_BINARY) == 0);
+    }
+    ~Pipe() { Close(0); Close(1); }
+    Pipe(const Pipe&) = delete;
+    Pipe& operator=(const Pipe&) = delete;
+
+    void Close(int end) {
+        if (ends[end] < 0) return;
+        ::_close(ends[end]);
+        ends[end] = -1;
+    }
+
+    std::FILE* Open(int end) {
+        auto* native = ::_fdopen(ends[end], end == 0 ? "rb" : "wb");
+        Require(native != nullptr);
+        ends[end] = -1;
+        return native;
+    }
+
+    void Write(std::string_view text) {
+        Require(::_write(ends[1], text.data(), static_cast<unsigned>(text.size())) == static_cast<int>(text.size()));
+    }
+
+    std::string Read() {
+        char bytes[16];
+        DWORD ready = 0;
+        const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(ends[0]));
+        Require(::PeekNamedPipe(handle, nullptr, 0, nullptr, &ready, nullptr) != 0);
+        const int count = ready == 0 ? 0 : ::_read(ends[0], bytes, sizeof(bytes));
+        return count > 0 ? std::string(bytes, static_cast<std::size_t>(count)) : std::string();
+    }
+};
+
+static void CheckRefused(Seek seek, FileStream& stream, std::int64_t offset, int origin, int expectedErrno) {
+    errno = UntouchedErrno;
+    Require(seek(&stream, offset, origin) == -1);
+    Require(errno == expectedErrno);
+}
+
+static void CheckAccepted(Seek seek, FileStream& stream) {
+    errno = UntouchedErrno;
+    Require(seek(&stream, 0, SEEK_CUR) == 0);
+    Require(errno == UntouchedErrno);
+    Require(feof_nid_postfix(&stream) == 0 && ferror_nid_postfix(&stream) == 0);
+}
+
+constexpr int GuestEpipe = 32;
+constexpr int GuestEspipe = 29;
+
+static void CheckPipeReaderSeeks(Seek seek) {
+    Pipe pipe;
+    FileStream reader(pipe.Open(0));
+    CheckAccepted(seek, reader);
+    CheckRefused(seek, reader, 1, SEEK_CUR, GuestEspipe);
+    CheckRefused(seek, reader, -1, SEEK_CUR, GuestEspipe);
+    CheckRefused(seek, reader, 0, SEEK_SET, GuestEspipe);
+    CheckRefused(seek, reader, 5, SEEK_SET, GuestEspipe);
+    CheckRefused(seek, reader, -1, SEEK_SET, UntouchedErrno);
+    CheckRefused(seek, reader, -2, SEEK_SET, GuestEspipe);
+    CheckRefused(seek, reader, 0, SEEK_END, GuestEspipe);
+    CheckRefused(seek, reader, -1, SEEK_END, GuestEspipe);
+    CheckRefused(seek, reader, 0, 3, EINVAL);
+    pipe.Write("01");
+    CheckAccepted(seek, reader);
+    Require(fgetc_nid_postfix(&reader) == '0');
+    CheckRefused(seek, reader, 0, SEEK_CUR, GuestEspipe);
+    Require(fgetc_nid_postfix(&reader) == '1');
+    CheckAccepted(seek, reader);
+    Require(ungetc_nid_postfix('Y', &reader) == 'Y');
+    CheckRefused(seek, reader, 0, SEEK_CUR, GuestEspipe);
+    Require(fgetc_nid_postfix(&reader) == 'Y');
+    CheckAccepted(seek, reader);
+    pipe.Close(1);
+    Require(fgetc_nid_postfix(&reader) == EOF && feof_nid_postfix(&reader) != 0);
+    CheckAccepted(seek, reader);
+    reader.Close();
+}
+
+static void CheckPipeWriterSeeks(Seek seek) {
+    Pipe pipe;
+    FileStream writer(pipe.Open(1));
+    CheckAccepted(seek, writer);
+    Require(fwrite_nid_postfix("ab", 1, 2, &writer) == 2);
+    Require(pipe.Read().empty());
+    CheckAccepted(seek, writer);
+    Require(pipe.Read() == "ab");
+    Require(fwrite_nid_postfix("cd", 1, 2, &writer) == 2);
+    CheckRefused(seek, writer, 0, SEEK_SET, GuestEspipe);
+    Require(pipe.Read() == "cd");
+    Require(fwrite_nid_postfix("ef", 1, 2, &writer) == 2);
+    pipe.Close(0);
+    CheckRefused(seek, writer, 0, SEEK_CUR, GuestEpipe);
+    Require(ferror_nid_postfix(&writer) != 0);
+    writer.Close();
+}
+#endif
+
 int main() {
+#ifdef _WIN32
+    for (const Seek seek : {&fseek_nid_postfix, &fseeko_nid_postfix}) {
+        CheckPipeReaderSeeks(seek);
+        CheckPipeWriterSeeks(seek);
+    }
+#endif
     CheckRejectedBufferedSeeks();
     CheckConcurrentRelativeSeeks();
     CheckFseekBounds();
@@ -180,7 +312,7 @@ int main() {
     Require(fsetpos_nid_postfix(&reread, &third) == 0);
     Require(feof_nid_postfix(&reread) == 0);
     Require(fgetc_nid_postfix(&reread) == 'i');
-    const std::int64_t negative = -1;
+    const std::int64_t negative = -2;
     errno = 0;
     Require(fsetpos_nid_postfix(&reread, &negative) != 0);
     Require(errno == EINVAL);
@@ -191,7 +323,6 @@ int main() {
     Require(_pipe(descriptors, 4096, _O_BINARY) == 0);
     FileStream pipe(_fdopen(descriptors[0], "rb"));
     Require(_close(descriptors[1]) == 0);
-    Require(CloseHandle(reinterpret_cast<HANDLE>(_get_osfhandle(descriptors[0]))) != 0);
 #else
     Require(::pipe(descriptors) == 0);
     FileStream pipe(::fdopen(descriptors[0], "rb"));
@@ -205,11 +336,7 @@ int main() {
     Require(fgetpos_nid_postfix(&pipe, &position) != 0);
     Require(errno == expectedError);
     Require(position == 123);
-#ifdef _WIN32
-    Require(std::fclose(pipe.GetHandle()) == EOF);
-#else
     pipe.Close();
-#endif
 
     FileStream probe(TemporaryFile::Open());
     auto* unmapped = reinterpret_cast<std::int64_t*>(std::uintptr_t{0x10});

@@ -120,6 +120,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <string>
 #include "PemReadBio.hpp"
 
@@ -172,7 +173,14 @@ void* Pkcs8ToKey(const LibreSsl::Pkcs8Key& info, const char* function) {
     }
     EVP_PKEY_set1_RSA_nid_postfix(pkey, nullptr);
     const unsigned char* key = info.key;
-    if (!DecodeOldRsaKey(pkey, &key, info.keyLength, function)) {
+    bool decoded = false;
+    try {
+        decoded = DecodeOldRsaKey(pkey, &key, info.keyLength, function);
+    } catch (...) {
+        EVP_PKEY_free_nid_postfix(pkey);
+        throw;
+    }
+    if (!decoded) {
         PutError(EvpLibrary, ReasonPrivateKeyDecodeError);
         EVP_PKEY_free_nid_postfix(pkey);
         return nullptr;
@@ -192,26 +200,26 @@ void WriteGuestKeySlot(void** slot, void* value, const char* function) {
 
 void* DecodeRsaPrivateKey(void** reuse, const unsigned char** input, long length, const char* function) {
     void* const existing = reuse ? ReadGuestKeySlot(reuse, function) : nullptr;
-    void* pkey = existing;
+    const auto freeKey = [](void* key) { EVP_PKEY_free_nid_postfix(key); };
+    std::unique_ptr<void, decltype(freeKey)> owned(existing ? nullptr : EVP_PKEY_new_nid_postfix(), freeKey);
+    void* pkey = existing ? existing : owned.get();
     if (!pkey) {
-        pkey = EVP_PKEY_new_nid_postfix();
-        if (!pkey) {
-            PutError(Asn1Library, EvpLibrary);
-            return nullptr;
-        }
+        PutError(Asn1Library, EvpLibrary);
+        return nullptr;
     }
     EVP_PKEY_set1_RSA_nid_postfix(pkey, nullptr);
+    bool replaced = false;
     if (!DecodeOldRsaKey(pkey, input, length, function)) {
         LibreSsl::Pkcs8Key info;
-        if (!LibreSsl::DecodePkcs8(input, length, info, function)) {
-            if (existing != pkey) EVP_PKEY_free_nid_postfix(pkey);
-            return nullptr;
-        }
-        EVP_PKEY_free_nid_postfix(pkey);
-        pkey = Pkcs8ToKey(info, function);
+        if (!LibreSsl::DecodePkcs8(input, length, info, function)) return nullptr;
+        owned.reset();
+        owned.reset(Pkcs8ToKey(info, function));
+        pkey = owned.get();
+        replaced = true;
     }
     if (reuse) WriteGuestKeySlot(reuse, pkey, function);
-    return pkey;
+    if (replaced && existing) EVP_PKEY_free_nid_postfix(existing);
+    return owned ? owned.release() : pkey;
 }
 
 }
@@ -231,11 +239,14 @@ void* APS5_VABI PEM_read_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, void** k
     if (!std::strcmp(name, "PRIVATE KEY")) {
         LibreSsl::Pkcs8Key info;
         if (LibreSsl::DecodePkcs8(&data, length, info, __func__)) {
-            result = Pkcs8ToKey(info, __func__);
+            const auto freeKey = [](void* pkey) { EVP_PKEY_free_nid_postfix(pkey); };
+            std::unique_ptr<void, decltype(freeKey)> owned(Pkcs8ToKey(info, __func__), freeKey);
             if (key) {
-                EVP_PKEY_free_nid_postfix(ReadGuestKeySlot(key, __func__));
-                WriteGuestKeySlot(key, result, __func__);
+                void* const existing = ReadGuestKeySlot(key, __func__);
+                WriteGuestKeySlot(key, owned.get(), __func__);
+                EVP_PKEY_free_nid_postfix(existing);
             }
+            result = owned.release();
         }
     } else if (!std::strcmp(name, "ENCRYPTED PRIVATE KEY")) {
         NotImplemented_nid_no_patch((std::string(__func__) + ": PKCS#8 decryption of ENCRYPTED PRIVATE KEY").c_str());

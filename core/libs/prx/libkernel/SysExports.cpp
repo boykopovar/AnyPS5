@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
@@ -12,6 +13,8 @@
 
 namespace {
 constexpr std::uint32_t ParamSfoAttributeSupportNeoMode = 0x00800000;
+
+
 }
 
 extern "C" {
@@ -19,10 +22,13 @@ extern "C" {
 int APS5_VABI sceKernelGetAppCategoryType(int pid, std::uint32_t* categoryType) {
     if (categoryType == nullptr) return SCE_KERNEL_ERROR_EINVAL;
     if (pid < 0) {
-        *__error_nid_postfix() = 3;
+        *__error_nid_no_patch() = 3;
         return SCE_KERNEL_ERROR_ESRCH;
     }
-    if (pid != 0 && pid != getpid_nid_postfix()) NotImplemented_nid_no_patch(__func__);
+    if (pid != 0 && pid != getpid_nid_no_patch()) {
+        *__error_nid_no_patch() = 3;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
     std::uint32_t value = 0;
     if (!GetAppCategoryType_nid_no_patch(&value)) NotImplemented_nid_no_patch(__func__);
     if (!GuestCopyOut_nid_no_patch(categoryType, &value, sizeof(value))) return SCE_KERNEL_ERROR_EFAULT;
@@ -72,7 +78,7 @@ int APS5_VABI sceKernelGetToolMemoryRange(std::int32_t partition, std::int64_t* 
     if (!start || !end) return SCE_KERNEL_ERROR_EINVAL;
     (void)partition;
     const std::int64_t toolStart = 0;
-    const std::int64_t toolEnd = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+    const std::int64_t toolEnd = static_cast<std::int64_t>(sceKernelGetDirectMemorySize_nid_no_patch());
     if (!GuestCopyOut_nid_no_patch(start, &toolStart, sizeof(toolStart))) return SCE_KERNEL_ERROR_EFAULT;
     if (!GuestCopyOut_nid_no_patch(end, &toolEnd, sizeof(toolEnd))) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
@@ -80,24 +86,23 @@ int APS5_VABI sceKernelGetToolMemoryRange(std::int32_t partition, std::int64_t* 
 
 int APS5_VABI sceKernelAllocateToolMemory(std::int32_t partition, std::int64_t searchStart, std::int64_t searchEnd, size_t len, size_t alignment, int memoryType, std::int64_t* physAddrOut) {
     (void)partition;
-    return sceKernelAllocateDirectMemory(searchStart, searchEnd, len, alignment, memoryType, physAddrOut);
+    return sceKernelAllocateDirectMemory_nid_no_patch(searchStart, searchEnd, len, alignment, memoryType, physAddrOut);
 }
 
 int APS5_VABI sceKernelAvailableToolMemorySize(std::int64_t searchStart, std::int64_t searchEnd, size_t alignment, std::int64_t* physAddrOut, size_t* sizeOut) {
-    return sceKernelAvailableDirectMemorySize(searchStart, searchEnd, alignment, physAddrOut, sizeOut);
+    return sceKernelAvailableDirectMemorySize_nid_no_patch(searchStart, searchEnd, alignment, physAddrOut, sizeOut);
 }
 
 int APS5_VABI sceKernelMapToolMemory(void** addr, size_t len, int prot, int flags, std::int64_t start, size_t alignment) {
-    return sceKernelMapDirectMemory(addr, len, prot, flags, start, alignment);
+    return sceKernelMapDirectMemory_nid_no_patch(addr, len, prot, flags, start, alignment);
 }
 
 int APS5_VABI sceKernelReleaseToolMemory(std::int64_t start, size_t len) {
-    return sceKernelReleaseDirectMemory(start, len);
+    return sceKernelReleaseDirectMemory_nid_no_patch(start, len);
 }
 
-int APS5_VABI sceKernelSetProcessProperty(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceKernelSetProcessProperty(const void* name, std::int64_t value1, std::int64_t value2, std::int64_t value3, std::int64_t value4) {
+    return KernelSetProcessProperty_nid_no_patch(name, value1, value2, value3, value4);
 }
 
 }

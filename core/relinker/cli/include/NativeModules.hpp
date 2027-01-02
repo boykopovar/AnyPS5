@@ -10,6 +10,7 @@ struct NativeModules {
     std::vector<std::filesystem::path> Directories;
     std::vector<std::filesystem::path> RuntimeDirectories;
     std::vector<Relinker::GuestModuleInput> Modules;
+    std::vector<std::string> UnavailableModules;
 };
 
 bool SameDirectory(const std::filesystem::path& first, const std::filesystem::path& second);

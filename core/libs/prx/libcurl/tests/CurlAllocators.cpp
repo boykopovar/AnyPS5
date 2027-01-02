@@ -14,6 +14,7 @@
 #include <map>
 #include <new>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
@@ -861,6 +862,38 @@ static void TestDuphandleAllocatorFailureAndRetry() {
     Require(trackerA.LiveCount() == 0 && trackerB.LiveCount() == 0);
 }
 
+static void TestDuphandleEdgeCases() {
+    Require(trackerA.LiveCount() == 0 && trackerB.LiveCount() == 0);
+    Require(curl_global_init_mem_nid_postfix(CURL_GLOBAL_DEFAULT, AllocatorA_Malloc, AllocatorA_Free, AllocatorA_Realloc, AllocatorA_Strdup, AllocatorA_Calloc) == CURLE_OK);
+    const auto globalPointersA = trackerA.livePointers;
+
+    Require(curl_easy_duphandle_nid_postfix(nullptr) == nullptr);
+    Require(trackerA.livePointers == globalPointersA);
+
+    int invalidHandleStorage = 0;
+    bool threw = false;
+    try {
+        (void)curl_easy_duphandle_nid_postfix(reinterpret_cast<CURL*>(&invalidHandleStorage));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+    Require(trackerA.livePointers == globalPointersA);
+
+    CURL* source = curl_easy_init_nid_postfix();
+    Require(source != nullptr);
+    const auto sourcePointersA = trackerA.livePointers;
+    trackerA.failNextCalloc = true;
+    Require(curl_easy_duphandle_nid_postfix(source) == nullptr);
+    Require(!trackerA.failNextCalloc);
+    Require(trackerA.livePointers == sourcePointersA);
+
+    curl_easy_cleanup_nid_postfix(source);
+    Require(trackerA.livePointers == globalPointersA);
+    curl_global_cleanup_nid_postfix();
+    Require(trackerA.LiveCount() == 0 && trackerB.LiveCount() == 0);
+}
+
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
 
@@ -879,6 +912,7 @@ int main() {
     TestRepeatSetupTeardown();
     TestFileTransferUsesCustomHeap();
     TestDuphandleAllocatorFailureAndRetry();
+    TestDuphandleEdgeCases();
 
     return 0;
 }

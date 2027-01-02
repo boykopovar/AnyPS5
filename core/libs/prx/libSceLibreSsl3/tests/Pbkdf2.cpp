@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/resource.h>
 #endif
 
@@ -24,10 +24,14 @@ void Require(bool condition, std::source_location location = std::source_locatio
 }
 
 long PeakKilobytes() {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    return usage.ru_maxrss / 1024;
+#else
     return usage.ru_maxrss;
+#endif
 #else
     return 0;
 #endif

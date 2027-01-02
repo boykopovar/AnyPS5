@@ -2,9 +2,10 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libkernel/Module/ModuleArgs.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <nid/NidCompute.hpp>
 #include <algorithm>
-#include <condition_variable>
 #include <filesystem>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <memory>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -32,6 +34,7 @@
 #else
 #include <link.h>
 #ifdef __linux__
+#include <climits>
 #include <unistd.h>
 #endif
 #endif
@@ -40,9 +43,34 @@
 
 #ifdef _WIN32
 extern "C" void ForgetUnloadedUnwindImages_nid_no_patch();
+extern "C" void RefreshRaiseImages_nid_no_patch();
 #endif
 
 namespace {
+#if defined(__linux__) || defined(_WIN32)
+struct WaitStateLock {
+    std::mutex& mutex;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+};
+#endif
+
 struct LoaderErrorTag;
 std::string& LoaderError() {
     return HostThreadLocal<std::string, LoaderErrorTag>();
@@ -59,12 +87,15 @@ struct ModulePaths {
 
 ModulePaths ResolveModulePaths(const char* path) {
     ModulePaths paths{ResolvePath_nid_no_patch(path)};
-    paths.resolved = RelinkedModulePath_nid_no_patch(paths.source);
+    paths.resolved = ResolvePreferredModulePath_nid_no_patch(path);
+    if (paths.resolved == paths.source) paths.resolved = RelinkedModulePath_nid_no_patch(paths.source);
     std::error_code error;
     if (std::filesystem::is_regular_file(paths.resolved, error) || std::string_view(path).find_first_of("/\\") != std::string_view::npos) return paths;
     try {
-        ModulePaths app{ResolvePath_nid_no_patch(("/app0/" + std::string(path)).c_str())};
-        app.resolved = RelinkedModulePath_nid_no_patch(app.source);
+        const auto appGuest = "/app0/" + std::string(path);
+        ModulePaths app{ResolvePath_nid_no_patch(appGuest.c_str())};
+        app.resolved = ResolvePreferredModulePath_nid_no_patch(appGuest.c_str());
+        if (app.resolved == app.source) app.resolved = RelinkedModulePath_nid_no_patch(app.source);
         return std::filesystem::is_regular_file(app.resolved, error) ? app : paths;
     } catch (const std::filesystem::filesystem_error&) {
         return paths;
@@ -83,6 +114,11 @@ void LoadFailure(const std::filesystem::path& source, const std::filesystem::pat
     std::lock_guard lock(reportedLock);
     if (reported.insert(resolved).second) std::fprintf(stderr, "[module] %s\n", message.c_str());
 }
+
+void NotLoaded(const std::filesystem::path& resolved) {
+    std::error_code status;
+    if (!std::filesystem::is_regular_file(resolved, status)) Error(("dlopen: " + resolved.string() + " was not found").c_str());
+}
 #ifdef _WIN32
 HMODULE LoadWithoutErrorDialog(const std::filesystem::path& path) {
     const auto mode = GetThreadErrorMode();
@@ -90,8 +126,15 @@ HMODULE LoadWithoutErrorDialog(const std::filesystem::path& path) {
     const auto loaded = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     const auto error = GetLastError();
     SetThreadErrorMode(mode, nullptr);
+    if (loaded != nullptr) RefreshRaiseImages_nid_no_patch();
     SetLastError(error);
     return loaded;
+}
+
+HMODULE LoadedModule(const std::filesystem::path& path) {
+    HMODULE loaded = nullptr;
+    const auto name = path.has_parent_path() ? std::filesystem::absolute(path) : path;
+    return GetModuleHandleExW(0, name.c_str(), &loaded) ? loaded : nullptr;
 }
 #endif
 struct Module {
@@ -110,6 +153,7 @@ struct Module {
 #ifdef _WIN32
             FreeLibrary(static_cast<HMODULE>(native));
             ForgetUnloadedUnwindImages_nid_no_patch();
+            RefreshRaiseImages_nid_no_patch();
 #else
             ::dlclose(native);
 #endif
@@ -120,6 +164,7 @@ std::mutex modulesMutex;
 std::map<std::uintptr_t, std::shared_ptr<Module>> modules;
 std::uintptr_t nextHandle = 0x20000000;
 std::map<const void*, std::uintptr_t> imageIds;
+std::set<const void*> residentImages;
 void* Symbol(Module& module, const char* name) {
 #ifdef _WIN32
     return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(module.native), name));
@@ -228,6 +273,39 @@ char* APS5_VABI dlerror_nid_postfix() {
     return LoaderError().data();
 }
 #ifdef __linux__
+struct LinuxInitContext {
+    std::uint64_t* table;
+    std::mutex* lock;
+    TimedWait::Condition* changed;
+};
+
+static void APS5_VABI ResetLinuxInit(void* raw) {
+    auto* context = static_cast<LinuxInitContext*>(raw);
+    TimedWait::DeliveryDeferral deferral;
+    {
+        std::lock_guard guard(*context->lock);
+        context->table[6] = 3;
+        context->table[7] = 0;
+    }
+    context->changed->NotifyAll();
+}
+
+static std::vector<std::string> LinuxDeferredDependencies(const std::uint64_t* table) {
+    constexpr std::uint32_t dependenciesMagic = 0x44504541;
+    constexpr std::uint32_t maximumDependencies = 4096;
+    std::vector<std::string> names;
+    const auto* cursor = reinterpret_cast<const char*>(table + 8 + table[4] + table[5]);
+    std::uint32_t header[2];
+    std::memcpy(header, cursor, sizeof(header));
+    if (header[0] != dependenciesMagic || header[1] == 0 || header[1] > maximumDependencies) return names;
+    cursor += sizeof(header);
+    for (std::uint32_t index = 0; index < header[1]; ++index) {
+        names.emplace_back(cursor);
+        cursor += names.back().size() + 1;
+    }
+    return names;
+}
+
 static void InitializeLinuxGuestModule(void* native) {
     auto* table = static_cast<std::uint64_t*>(::dlsym(native, "__aps5_guest_lifecycle_nid_no_patch"));
     if (!table) return;
@@ -241,19 +319,73 @@ static void InitializeLinuxGuestModule(void* native) {
     if (table[0] != 0x415053354c494658ull) throw std::runtime_error("dlopen: unsupported guest lifecycle metadata");
     using Entry = int (APS5_VABI *)(std::size_t, const void*, void*);
     using Initializer = void (APS5_VABI *)(int, char**, char**);
+    struct ResolvingStorage {};
+    auto& resolving = HostThreadLocal<std::vector<const std::uint64_t*>, ResolvingStorage>();
+    if (std::find(resolving.begin(), resolving.end(), table) != resolving.end()) return;
     static std::mutex initializedLock;
-    static std::condition_variable initializedChanged;
+    static TimedWait::Condition initializedChanged;
+    {
+        WaitStateLock stateLock{initializedLock};
+        std::lock_guard started(stateLock);
+        if (table[6] == 2) return;
+    }
+    if (const auto names = LinuxDeferredDependencies(table); !names.empty()) {
+        char origin[PATH_MAX] = {};
+        if (::dlinfo(native, RTLD_DI_ORIGIN, origin) != 0) throw std::runtime_error("dlopen: cannot find the directory of a deferred guest module");
+        auto* pendingArgs = const_cast<PendingModuleArgs*>(static_cast<const PendingModuleArgs*>(__aps5_get_pending_module_args_nid_no_patch()));
+        const auto initiating = *pendingArgs;
+        resolving.push_back(table);
+        try {
+            for (const auto& name : names) {
+                const auto path = std::string(origin) + "/" + name;
+                void* dependency = ::dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+                if (!dependency) throw std::runtime_error("dlopen: deferred dependency " + path + " of " + requested->l_name + " is not mapped");
+                try {
+                    InitializeLinuxGuestModule(dependency);
+                } catch (...) {
+                    ::dlclose(dependency);
+                    throw;
+                }
+                ::dlclose(dependency);
+                *pendingArgs = initiating;
+            }
+        } catch (...) {
+            *pendingArgs = initiating;
+            resolving.pop_back();
+            throw;
+        }
+        resolving.pop_back();
+        __aps5_set_module_init_result_nid_no_patch(0);
+    }
     const auto thread = static_cast<std::uint64_t>(::gettid());
-    std::unique_lock lock(initializedLock);
+    WaitStateLock stateLock{initializedLock};
+    std::unique_lock lock(stateLock);
     while (table[6] == 1) {
         if (table[7] == thread) return;
-        initializedChanged.wait(lock);
+        initializedChanged.Wait(lock);
     }
     if (table[6] == 2) return;
     if (table[6] != 0) throw std::runtime_error("dlopen: deferred guest initialization failed or finalized");
     table[6] = 1;
     table[7] = thread;
+    LinuxInitContext initContext{table, &initializedLock, &initializedChanged};
+    CleanupHandler cleanup{};
+    void* const mark = ThreadCancel::CleanupMark();
+    __pthread_cleanup_push_imp_nid_postfix(ResetLinuxInit, &initContext, &cleanup);
     lock.unlock();
+    const auto finish = [&](std::uint64_t state) {
+        {
+            TimedWait::DeliveryDeferral deferral;
+            ThreadCancel::CleanupRestore(mark);
+            {
+                std::lock_guard guard(initializedLock);
+                table[6] = state;
+                table[7] = 0;
+            }
+            initializedChanged.NotifyAll();
+        }
+        TimedWait::DeliverDeferred();
+    };
     try {
         const auto pending = *static_cast<const PendingModuleArgs*>(__aps5_get_pending_module_args_nid_no_patch());
         const int result = table[2] == 0 ? 0 : reinterpret_cast<Entry>(table[2])(pending.args, pending.argp, nullptr);
@@ -262,24 +394,49 @@ static void InitializeLinuxGuestModule(void* native) {
             if (initializer) initializer(0, nullptr, nullptr);
         }
         __aps5_set_module_init_result_nid_no_patch(result);
-        lock.lock();
-        table[6] = 2;
-        table[7] = 0;
-        lock.unlock();
-        initializedChanged.notify_all();
     } catch (...) {
-        lock.lock();
-        table[6] = 3;
-        table[7] = 0;
-        lock.unlock();
-        initializedChanged.notify_all();
+        finish(3);
         throw;
     }
+    finish(2);
 }
 #endif
 #ifdef _WIN32
 static std::mutex initializedLock;
-static std::condition_variable initializedChanged;
+static TimedWait::Condition initializedChanged;
+
+struct WindowsSweepContext {
+    int* state;
+    DWORD* owner;
+};
+
+static void APS5_VABI ResetWindowsSweep(void* raw) {
+    auto* context = static_cast<WindowsSweepContext*>(raw);
+    {
+        std::lock_guard lock(initializedLock);
+        *context->state = 0;
+        *context->owner = 0;
+    }
+    initializedChanged.NotifyAll();
+}
+
+struct WindowsInitContext {
+    std::uint32_t* table;
+    DWORD protection;
+    std::uint32_t initializing;
+};
+
+static void APS5_VABI ResetWindowsInit(void* raw) {
+    auto* context = static_cast<WindowsInitContext*>(raw);
+    {
+        std::lock_guard lock(initializedLock);
+        context->table[0] = 0;
+        context->table[1] = context->initializing;
+        DWORD previous = 0;
+        VirtualProtect(context->table, 2 * sizeof(*context->table), context->protection, &previous);
+    }
+    initializedChanged.NotifyAll();
+}
 
 static void InitializeDeferredModule(HMODULE native, const std::string& reason = {});
 
@@ -376,23 +533,31 @@ static void InitializeDeferredModule(HMODULE native, const std::string& reason) 
         std::lock_guard lock(initializedLock);
         if (sweepState == 0) lists.sweep = skippedSweep;
     }
+    WindowsSweepContext sweepContext{&sweepState, &sweepOwner};
+    CleanupHandler sweepCleanup{};
+    void* sweepMark = nullptr;
     bool sweeping = false;
     if (reason.empty() && !lists.sweep.empty() && initiating.argp != nullptr) {
         const auto thread = GetCurrentThreadId();
         std::unique_lock lock(initializedLock);
-        while (sweepState == 1 && sweepOwner != thread) initializedChanged.wait(lock);
+        while (sweepState == 1 && sweepOwner != thread) initializedChanged.Wait(lock);
         if (sweepState == 0) {
             sweepState = 1;
             sweepOwner = thread;
             sweeping = true;
+            sweepMark = ThreadCancel::CleanupMark();
+            __pthread_cleanup_push_imp_nid_postfix(ResetWindowsSweep, &sweepContext, &sweepCleanup);
         }
     }
     if (sweeping) {
         const auto finishSweep = [&](const int state) {
-            std::lock_guard lock(initializedLock);
-            sweepState = state;
-            sweepOwner = 0;
-            initializedChanged.notify_all();
+            ThreadCancel::CleanupRestore(sweepMark);
+            {
+                std::lock_guard lock(initializedLock);
+                sweepState = state;
+                sweepOwner = 0;
+            }
+            initializedChanged.NotifyAll();
         };
         try {
             std::string listed;
@@ -412,7 +577,7 @@ static void InitializeDeferredModule(HMODULE native, const std::string& reason) 
     while (table[1] == initializing) {
         if (table[0] == 0) throw std::runtime_error("dlopen: deferred module initialization failed");
         if (table[0] == owner) return;
-        initializedChanged.wait(lock);
+        initializedChanged.Wait(lock);
     }
     const auto entry = table[0];
     const auto count = table[1];
@@ -430,17 +595,25 @@ static void InitializeDeferredModule(HMODULE native, const std::string& reason) 
         throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open deferred module initialization metadata");
     table[0] = owner;
     table[1] = initializing;
+    WindowsInitContext initContext{table, protection, initializing};
+    CleanupHandler initCleanup{};
+    void* const initMark = ThreadCancel::CleanupMark();
+    __pthread_cleanup_push_imp_nid_postfix(ResetWindowsInit, &initContext, &initCleanup);
     lock.unlock();
     const auto finish = [&](bool succeeded) {
-        lock.lock();
-        table[0] = 0;
-        table[1] = succeeded ? 0 : initializing;
-        DWORD previous = 0;
-        const bool restored = VirtualProtect(table, 2 * sizeof(*table), protection, &previous);
-        const auto error = restored ? ERROR_SUCCESS : GetLastError();
-        if (!restored) table[1] = initializing;
-        lock.unlock();
-        initializedChanged.notify_all();
+        ThreadCancel::CleanupRestore(initMark);
+        DWORD error = ERROR_SUCCESS;
+        bool restored = false;
+        {
+            std::lock_guard guard(initializedLock);
+            table[0] = 0;
+            table[1] = succeeded ? 0 : initializing;
+            DWORD previous = 0;
+            restored = VirtualProtect(table, 2 * sizeof(*table), protection, &previous) != 0;
+            error = restored ? ERROR_SUCCESS : GetLastError();
+            if (!restored) table[1] = initializing;
+        }
+        initializedChanged.NotifyAll();
         if (!restored) throw std::system_error(static_cast<int>(error), std::system_category(), "restore deferred module initialization metadata");
     };
     try {
@@ -465,12 +638,22 @@ static void InitializeDeferredModule(HMODULE native, const std::string& reason) 
 #endif
 
 void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
-    if ((flags & ~0x103) || (flags & 3) == 0 || (flags & 3) == 3) {
+    if ((flags & ~0x3103) || (flags & 3) == 0 || (flags & 3) == 3) {
         Error("dlopen: unsupported flags"); return nullptr;
     }
+    const bool noDelete = (flags & 0x1000) != 0;
+    const bool noLoad = (flags & 0x2000) != 0;
     try {
         auto module = std::make_shared<Module>();
         module->global = (flags & 0x100) != 0 || !path;
+        std::string guestPath;
+        if (path != nullptr) {
+            if (CopyGuestPath_nid_no_patch(path, guestPath) != 0) {
+                Error("dlopen: invalid module path");
+                return nullptr;
+            }
+            path = guestPath.c_str();
+        }
 #ifdef _WIN32
         if (!path) {
             module->native = GetModuleHandleW(nullptr);
@@ -478,11 +661,21 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
         } else {
             if (!*path) { Error("dlopen: empty module path"); return nullptr; }
             const auto [source, resolved] = ResolveModulePaths(path);
-            module->native = LoadWithoutErrorDialog(resolved);
+            module->native = noLoad ? LoadedModule(resolved) : LoadWithoutErrorDialog(resolved);
             if (!module->native) {
+                if (noLoad) { NotLoaded(resolved); return nullptr; }
                 const auto error = GetLastError();
                 LoadFailure(source, resolved, "Windows loader error " + std::to_string(error));
                 return nullptr;
+            }
+            if (noDelete) {
+                HMODULE pinned = nullptr;
+                const DWORD pin = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN;
+                if (!GetModuleHandleExW(pin, static_cast<LPCWSTR>(module->native), &pinned)) {
+                    const auto error = GetLastError();
+                    Error(("dlopen: cannot pin " + resolved.string() + " (Windows loader error " + std::to_string(error) + ")").c_str());
+                    return nullptr;
+                }
             }
             InitializeDeferredModule(static_cast<HMODULE>(module->native));
         }
@@ -493,15 +686,16 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
         }
 #else
         const auto [source, resolved] = path ? ResolveModulePaths(path) : ModulePaths{};
+        const int nativeFlags = ((flags & 3) == 1 ? RTLD_LAZY : RTLD_NOW) | (noDelete ? RTLD_NODELETE : 0) | (noLoad ? RTLD_NOLOAD : 0) |
 #ifdef __APPLE__
-        const int nativeFlags = ((flags & 3) == 1 ? RTLD_LAZY : RTLD_NOW) | RTLD_GLOBAL;
+            RTLD_GLOBAL;
 #else
-        const int nativeFlags = ((flags & 3) == 1 ? RTLD_LAZY : RTLD_NOW) |
             ((flags & 0x100) ? RTLD_GLOBAL : RTLD_LOCAL);
 #endif
         module->native = ::dlopen(path ? resolved.c_str() : nullptr, nativeFlags);
         if (!module->native) {
-            if (path) LoadFailure(source, resolved, ::dlerror()); else Error(::dlerror());
+            if (path && noLoad) NotLoaded(resolved);
+            else if (path) LoadFailure(source, resolved, ::dlerror()); else Error(::dlerror());
             return nullptr;
         }
         module->owned = path != nullptr;
@@ -509,6 +703,7 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
         if (path) InitializeLinuxGuestModule(module->native);
 #endif
 #ifdef __APPLE__
+        if (path && noDelete) static_cast<void>(::dlopen(resolved.c_str(), RTLD_NOLOAD | RTLD_NOW | RTLD_GLOBAL));
         FindImage(*module, path == nullptr);
 #endif
 #endif
@@ -522,6 +717,7 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
         }
 #endif
         modules.emplace(handle, module);
+        if (noDelete && module->owned) residentImages.insert(module->native);
 #ifdef _WIN32
         for (const auto& [key, entry] : modules) {
             if (entry->native != module->native) continue;
@@ -532,7 +728,10 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
         return reinterpret_cast<void*>(handle);
     } catch (const std::exception& error) { Error(error.what()); return nullptr; }
 }
-void* APS5_VABI dlsym_nid_postfix(void* handle, const char* name) {
+void* APS5_VABI dlsym_nid_postfix(void* handle, const char* guestName) {
+    std::string copied;
+    if (guestName && CopyGuestString_nid_no_patch(guestName, 65536, copied) != 0) { Error("dlsym: unreadable symbol name"); return nullptr; }
+    const char* const name = guestName ? copied.c_str() : nullptr;
     if (!name || !*name) { Error("dlsym: empty symbol name"); return nullptr; }
     try {
         std::vector<std::shared_ptr<Module>> search;
@@ -581,6 +780,7 @@ int APS5_VABI dlclose_nid_postfix(void* handle) {
         auto found = modules.find(key);
         if (found == modules.end()) { Error("dlclose: invalid module handle"); return -1; }
         module = found->second;
+        lastReference = !residentImages.contains(module->native);
         for (const auto& [other, entry] : modules) {
             if (other != key && entry->native == module->native) lastReference = false;
         }
@@ -606,6 +806,14 @@ int APS5_VABI dlclose_nid_postfix(void* handle) {
     // Unload outside the registry lock: module destructors may call loader APIs.
     module.reset();
     return 0;
+}
+bool ModuleHandleNamesImage_nid_no_patch(std::int32_t handle, const void* native) {
+    if (handle <= 0) return false;
+    std::lock_guard lock(modulesMutex);
+    if (const auto found = modules.find(static_cast<std::uintptr_t>(handle)); found != modules.end()) return found->second->native == native;
+    if (std::any_of(modules.begin(), modules.end(), [&](const auto& entry) { return entry.second->native == native; })) return false;
+    const auto found = imageIds.find(native);
+    return found != imageIds.end() && found->second == static_cast<std::uintptr_t>(handle);
 }
 std::int32_t ModuleIdForImage_nid_no_patch(const void* native) {
     std::lock_guard lock(modulesMutex);

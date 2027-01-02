@@ -4,6 +4,8 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -13,6 +15,16 @@ static constexpr int POSIX_EAGAIN = 35;
 static constexpr std::size_t POSIX_THREAD_KEYS_MAX = 128;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename Call>
+static bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
 
 static std::atomic<int> deletedCalls{0}, reusedCalls{0}, liveCalls{0};
 static std::atomic<void*> liveValue{nullptr};
@@ -106,6 +118,7 @@ int main() {
 
     errno = 71;
     Require(scePthreadKeyCreate(reinterpret_cast<PthreadKey*>(0x10), nullptr) == SCE_KERNEL_ERROR_EFAULT && errno == 71);
+    Require(Faults([] { scePthreadKeyCreate(nullptr, nullptr); }));
     PthreadKey afterFault = -1;
     Require(scePthreadKeyCreate(&afterFault, nullptr) == SCE_OK && afterFault == key);
     Require(scePthreadKeyDelete(afterFault) == SCE_OK);

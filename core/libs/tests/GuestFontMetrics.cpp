@@ -2,6 +2,7 @@
 #include "prx/libSceFont/libSceFont.hpp"
 #include "prx/libSceFontFt/libSceFontFt.hpp"
 #include "tests/FontFixture.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -94,6 +95,12 @@ int main() {
     Require(sceFontGetFontMetrics(plain, 7, &untouched) == SCE_FONT_OK);
     Require(untouched.form == 7 && untouched.ascender == 5.0f && untouched.descender == 6.0f && untouched.lineGap == 7.0f);
     Require(untouched.maxAdvance == 50.0f && untouched.verticalDescender == 0.0f && untouched.verticalAscender == 0.0f);
+    untouched.ascender = -15.0f;
+    untouched.descender = -26.0f;
+    untouched.lineGap = -37.0f;
+    Require(sceFontGetFontMetrics(plain, 0, &untouched) == SCE_FONT_OK);
+    Require(untouched.form == 0 && untouched.ascender == -15.0f && untouched.descender == -26.0f && untouched.lineGap == -37.0f);
+    Require(untouched.maxAdvance == 50.0f && untouched.verticalDescender == 0.0f && untouched.verticalAscender == 0.0f);
 
     const auto typoData = BuildFont(1, {{"OS/2", Os2Table()}, {"vhea", VerticalHeader(0x11)}, {"vmtx", Words({1000, 40})}});
     FontHandle typo = Open(library, typoData);
@@ -128,6 +135,10 @@ int main() {
     Require(cleared.form == 0 && cleared.effectWeightX == 1.0f);
     Require(sceFontGetFontMetrics(plain, 1, nullptr) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
     Require(sceFontGetFontMetrics(nullptr, 1, nullptr) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    errno = 71;
+    Require(sceFontGetFontMetrics(plain, 1, reinterpret_cast<FontMetrics*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(sceFontGetFontMetrics(nullptr, 1, reinterpret_cast<FontMetrics*>(0x10)) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    Require(errno == 71);
     Require(sceFontSetEffectWeight(nullptr, 1.0f, 1.0f, 0) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
     Require(sceFontSetEffectWeight(plain, 1.0f, 1.0f, 1) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(sceFontSetEffectSlant(nullptr, 0.0f) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);

@@ -1,17 +1,28 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "tests/CommandLineArgument.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 extern "C" {
@@ -176,6 +187,23 @@ void CheckUnshift(Unshift unshift, GuestLocale::Facet* facet) {
     Require(target[0] == 'a' && target[1] == 'b' && target[2] == 'c' && target[3] == 'd', "unshift writes nothing");
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(void*)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 template<typename TCall>
 void RequireRejected(TCall call, const char* message) {
     *__error_nid_postfix() = 71;
@@ -189,6 +217,7 @@ void RequireRejected(TCall call, const char* message) {
 }
 
 void CheckGuestPointers(Conversion convert, Unshift unshift) {
+    const ScopedHostWriteHook hostWriteHook;
     const char source[] = "codecvt";
     char target[4] = {};
     const char* next1 = nullptr;
@@ -196,11 +225,20 @@ void CheckGuestPointers(Conversion convert, Unshift unshift) {
     std::uint64_t state = kStateSentinel;
     auto** unmappedNext1 = reinterpret_cast<const char**>(std::uintptr_t{0x10});
     auto** unmappedNext2 = reinterpret_cast<char**>(std::uintptr_t{0x10});
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmappedNext1);
+    g_expectedHostWriteHits = 0;
     RequireRejected([&] { convert(nullptr, &state, source, source + 7, unmappedNext1, target, target + 4, &next2); }, "a conversion rejects an unwritable next1");
+    Require(g_expectedHostWriteHits == 1, "unwritable next1 check opens HostWrite");
     Require(next2 == nullptr, "a rejected next1 leaves next2 alone");
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmappedNext2);
+    g_expectedHostWriteHits = 0;
     RequireRejected([&] { convert(nullptr, &state, source, source + 7, &next1, target, target + 4, unmappedNext2); }, "a conversion rejects an unwritable next2");
+    Require(g_expectedHostWriteHits == 1, "unwritable next2 check opens HostWrite");
     Require(next1 == nullptr, "a rejected next2 leaves next1 alone");
     RequireRejected([&] { unshift(nullptr, &state, target, target + 4, unmappedNext2); }, "unshift rejects an unwritable next2");
+    errno = EBUSY;
+    Require(convert(nullptr, &state, source, source + 7, &next1, target, target + 4, &next2) == kNoconv, "conversion succeeds under HostWrite hook");
+    Require(errno == EBUSY, "conversion preserves host errno");
     Require(state == kStateSentinel, "rejected calls leave the state alone");
 }
 
@@ -294,6 +332,130 @@ void VerifyConstructedFacet(GuestLocale::Facet* facet, std::size_t refs) {
     CheckMembers(facet);
 }
 
+class WritablePagePair {
+    unsigned char* allocation = nullptr;
+    std::size_t page = 0;
+
+public:
+    WritablePagePair() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        allocation = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(allocation != nullptr, "writable page pair");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0, "page size");
+        page = static_cast<std::size_t>(size);
+        allocation = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(allocation != MAP_FAILED, "writable page pair");
+#endif
+        std::memset(allocation, 0xa5, page * 2);
+    }
+    ~WritablePagePair() {
+#ifdef _WIN32
+        Require(VirtualFree(allocation, 0, MEM_RELEASE) != 0, "writable page pair release");
+#else
+        Require(munmap(allocation, page * 2) == 0, "writable page pair release");
+#endif
+    }
+    WritablePagePair(const WritablePagePair&) = delete;
+    WritablePagePair& operator=(const WritablePagePair&) = delete;
+    unsigned char* Straddle() { return allocation + page - sizeof(GuestLocale::Facet) / 2; }
+};
+
+template<typename TCall>
+void RequireGuestFault(TCall call, const char* name, const char* message) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        const std::string text = error.what();
+        Require(text.find(name) != std::string::npos, message);
+        Require(text.find("called with an input the console module faults on") != std::string::npos, message);
+        return;
+    }
+    Require(false, message);
+}
+
+void CheckConstructorGuestPointers() {
+    struct RefsCase {
+        RefsCtor construct;
+        const char* name;
+    };
+    struct LocinfoCase {
+        LocinfoCtor construct;
+        const char* name;
+    };
+    const RefsCase refsCases[] = {
+        {_ZNSt7codecvtIcc9_MbstatetEC1Em_nid_postfix, "_ZNSt7codecvtIcc9_MbstatetEC1Em_nid_postfix"},
+        {_ZNSt7codecvtIcc9_MbstatetEC2Em_nid_postfix, "_ZNSt7codecvtIcc9_MbstatetEC2Em_nid_postfix"},
+    };
+    const LocinfoCase locinfoCases[] = {
+        {_ZNSt7codecvtIcc9_MbstatetEC1ERKSt8_Locinfom_nid_postfix, "_ZNSt7codecvtIcc9_MbstatetEC1ERKSt8_Locinfom_nid_postfix"},
+        {_ZNSt7codecvtIcc9_MbstatetEC2ERKSt8_Locinfom_nid_postfix, "_ZNSt7codecvtIcc9_MbstatetEC2ERKSt8_Locinfom_nid_postfix"},
+    };
+    const std::size_t largeRefs = (std::size_t{0x12345678u} << 32) | 7u;
+    const GuestLocale::LocinfoStorage locinfo{};
+    auto* unmapped = reinterpret_cast<GuestLocale::Facet*>(std::uintptr_t{0x10});
+
+    for (const RefsCase& entry : refsCases) {
+        RequireRejected([&] { entry.construct(nullptr, 0); }, "refs ctor rejects null self");
+        RequireGuestFault([&] { entry.construct(unmapped, 1); }, entry.name, "refs ctor faults on an unmapped object");
+        GuardedBuffer pages;
+        auto* object = pages.Front<GuestLocale::Facet>();
+        std::memset(object, 0xa5, sizeof(*object));
+        entry.construct(object, largeRefs);
+        VerifyConstructedFacet(object, largeRefs);
+        std::memset(object, 0xa5, sizeof(*object));
+        pages.ReadOnly();
+        unsigned char before[sizeof(GuestLocale::Facet)];
+        std::memcpy(before, object, sizeof(before));
+        RequireGuestFault([&] { entry.construct(object, 1); }, entry.name, "refs ctor faults on a read-only object");
+        Require(std::memcmp(before, object, sizeof(before)) == 0, "refs ctor leaves a read-only object intact");
+        GuardedBuffer straddlePages;
+        auto* straddling = reinterpret_cast<GuestLocale::Facet*>(straddlePages.At<unsigned char>(sizeof(GuestLocale::Facet) / 2));
+        std::memset(straddling, 0xa5, sizeof(GuestLocale::Facet) / 2);
+        unsigned char straddlingBefore[sizeof(GuestLocale::Facet) / 2];
+        std::memcpy(straddlingBefore, straddling, sizeof(straddlingBefore));
+        RequireGuestFault([&] { entry.construct(straddling, 1); }, entry.name, "refs ctor faults on a page-straddling object");
+        Require(std::memcmp(straddlingBefore, straddling, sizeof(straddlingBefore)) == 0, "refs ctor leaves a straddling object intact");
+        WritablePagePair writable;
+        auto* split = reinterpret_cast<GuestLocale::Facet*>(writable.Straddle());
+        std::memset(split, 0xa5, sizeof(*split));
+        entry.construct(split, largeRefs);
+        VerifyConstructedFacet(split, largeRefs);
+    }
+
+    for (const LocinfoCase& entry : locinfoCases) {
+        RequireRejected([&] { entry.construct(nullptr, &locinfo, 0); }, "locinfo ctor rejects null self");
+        RequireGuestFault([&] { entry.construct(unmapped, &locinfo, 1); }, entry.name, "locinfo ctor faults on an unmapped object");
+        GuardedBuffer pages;
+        auto* object = pages.Front<GuestLocale::Facet>();
+        std::memset(object, 0xa5, sizeof(*object));
+        entry.construct(object, &locinfo, largeRefs);
+        VerifyConstructedFacet(object, largeRefs);
+        std::memset(object, 0xa5, sizeof(*object));
+        pages.ReadOnly();
+        unsigned char before[sizeof(GuestLocale::Facet)];
+        std::memcpy(before, object, sizeof(before));
+        RequireGuestFault([&] { entry.construct(object, &locinfo, 1); }, entry.name, "locinfo ctor faults on a read-only object");
+        Require(std::memcmp(before, object, sizeof(before)) == 0, "locinfo ctor leaves a read-only object intact");
+        GuardedBuffer straddlePages;
+        auto* straddling = reinterpret_cast<GuestLocale::Facet*>(straddlePages.At<unsigned char>(sizeof(GuestLocale::Facet) / 2));
+        std::memset(straddling, 0xa5, sizeof(GuestLocale::Facet) / 2);
+        unsigned char straddlingBefore[sizeof(GuestLocale::Facet) / 2];
+        std::memcpy(straddlingBefore, straddling, sizeof(straddlingBefore));
+        RequireGuestFault([&] { entry.construct(straddling, &locinfo, 1); }, entry.name, "locinfo ctor faults on a page-straddling object");
+        Require(std::memcmp(straddlingBefore, straddling, sizeof(straddlingBefore)) == 0, "locinfo ctor leaves a straddling object intact");
+        WritablePagePair writable;
+        auto* split = reinterpret_cast<GuestLocale::Facet*>(writable.Straddle());
+        std::memset(split, 0xa5, sizeof(*split));
+        entry.construct(split, &locinfo, largeRefs);
+        VerifyConstructedFacet(split, largeRefs);
+    }
+}
+
 void CheckConstructorsAndDestructor(bool hasLibrary) {
     const std::size_t largeRefs = (std::size_t{0x12345678u} << 32) | 7u;
     const GuestLocale::LocinfoStorage locinfo{};
@@ -357,7 +519,7 @@ int main(int argc, char** argv) {
     bool hasLibrary = false;
     if (argc >= 2) {
 #ifdef _WIN32
-        g_library = LoadLibraryA(argv[1]);
+        g_library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
         g_library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
 #endif
@@ -371,6 +533,7 @@ int main(int argc, char** argv) {
     CheckLibcFacet();
     CheckDispatch();
     CheckConstructorsAndDestructor(hasLibrary);
+    CheckConstructorGuestPointers();
     std::puts("libc internal codecvt char passed");
     return 0;
 }

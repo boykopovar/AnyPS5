@@ -30,9 +30,13 @@
 #include "prx/libSceNKWebKit/include/MediaExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 namespace {
 
@@ -96,9 +100,15 @@ const TrackPrivateBaseVtableStorage TrackPrivateBaseVtableInstance = {
 extern "C" {
 
 void APS5_VABI _ZN7WebCore16TrackPrivateBaseC2Ev(void* self) {
-    auto& base = *static_cast<TrackPrivateBase*>(self);
-    base.vptr = &TrackPrivateBaseVtableInstance.dispatch;
-    base.refCount = 1;
+    if (self == nullptr) throw std::invalid_argument("WebCore::TrackPrivateBase::TrackPrivateBase: null object");
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(self, sizeof(TrackPrivateBase));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(TrackPrivateBase));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("WebCore::TrackPrivateBase::TrackPrivateBase: unwritable object");
+    const TrackPrivateBase base{&TrackPrivateBaseVtableInstance.dispatch, 1};
+    if (!GuestCopyOut_nid_no_patch(self, &base, offsetof(TrackPrivateBase, refCount) + sizeof(std::uint32_t)))
+        throw std::invalid_argument("WebCore::TrackPrivateBase::TrackPrivateBase: unwritable object");
 }
 
 NKWebKit::WtfAbi::AtomString APS5_VABI _ZNK7WebCore16TrackPrivateBase2idEv(const void*) {

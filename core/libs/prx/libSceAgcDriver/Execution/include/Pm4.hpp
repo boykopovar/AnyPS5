@@ -3,9 +3,14 @@
 
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4Opcodes.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "RuntimeAbi.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <vector>
+#include <limits>
 #include <optional>
+#include <memory>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -15,12 +20,18 @@
 namespace AgcDriver::Pm4 {
 
 constexpr std::size_t GdsBytes = 0x10000;
+constexpr std::size_t GdsOrderedTurnOffset = GdsBytes;
+constexpr std::size_t GdsOrderedTimeoutsOffset = GdsBytes + sizeof(std::uint32_t);
+constexpr std::size_t GdsBindingBytes = GdsBytes + ShaderRecompiler::RuntimeAbi::GdsMetadataDwords * sizeof(std::uint32_t);
+constexpr std::size_t GdsAllocationBytes = (GdsBindingBytes + 0xffffu) & ~std::size_t{0xffffu};
 std::uint64_t GdsAddress();
 void RequestImportableGds(bool requested);
 bool ImportableGdsRequested();
 bool GdsShared();
 bool GdsImportable();
 void RejectGdsImport();
+
+struct DrawArguments;
 
 struct DrawParameters {
     std::uint64_t indexAddress;
@@ -52,6 +63,8 @@ struct DrawParameters {
         std::uint32_t startInstanceLocation;
         std::uint32_t drawIndexLocation;
         bool drawIndexEnabled;
+        std::uint32_t startIndexLocation;
+        bool startIndexEnabled;
         std::uint32_t indxOffset;
         bool indexLimitKnown = true;
         enum class Rule : std::uint8_t { InPlace, Constant };
@@ -62,12 +75,17 @@ struct DrawParameters {
         std::int32_t baseVertexSgpr = -1;
         std::int32_t startInstanceSgpr = -1;
         std::int32_t drawIndexSgpr = -1;
+        std::int32_t startIndexSgpr = -1;
+        std::shared_ptr<const std::vector<DrawArguments>> capturedRecords {};
         // Bytes of the record range: (count - 1) * stride + recordBytes, or 0 for no records.
         std::uint64_t RangeBytes() const { return count == 0 ? 0 : static_cast<std::uint64_t>(count - 1) * stride + recordBytes; }
         std::uint32_t VertexDwordOffset() const { return recordBytes == 20 ? 12u : 8u; }
         std::uint32_t InstanceDwordOffset() const { return recordBytes == 20 ? 16u : 12u; }
     };
     std::optional<IndirectDraw> indirect;
+    std::uint32_t indexLimit = std::numeric_limits<std::uint32_t>::max();
+    std::uint32_t GuestIndexCount() const { return std::min(indexCount, indexLimit); }
+    std::uint32_t PatchIndexCount(std::uint32_t controlPoints) const { return indexCount % controlPoints == 0 ? indexCount : GuestIndexCount(); }
 };
 
 // One indirect draw record as the CP reads it (firstVertexOrIndex is startVertex for the
@@ -84,6 +102,7 @@ struct DrawArguments {
 DrawArguments ReadDrawArguments(const DrawParameters::IndirectDraw& indirect, std::uint32_t record);
 std::uint32_t ReadDrawCount(const DrawParameters::IndirectDraw& indirect);
 DrawArguments ReadDrawArgumentsUnsynced(const DrawParameters::IndirectDraw& indirect, std::uint32_t record);
+std::uint32_t ReadDrawCountUnsynced(const DrawParameters::IndirectDraw& indirect);
 inline bool IndirectDrawOpcode(std::uint32_t opcode) { return opcode == 0x24 || opcode == 0x25 || opcode == 0x2c || opcode == 0x38; }
 inline bool DrawOpcode(std::uint32_t opcode) { return opcode == 0x27 || opcode == 0x2d || opcode == 0x35 || IndirectDrawOpcode(opcode); }
 
@@ -91,7 +110,7 @@ std::string_view KnownName(std::uint32_t header);
 std::string Name(std::uint32_t header);
 // A PM4 type-2 packet is a one-dword filler (command-buffer padding); type 3 and type 0 carry a
 // dword count in bits 29:16. Type 1 is undefined.
-inline bool FillerPacket(std::uint32_t header) { return (header >> 30u) == 2u || header == 0xffff1000u; }
+inline bool FillerPacket(std::uint32_t header) { return (header >> 30u) == 2u || (header & ~1u) == 0xffff1000u; }
 inline std::size_t PacketWords(std::uint32_t header) { return FillerPacket(header) ? 1u : static_cast<std::size_t>((header >> 16u) & 0x3fffu) + 2u; }
 std::string_view UnsupportedReason(std::uint32_t header);
 void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue);
@@ -105,8 +124,11 @@ bool AccessesMemory(std::uint32_t header);
 // synchronization): such a packet needs a pipeline barrier, not a device drain.
 bool UsesGpuCacheBarrier(std::span<const std::uint32_t> packet);
 bool IsTagMarker(std::span<const std::uint32_t> packet);
-inline bool Predicated(std::uint32_t header) { return !FillerPacket(header) && (header & 1u) != 0; }
+bool GcnReleaseRunsAsWritten(std::span<const std::uint32_t> packet);
+inline bool PlainNop(std::uint32_t header) { return (header >> 30u) == 3u && (header & 0xfffeu) == 0x1000u; }
+inline bool Predicated(std::uint32_t header) { return !FillerPacket(header) && !PlainNop(header) && (header & 1u) != 0; }
 bool PredicationPasses(const QueueState& queue);
+bool SnapshotsPredicate(std::span<const std::uint32_t> packet);
 std::size_t PredicationBytes(const Predication& predication);
 bool WaitSatisfied(std::span<const std::uint32_t> packet);
 // WaitSatisfied for a polling loop: the caller has validated the address once, so the value is read
@@ -114,8 +136,7 @@ bool WaitSatisfied(std::span<const std::uint32_t> packet);
 bool WaitSatisfiedUnchecked(std::span<const std::uint32_t> packet);
 
 inline std::uint64_t LoadLabel(std::uint64_t address, std::size_t bytes) {
-    if (bytes == 8) return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).load(std::memory_order_acquire);
-    return std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address)).load(std::memory_order_acquire);
+    return GuestMemory::LoadAlignedLabel(address & ~std::uint64_t{bytes == sizeof(std::uint64_t) ? 7u : 3u}, bytes);
 }
 
 // Whether a WAIT_REG_MEM's compare holds for `value` (the 4 or 8 bytes a label the recorder still
@@ -123,6 +144,8 @@ inline std::uint64_t LoadLabel(std::uint64_t address, std::size_t bytes) {
 bool WaitComparesValue(std::span<const std::uint32_t> packet, std::uint64_t value);
 bool WaitCompares(std::uint32_t function, std::uint64_t reference, std::uint64_t mask, std::uint64_t value);
 std::size_t WaitAwaitedBytes(std::span<const std::uint32_t> packet);
+inline bool SemaphoreWait(std::span<const std::uint32_t> packet) { return packet.size() > 3 && (packet[0] >> 30u) == 3u && ((packet[0] >> 8u) & 0xffu) == 0x39u && (packet[3] >> 29u) == 7u; }
+bool TakeSemaphore(std::span<const std::uint32_t> packet);
 std::size_t ConditionalWords(std::span<const std::uint32_t> packet);
 std::uint32_t ReadCondition(std::span<const std::uint32_t> packet);
 // A label write (RELEASE_MEM with a data select, WRITE_DATA to memory): the destination and the
@@ -136,8 +159,10 @@ struct LabelWrite {
     std::array<std::byte, 8> inlineBytes{};
     std::size_t inlineSize = 0;
     std::span<const std::byte> Bytes() const { return inlineSize != 0 ? std::span<const std::byte>(inlineBytes).first(inlineSize) : packetBytes; }
+    std::size_t Width() const { return inlineSize != 0 ? inlineSize : sizeof(std::uint32_t); }
 };
 std::optional<LabelWrite> DecodeLabelWrite(std::span<const std::uint32_t> packet);
+std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packet);
 // A memory store the CPU can resolve before the GPU runs it (COPY_DATA and DMA_DATA to memory,
 // DUMP_CONST_RAM): the destination and the bytes it stores, so the driver can record the store on
 // the GPU like a label instead of draining the device and storing on the CPU. Immediate and constant
@@ -171,6 +196,7 @@ inline std::uint32_t CopyDataSource(std::span<const std::uint32_t> packet) { ret
 inline std::uint32_t CopyDataDestination(std::span<const std::uint32_t> packet) { return ((packet[1] >> 8u) & 0xfu) << 1u; }
 inline bool CopyDataImmediate(std::uint32_t source) { return source >= 10 && source != CopyDataGpuClockSource; }
 inline bool CopyDataToRegister(std::span<const std::uint32_t> packet) { return ((packet[1] >> 8u) & 0xfu) == 0; }
+inline bool WriteDataToRegister(std::span<const std::uint32_t> packet) { return packet.size() > 1 && ((packet[1] >> 8u) & 0xfu) == 0; }
 inline std::size_t CopyDataBytes(std::span<const std::uint32_t> packet) { return (packet[1] & 0x10000u) != 0 ? 8 : 4; }
 inline constexpr std::uint32_t RewindValid = 0x80000000u;
 inline constexpr std::uint32_t RewindOffloadEnable = 0x01000000u;

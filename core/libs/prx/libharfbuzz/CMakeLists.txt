@@ -1,8 +1,8 @@
 set(harfbuzzSourceDir ${CMAKE_SOURCE_DIR}/3rdparty/harfbuzz)
-add_library(harfbuzz_backend STATIC EXCLUDE_FROM_ALL ${harfbuzzSourceDir}/src/harfbuzz.cc)
+add_library(harfbuzz_backend STATIC EXCLUDE_FROM_ALL ${harfbuzzSourceDir}/src/harfbuzz.cc ${harfbuzzSourceDir}/src/hb-icu.cc)
 target_include_directories(harfbuzz_backend PUBLIC ${harfbuzzSourceDir}/src)
-target_compile_definitions(harfbuzz_backend PRIVATE HAVE_FREETYPE)
-target_link_libraries(harfbuzz_backend PRIVATE freetype)
+target_compile_definitions(harfbuzz_backend PRIVATE HAVE_FREETYPE HAVE_ICU)
+target_link_libraries(harfbuzz_backend PRIVATE freetype icu_common)
 set_target_properties(harfbuzz_backend PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CXX_VISIBILITY_PRESET hidden
@@ -42,7 +42,7 @@ if(BUILD_TESTING)
     add_test_executable(guest_harfbuzz_buffer_tests ${LIBS_INCLUDE_DIR}/tests/GuestHarfBuzzBuffer.cpp)
     target_link_libraries(guest_harfbuzz_buffer_tests PRIVATE libharfbuzz harfbuzz_backend libc)
     configure_windows_unwind(guest_harfbuzz_buffer_tests)
-    foreach(mode IN ITEMS utf16 properties lifetime)
+    foreach(mode IN ITEMS utf16 properties lifetime glyph_length)
         add_test(NAME guest_harfbuzz_buffer_${mode} COMMAND guest_harfbuzz_buffer_tests ${mode})
         set_tests_properties(guest_harfbuzz_buffer_${mode} PROPERTIES TIMEOUT 20 ENVIRONMENT "LC_ALL=C;LANG=C")
         if(WIN32)

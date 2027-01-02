@@ -1,10 +1,123 @@
+// Derived from Source/WebCore/editing/VisiblePosition.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from Source/WebCore/dom/Position.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from Source/WebCore/editing/VisibleSelection.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from Source/WebCore/page/scrolling/ScrollingCoordinatorTypes.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+/*
+ * Copyright (C) 2004-2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2014 Google Inc. All rights reserved.
+ * Portions Copyright (c) 2011 Motorola Mobility, Inc.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+ */
+
+/*
+ * Copyright (C) 2004-2022 Apple Inc. All rights reserved.
+ * Copyright (C) 2015 Google Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+ */
+
+/*
+ * Copyright (C) 2004, 2005, 2006, 2015 Apple Inc.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+ */
+
+/*
+ * Copyright (C) 2022 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramColor.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
+#include "prx/libSceNKWebKit/src/WtfVector.hpp"
+#include "prx/libSceNKWebKit/src/FloatDump.hpp"
 
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -37,16 +150,16 @@ TextStream& Double(TextStream& stream, double value) {
 }
 
 bool HasFlag(const TextStream& stream, unsigned flag) {
-    return (stream.formattingFlags & flag) != 0;
+    return (NKWebKit::WtfAbi::FormattingFlags(stream) & flag) != 0;
 }
 
 TextStream& RespectingIntegers(TextStream& stream, double value) {
     struct Restore {
         TextStream& stream;
         unsigned flags;
-        ~Restore() { stream.formattingFlags = flags; }
-    } restore{stream, stream.formattingFlags};
-    stream.formattingFlags |= NumberRespectingIntegers;
+        ~Restore() { NKWebKit::WtfAbi::SetFormattingFlags(stream, flags); }
+    } restore{stream, NKWebKit::WtfAbi::FormattingFlags(stream)};
+    NKWebKit::WtfAbi::SetFormattingFlags(stream, restore.flags | NumberRespectingIntegers);
     return Double(stream, value);
 }
 
@@ -73,7 +186,138 @@ const char* const kBlendModeNames[] = {
     "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-darker", "plus-lighter"
 };
 
+void DumpValue(TextStream& stream, int value) {
+    Int(stream, value);
+}
+
+void DumpValue(TextStream& stream, bool value) {
+    _ZN3WTF10TextStreamlsEb(&stream, value);
+}
+
+void DumpValue(TextStream& stream, const void* value) {
+    _ZN3WTF10TextStreamlsEPKv(&stream, value);
+}
+
+void DumpValue(TextStream& stream, WebCore::ScrollElasticity value) {
+    switch (value) {
+    case WebCore::ScrollElasticity::Automatic:
+        Int(stream, 0);
+        break;
+    case WebCore::ScrollElasticity::None:
+        Int(stream, 1);
+        break;
+    case WebCore::ScrollElasticity::Allowed:
+        Int(stream, 2);
+        break;
+    }
+}
+
+void DumpValue(TextStream& stream, WebCore::ScrollbarMode value) {
+    switch (value) {
+    case WebCore::ScrollbarMode::Auto:
+        Int(stream, 0);
+        break;
+    case WebCore::ScrollbarMode::AlwaysOff:
+        Int(stream, 1);
+        break;
+    case WebCore::ScrollbarMode::AlwaysOn:
+        Int(stream, 2);
+        break;
+    }
+}
+
+void DumpValue(TextStream& stream, WebCore::NativeScrollbarVisibility value) {
+    switch (value) {
+    case WebCore::NativeScrollbarVisibility::Visible:
+        Int(stream, 0);
+        break;
+    case WebCore::NativeScrollbarVisibility::HiddenByStyle:
+        Int(stream, 1);
+        break;
+    case WebCore::NativeScrollbarVisibility::ReplacedByCustomScrollbar:
+        Int(stream, 2);
+        break;
+    }
+}
+
+void DumpValue(TextStream& stream, const WebCore::Position& value);
+
+template<typename T> void DumpProperty(TextStream& stream, const char* name, const T& value) {
+    _ZN3WTF10TextStream10startGroupEv(&stream);
+    Text(stream, name);
+    Text(stream, " ");
+    DumpValue(stream, value);
+    _ZN3WTF10TextStream8endGroupEv(&stream);
+}
+
+void DumpValue(TextStream& stream, const WebCore::Position& value) {
+    _ZN3WTF10TextStream10startGroupEv(&stream);
+    Text(stream, "Position ");
+    _ZN3WTF10TextStreamlsEPKv(&stream, &value);
+    DumpProperty(stream, "anchor node", value.m_anchorNode);
+    DumpProperty(stream, "offset", static_cast<int>(value.m_offset));
+    _ZN3WTF10TextStream10startGroupEv(&stream);
+    Text(stream, "anchor type ");
+    switch (value.m_anchorTypeBits & 0x7u) {
+    case 0:
+        Text(stream, "offset in anchor");
+        break;
+    case 1:
+        Text(stream, "before anchor");
+        break;
+    case 2:
+        Text(stream, "after anchor");
+        break;
+    case 3:
+        Text(stream, "before children");
+        break;
+    case 4:
+        Text(stream, "after children");
+        break;
+    }
+    _ZN3WTF10TextStream8endGroupEv(&stream);
+    _ZN3WTF10TextStream8endGroupEv(&stream);
+}
+
+void DumpAffinity(TextStream& stream, std::uint8_t affinity) {
+    switch (affinity) {
+    case 0:
+        Text(stream, "upstream");
+        break;
+    case 1:
+        Text(stream, "downstream");
+        break;
+    }
+}
+
 }  // namespace
+
+namespace WebCore {
+
+NKWebKit::WtfAbi::TextStream& DumpFloatSize(NKWebKit::WtfAbi::TextStream& stream, const FloatSize613& value) {
+    Text(stream, "width=");
+    RespectingIntegers(stream, value.m_width);
+    Text(stream, " height=");
+    return RespectingIntegers(stream, value.m_height);
+}
+
+NKWebKit::WtfAbi::TextStream& DumpFloatRect(NKWebKit::WtfAbi::TextStream& stream, const FloatRect613& value) {
+    if (HasFlag(stream, SVGStyleRect)) {
+        Text(stream, "at (");
+        RespectingIntegers(stream, value.m_location.m_x);
+        Text(stream, ",");
+        RespectingIntegers(stream, value.m_location.m_y);
+        Text(stream, ") size ");
+        RespectingIntegers(stream, value.m_size.m_width);
+        Text(stream, "x");
+        return RespectingIntegers(stream, value.m_size.m_height);
+    }
+    _ZN7WebCorelsERN3WTF10TextStreamERKNS_10FloatPointE(stream, value.m_location);
+    Text(stream, " ");
+    return DumpFloatSize(stream, value.m_size);
+}
+
+}  // namespace WebCore
 
 extern "C" {
 
@@ -117,26 +361,11 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_10
 }
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatSizeE(TextStream& stream, const WebCore::FloatSize& value) {
-    Text(stream, "width=");
-    RespectingIntegers(stream, value.m_width);
-    Text(stream, " height=");
-    return RespectingIntegers(stream, value.m_height);
+    return WebCore::DumpFloatSize(stream, WebCore::ReadProgramFloats(value));
 }
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatRectE(TextStream& stream, const WebCore::FloatRect& value) {
-    if (HasFlag(stream, SVGStyleRect)) {
-        Text(stream, "at (");
-        RespectingIntegers(stream, value.m_location.m_x);
-        Text(stream, ",");
-        RespectingIntegers(stream, value.m_location.m_y);
-        Text(stream, ") size ");
-        RespectingIntegers(stream, value.m_size.m_width);
-        Text(stream, "x");
-        return RespectingIntegers(stream, value.m_size.m_height);
-    }
-    _ZN7WebCorelsERN3WTF10TextStreamERKNS_10FloatPointE(stream, value.m_location);
-    Text(stream, " ");
-    return _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatSizeE(stream, value.m_size);
+    return WebCore::DumpFloatRect(stream, WebCore::ReadProgramFloats(value));
 }
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_12FloatPoint3DE(TextStream& stream, const WebCore::FloatPoint3D& value) {
@@ -182,7 +411,7 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_10
     WebCore::FloatRect rect{
         WebCore::FloatPoint{ToFloat(value.m_location.m_x), ToFloat(value.m_location.m_y)},
         WebCore::FloatSize{ToFloat(value.m_size.m_width), ToFloat(value.m_size.m_height)}};
-    return _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatRectE(stream, rect);
+    return WebCore::DumpFloatRect(stream, WebCore::ToFloats613(rect));
 }
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_17CompositeOperatorE(TextStream& stream, WebCore::CompositeOperator value) {
@@ -241,6 +470,14 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_8Lin
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_10ColorSpaceE(TextStream& stream, WebCore::ColorSpace value) {
     using WebCore::ColorSpace;
+    if (WebCore::IsColorOf610()) {
+        switch (static_cast<WebCore::ColorSpace610>(value)) {
+            case WebCore::ColorSpace610::SRGB: return Text(stream, "sRGB");
+            case WebCore::ColorSpace610::LinearRGB: return Text(stream, "LinearRGB");
+            case WebCore::ColorSpace610::DisplayP3: return Text(stream, "DisplayP3");
+        }
+        return stream;
+    }
     switch (value) {
     case ColorSpace::A98RGB: return Text(stream, "A98-RGB");
     case ColorSpace::DisplayP3: return Text(stream, "DisplayP3");
@@ -358,8 +595,8 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_15
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_20TransformationMatrixE(TextStream& stream, const WebCore::TransformationMatrix& value) {
     struct IndentScope {
         TextStream& stream;
-        explicit IndentScope(TextStream& s) : stream(s) { ++stream.indent; }
-        ~IndentScope() { --stream.indent; }
+        explicit IndentScope(TextStream& s) : stream(s) { ++NKWebKit::WtfAbi::Indent(stream); }
+        ~IndentScope() { --NKWebKit::WtfAbi::Indent(stream); }
     } scope{stream};
     Text(stream, "\n");
     for (int row = 0; row < 4; ++row) {
@@ -436,11 +673,69 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_25Sc
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_13GraphicsLayer16CustomAppearanceE(TextStream& stream, const WebCore::GraphicsLayer::CustomAppearance& value) {
     using WebCore::GraphicsLayer;
+    const bool hasBackdrops = NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616;
     switch (value) {
     case GraphicsLayer::CustomAppearance::None: return Text(stream, "none");
     case GraphicsLayer::CustomAppearance::ScrollingOverhang: return Text(stream, "scrolling-overhang");
     case GraphicsLayer::CustomAppearance::ScrollingShadow: return Text(stream, "scrolling-shadow");
+    case GraphicsLayer::CustomAppearance::LightBackdrop: return hasBackdrops ? Text(stream, "light-backdrop") : stream;
+    case GraphicsLayer::CustomAppearance::DarkBackdrop: return hasBackdrops ? Text(stream, "dark-backdrop") : stream;
     }
+    return stream;
+}
+
+NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS0_6VectorImLm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE(TextStream& stream, const NKWebKit::WtfAbi::Vector<std::uint64_t>& vector) {
+    std::vector<std::uint64_t> items(vector.size);
+    for (unsigned index = 0; index < vector.size;) {
+        unsigned chunk = vector.size - index;
+        if (chunk > 64) chunk = 64;
+        if (!GuestCopyIn_nid_no_patch(items.data() + index, vector.buffer + index, chunk * sizeof(items[0]))) APS5_INVALID_ARG_EX;
+        index += chunk;
+    }
+    for (unsigned index = 0; index < vector.size; ++index) {
+        if (index) Text(stream, " ");
+        _ZN3WTF10TextStreamlsEm(&stream, items[index]);
+    }
+    return stream;
+}
+
+NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_24ScrollableAreaParametersE(TextStream& stream, WebCore::ScrollableAreaParameters value) {
+    DumpProperty(stream, "horizontal scroll elasticity", value.horizontalScrollElasticity);
+    DumpProperty(stream, "vertical scroll elasticity", value.verticalScrollElasticity);
+    DumpProperty(stream, "horizontal scrollbar mode", value.horizontalScrollbarMode);
+    DumpProperty(stream, "vertical scrollbar mode", value.verticalScrollbarMode);
+    if (value.allowsHorizontalScrolling) DumpProperty(stream, "allows horizontal scrolling", value.allowsHorizontalScrolling);
+    if (value.allowsVerticalScrolling) DumpProperty(stream, "allows vertical scrolling", value.allowsVerticalScrolling);
+    if (value.horizontalNativeScrollbarVisibility == WebCore::NativeScrollbarVisibility::HiddenByStyle)
+        DumpProperty(stream, "horizontal scrollbar hidden by style", value.horizontalNativeScrollbarVisibility);
+    if (value.verticalNativeScrollbarVisibility == WebCore::NativeScrollbarVisibility::HiddenByStyle)
+        DumpProperty(stream, "vertical scrollbar hidden by style", value.verticalNativeScrollbarVisibility);
+    return stream;
+}
+
+NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_15VisiblePositionE(TextStream& stream, const WebCore::VisiblePosition& visiblePosition) {
+    _ZN3WTF10TextStream10startGroupEv(&stream);
+    Text(stream, "VisiblePosition ");
+    _ZN3WTF10TextStreamlsEPKv(&stream, &visiblePosition);
+    WebCore::Position position = visiblePosition.m_deepPosition;
+    DumpProperty(stream, "position", position);
+    _ZN3WTF10TextStream10startGroupEv(&stream);
+    Text(stream, "affinity ");
+    DumpAffinity(stream, visiblePosition.m_affinity);
+    _ZN3WTF10TextStream8endGroupEv(&stream);
+    _ZN3WTF10TextStream8endGroupEv(&stream);
+    return stream;
+}
+
+NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_16VisibleSelectionE(TextStream& stream, const WebCore::VisibleSelection& selection) {
+    _ZN3WTF10TextStream10startGroupEv(&stream);
+    Text(stream, "VisibleSelection ");
+    _ZN3WTF10TextStreamlsEPKv(&stream, &selection);
+    DumpProperty(stream, "base", selection.m_base);
+    DumpProperty(stream, "extent", selection.m_extent);
+    DumpProperty(stream, "start", selection.m_start);
+    DumpProperty(stream, "end", selection.m_end);
+    _ZN3WTF10TextStream8endGroupEv(&stream);
     return stream;
 }
 }

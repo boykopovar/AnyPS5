@@ -136,7 +136,7 @@ struct Hull {
     }
 
     void readRing(IrValue& offset, IrValue& predicate) {
-        auto& loaded = builder.Emit(IrOpcode::LoadBufferU32, IrType::U32, {&ringResource(), &builder.Constant(0u), &offset, &offChip(), &predicate}, MemoryFlags{RingMemory, RingReadPc});
+        auto& loaded = builder.Emit(IrOpcode::LoadBufferU32, IrType::U32, {&ringResource(), &builder.Constant(0u), &offset, &offChip(), &builder.Constant(0u), &predicate}, MemoryFlags{RingMemory, RingReadPc});
         static_cast<void>(builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&loaded}));
     }
 
@@ -809,7 +809,8 @@ ModelResult CompareWithConsole(const QuadWalk& console, const IrProgram& lowered
     constexpr std::uint32_t Patches = 85u;
     constexpr std::uint32_t ControlPoints = 3u;
     constexpr std::uint32_t Threads = Patches * ControlPoints;
-    std::mt19937 random(0x5eedu);
+    std::mt19937 engine(0x5eedu);
+    const auto random = [&engine] { return static_cast<std::uint32_t>(engine()); };
     ModelResult result;
     for (std::uint32_t list = 0; list < lists; ++list) {
         std::vector<std::uint32_t> points(2u * Threads);
@@ -1187,6 +1188,22 @@ int main() {
             return false;
         }
         return true;
+    });
+
+    passed &= run("a merged hull program that keeps its outputs on chip is refused before its LDS writes are taken as merged records", [] {
+        Hull hull;
+        auto& record = hull.builder.IMul(hull.relativePatch(), hull.builder.Constant(16u));
+        auto& own = hull.builder.IAdd(record, hull.builder.IMul(hull.invocation(), hull.builder.Constant(16u)));
+        static_cast<void>(hull.builder.Emit(IrOpcode::WriteSharedU32, IrType::Void, {&own, &hull.builder.Constant(7u), &hull.builder.ConstantBool(true)}, MemoryFlags{0u, RingWritePc}));
+        static_cast<void>(hull.read(hull.builder.IAdd(hull.builder.IMul(hull.relativePatch(), hull.builder.Constant(16u)), hull.builder.Constant(4u))));
+        const ShaderTessellationInputInfo merged{.inputControlPoints = 1u, .outputControlPoints = 1u, .patchesPerGroup = 1u, .mergedHull = true, .onChip = true};
+        const TessellationTargetLimits limits{32u, 128u, 128u, 120u, 4096u, 128u, 128u};
+        try {
+            TessellationLowering{}.Lower(hull.program, merged, &limits);
+        } catch (const std::exception& error) {
+            return std::string(error.what()).find("merged hull program cannot keep its outputs on chip") != std::string::npos;
+        }
+        return false;
     });
 
     passed &= run("quad factors at an address that adds the invocation are refused when the hull program has several control points", [] {

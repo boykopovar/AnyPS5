@@ -160,6 +160,7 @@ struct PreparedShaderState {
         std::shared_ptr<const ShaderRecompiler::LinkedCalls> linked;
         std::vector<std::uint32_t> tableUserData;
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
+        std::vector<std::weak_ptr<const ShaderRecompiler::SrtGuestWords>> keptDependencies;
 
         void AppendRegions(std::vector<ShaderRecompiler::MemoryRegion>& regions) const;
         void VouchRegions(std::span<const ShaderRecompiler::MemoryRegion> regions, std::vector<VouchedRegions>& vouched) const;
@@ -186,11 +187,14 @@ struct PreparedShaders : PreparedShaderState {
     std::vector<DeferredAbi> deferredAbis;
     std::size_t resolving = 0;
     bool deferredPreparing = false;
+    bool deferredWaited = false;
     std::mutex mutex;
     std::condition_variable settled;
     std::exception_ptr failure;
     std::atomic<bool> demanded{false};
+    std::atomic<bool> dispatched{false};
     bool pending = false;
+    bool pendingWaited = false;
     std::vector<std::size_t> convertedSamples;
     std::vector<std::size_t> layerRowSamples;
 };
@@ -325,6 +329,8 @@ std::uint32_t PositionExportLayout(const ShaderSnapshot* snapshot, std::size_t c
 bool VertexWorkgroupRequired(const QueueState& queue, const ShaderRegistry& registry);
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnostics(const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::ShaderPreparationContext* preparation = nullptr);
+int RequestDumpLimit();
+std::string CapRequestDump(std::uint64_t shader, const std::string& what, int limit = RequestDumpLimit());
 
 std::uint64_t NullPixelProgramAddress();
 ShaderSnapshot PrepareNullPixelProgram(const VulkanDevice& device);
@@ -344,33 +350,43 @@ void PrioritizeRegistrationPreparation(PreparedShaders& prepared);
 void AwaitRegistrationPreparation();
 void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const std::uint64_t> addresses);
 void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program = 0);
+void SubmitUrgentLibraryPrebuild(std::function<void()> task);
 bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
+bool TrySubmitComputePrebuild(std::function<void()> task);
+bool SubmitPipelinePrebuild(std::function<void()> task);
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();
 unsigned RegistrationPreparationThreads();
 std::optional<std::size_t> RegistrationPreparationsPending();
 
-void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared = false);
+void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared = false, std::optional<bool> allowRectangle = std::nullopt);
 
 ShaderRecompiler::RectListShaders PreparedRectangle(const ShaderSnapshot& snapshot, std::uint64_t vertexId, std::uint64_t fragmentId);
 ShaderRecompiler::RectListShaders DrawRectangle(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint64_t vertexId, std::uint64_t fragmentId, const ShaderRecompiler::SpirvTarget& target);
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> SourceHandleFor(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request);
+std::vector<ShaderRecompiler::RecompileRequest> RegistrationRequests(const ShaderRecompiler::RecompileRequest& request);
+std::uint64_t PushlessPixelVariantsSkipped();
 struct SplitTableCallParts;
 struct SplitTableCallPart {
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
 };
-std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount);
+constexpr std::uint64_t SplitTableCallMaxCalleeBytes = 64u << 20u;
+std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount, const std::function<void()>& beforeRead);
 std::size_t SplitTableCallPartCount(const SplitTableCallParts& parts);
 std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts);
 bool SplitTableCallContinues(const SplitTableCallParts& parts);
+std::optional<std::size_t> SplitTableCallRepeatPart(const SplitTableCallParts& parts);
 std::optional<std::size_t> SplitTableCallPartOf(const SplitTableCallParts& parts, std::uint64_t target);
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts);
-SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request);
-std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemory* const> memories, SplitTableCallParts& parts, std::span<const std::size_t> which, const ShaderRecompiler::RecompileRequest& request);
+void NoteSplitTableCallPartBuilding(SplitTableCallParts& parts, std::optional<std::size_t> part);
+std::vector<std::size_t> SplitTableCallPartsToTryFirst(SplitTableCallParts& parts, std::span<const std::size_t> which);
+std::uint64_t SplitTableCallPartsPrepared();
+SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation);
+std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemory* const> memories, SplitTableCallParts& parts, std::span<const std::size_t> which, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation);
 void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work);
 struct OwnedRecompileRequest {
     ShaderRecompiler::RecompileRequest request;
@@ -379,6 +395,7 @@ struct OwnedRecompileRequest {
     std::vector<std::uint32_t> userData;
     std::vector<std::uint32_t> fallbacks;
     std::vector<std::uint32_t> splitState;
+    std::vector<std::uint32_t> liftedOffsets;
     std::vector<std::vector<std::byte>> regionBytes;
     std::vector<ShaderRecompiler::MemoryRegion> regions;
     std::vector<std::vector<std::uint32_t>> linkedWords;
@@ -387,9 +404,9 @@ struct OwnedRecompileRequest {
 };
 
 std::shared_ptr<OwnedRecompileRequest> OwnRecompileRequest(const ShaderRecompiler::RecompileRequest& source, ShaderRecompiler::MemoryRegionView memory);
-ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, bool deferPreparation = false, std::shared_ptr<const PreparedShaderState::UserDataLink>* linking = nullptr);
+ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, bool deferPreparation = false, std::shared_ptr<const PreparedShaderState::UserDataLink>* linking = nullptr, bool pausePreparation = false);
 std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground(const ShaderRecompiler::PreparedShaderInvocation& invocation, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, ShaderRecompiler::MemoryRegionView memory, std::uint64_t address);
-std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(ShaderMemory& memory, const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::PreparedShaderInvocation& invocation, std::shared_ptr<const PreparedShaderState::UserDataLink>* linking = nullptr);
+std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(ShaderMemory& memory, const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::PreparedShaderInvocation& invocation, std::shared_ptr<const PreparedShaderState::UserDataLink>* linking = nullptr, bool pausePreparation = false);
 bool StageLinksUserDataCallees(const ShaderSnapshot& snapshot, std::size_t codeOffset);
 
 }

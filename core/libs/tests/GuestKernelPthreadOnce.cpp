@@ -5,15 +5,25 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #endif
 
 static void Require(bool condition) {
@@ -22,9 +32,19 @@ static void Require(bool condition) {
     }
 }
 
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 static constexpr unsigned THREAD_COUNT = 16;
-static constexpr int POSIX_EFAULT = 14;
 static constexpr int POSIX_EINVAL = 22;
+static constexpr int POSIX_EFAULT = 14;
 
 class OnceFaultPages {
 public:
@@ -290,20 +310,59 @@ static void APS5_VABI FaultInit() {
     ++gFaultInitCalls;
 }
 
+static OnceFaultPages* gFreezeDuringInitPages = nullptr;
+static int gFreezeDuringInitCalls = 0;
+static std::atomic<bool> gFreezeEntered{false};
+static std::atomic<bool> gFreezeRelease{false};
+static void APS5_VABI FreezeDuringInit() {
+    ++gFreezeDuringInitCalls;
+    gFreezeEntered.store(true, std::memory_order_release);
+    while (!gFreezeRelease.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    gFreezeDuringInitPages->ProtectReadOnly();
+}
+
+template<typename TCall>
+static void TestCompletionFailure(OnceFaultPages& pages, TCall call, int expected) {
+    gFreezeDuringInitPages = &pages;
+    gFreezeDuringInitCalls = 0;
+    gFreezeEntered.store(false, std::memory_order_relaxed);
+    gFreezeRelease.store(false, std::memory_order_relaxed);
+    int waiterResult = 0;
+    std::thread waiter([&] {
+        while (!gFreezeEntered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::thread releaser([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            gFreezeRelease.store(true, std::memory_order_release);
+        });
+        waiterResult = call(FaultInit);
+        releaser.join();
+    });
+    errno = 71;
+    Require(call(FreezeDuringInit) == expected);
+    Require(errno == 71);
+    waiter.join();
+    Require(waiterResult == expected);
+    Require(gFreezeDuringInitCalls == 1);
+    Require(gFaultInitCalls == 1);
+    errno = 71;
+    Require(call(FaultInit) == expected);
+    Require(errno == 71);
+    Require(gFaultInitCalls == 1);
+    gFreezeDuringInitPages = nullptr;
+    pages.ProtectReadWrite();
+}
+
 static void TestFaultArguments() {
     OnceFaultPages pages;
-    errno = 71;
-    Require(pthread_once_nid_postfix(reinterpret_cast<GuestOnce*>(0x10), FaultInit) == POSIX_EFAULT);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(pthread_once_nid_postfix(static_cast<GuestOnce*>(pages.Unreadable()), FaultInit) == POSIX_EFAULT);
-    Require(errno == 71);
+    Require(Faults([] { pthread_once_nid_postfix(reinterpret_cast<GuestOnce*>(0x10), FaultInit); }));
+    Require(Faults([&] { pthread_once_nid_postfix(static_cast<GuestOnce*>(pages.Unreadable()), FaultInit); }));
 
     auto* const control = static_cast<GuestOnce*>(pages.ReadOnly());
-    errno = 71;
-    Require(pthread_once_nid_postfix(control, FaultInit) == POSIX_EFAULT);
-    Require(errno == 71);
+    Require(Faults([&] { pthread_once_nid_postfix(control, FaultInit); }));
     Require(gFaultInitCalls == 0);
 
     pages.ProtectReadWrite();
@@ -317,9 +376,128 @@ static void TestFaultArguments() {
     Require(errno == 71);
     Require(gFaultInitCalls == 1);
     pages.ProtectReadWrite();
+
+    control->state = 0;
+    TestCompletionFailure(pages, [&](auto init) { return pthread_once_nid_postfix(control, init); }, POSIX_EFAULT);
+    Require(control->state == 2);
+
+    OnceFaultPages scePages;
+    gFaultInitCalls = 0;
+    errno = 71;
+    Require(scePthreadOnce(reinterpret_cast<int32_t*>(0x10), FaultInit) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 71);
+
+    errno = 71;
+    Require(scePthreadOnce(static_cast<int32_t*>(scePages.Unreadable()), FaultInit) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 71);
+
+    auto* const sceControl = static_cast<int32_t*>(scePages.ReadOnly());
+    errno = 71;
+    Require(scePthreadOnce(sceControl, FaultInit) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 71);
+    Require(gFaultInitCalls == 0);
+
+    scePages.ProtectReadWrite();
+    errno = 71;
+    Require(scePthreadOnce(sceControl, FaultInit) == 0);
+    Require(errno == 71);
+    Require(gFaultInitCalls == 1);
+    Require(*sceControl == 1);
+
+    scePages.ProtectReadOnly();
+    errno = 71;
+    Require(scePthreadOnce(sceControl, FaultInit) == 0);
+    Require(errno == 71);
+    Require(gFaultInitCalls == 1);
+
+    scePages.ProtectReadWrite();
+    *sceControl = 0;
+    TestCompletionFailure(scePages, [&](auto init) { return scePthreadOnce(sceControl, init); }, SCE_KERNEL_ERROR_EFAULT);
+    Require(*sceControl == 2);
 }
 
+#ifdef __linux__
+static void RefuseGuestWrites() {
+    sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_writev, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    sock_fprog program{static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &program) != 0) _exit(2);
+}
+
+static void APS5_VABI RefuseWritesDuringInit() {
+    gFreezeEntered.store(true, std::memory_order_release);
+    while (!gFreezeRelease.load(std::memory_order_acquire)) std::this_thread::yield();
+    RefuseGuestWrites();
+}
+
+static void APS5_VABI RefuseWritesAndThrowDuringInit() {
+    RefuseWritesDuringInit();
+    throw 999;
+}
+
+static bool WriteThrows(GuestOnce* control, void (APS5_VABI *init)()) {
+    try {
+        pthread_once_nid_postfix(control, init);
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("process_vm_writev") != std::string_view::npos;
+    }
+    return false;
+}
+
+template<typename TBody>
+static void InChild(TBody body) {
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        alarm(10);
+        body();
+        _exit(0);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child);
+    Require(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void TestThrowingWriteReleasesWaiter(void (APS5_VABI *init)()) {
+    GuestOnce control{};
+    int waiterResult = 0;
+    std::thread waiter([&] {
+        while (!gFreezeEntered.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::thread releaser([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            gFreezeRelease.store(true, std::memory_order_release);
+        });
+        waiterResult = pthread_once_nid_postfix(&control, FaultInit);
+        releaser.join();
+    });
+    Require(WriteThrows(&control, init));
+    waiter.join();
+    Require(waiterResult == POSIX_EFAULT);
+    Require(pthread_once_nid_postfix(&control, FaultInit) == POSIX_EFAULT);
+    Require(gFaultInitCalls == 0 && control.state == 2);
+}
+
+static void TestThrowingWrites() {
+    InChild([] {
+        RefuseGuestWrites();
+        GuestOnce control{};
+        Require(WriteThrows(&control, FaultInit));
+        Require(WriteThrows(&control, FaultInit));
+        Require(gFaultInitCalls == 0 && control.state == 0);
+    });
+    InChild([] { TestThrowingWriteReleasesWaiter(RefuseWritesDuringInit); });
+    InChild([] { TestThrowingWriteReleasesWaiter(RefuseWritesAndThrowDuringInit); });
+}
+#endif
+
 int main() {
+#ifdef __linux__
+    if (std::getenv("APS5_GUEST_COPY_SYSCALL") != nullptr) TestThrowingWrites();
+#endif
     TestInvalidArguments();
     TestFaultArguments();
     TestSingleThreadExecution();

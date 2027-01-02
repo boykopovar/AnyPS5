@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
@@ -291,7 +292,7 @@ void TestDefaultFileCandidate() {
     Require(SSL_CTX_set_default_verify_paths_nid_postfix(&context) == 1);
     Require(HoldsCertificates(store, 2));
     Require(LookupCount(store) == 2);
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
 }
 
 void TestEnvironmentOverridesCandidates() {
@@ -301,14 +302,17 @@ void TestEnvironmentOverridesCandidates() {
     Require(unsetenv_nid_postfix(CertificateDirectoryVariable) == 0);
     LibreSslX509Store* store = NewStore();
     LibreSslCtx context = ContextFor(store);
+    ERR_clear_error_nid_postfix();
+    LibreSslPutError_nid_no_patch(20, 0xfff, 67);
     Require(SSL_CTX_set_default_verify_paths_nid_postfix(&context) == 1);
+    Require(ERR_get_error_nid_postfix() == 0);
     Require(HoldsCertificates(store, 1));
     Require(LookupCount(store) == 1);
     int length = 0;
     const unsigned char* subject = StoredSubject(store, 0, length);
     Require(length == static_cast<int>(sizeof(SubjectEncodingB)));
     Require(std::memcmp(subject, SubjectEncodingB, sizeof(SubjectEncodingB)) == 0);
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     ClearEnvironment();
 }
 
@@ -318,7 +322,10 @@ void TestUnreadableEnvironmentFile() {
     Require(unsetenv_nid_postfix(CertificateDirectoryVariable) == 0);
     LibreSslX509Store* store = NewStore();
     LibreSslCtx context = ContextFor(store);
+    ERR_clear_error_nid_postfix();
+    LibreSslPutError_nid_no_patch(20, 0xfff, 67);
     Require(SSL_CTX_set_default_verify_paths_nid_postfix(&context) == 0);
+    Require(ERR_get_error_nid_postfix() == 0);
     Require(ObjectCount(store) == 0);
     X509_STORE_free_nid_postfix(store);
     ClearEnvironment();
@@ -366,7 +373,7 @@ void TestEnvironmentDirectory() {
     Require(SSL_CTX_set_default_verify_paths_nid_postfix(&context) == 1);
     Require(HoldsCertificates(store, 1));
     Require(LookupCount(store) == 1);
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     ClearEnvironment();
 }
 
@@ -375,6 +382,9 @@ void TestNullArguments() {
     LibreSslCtx context{};
     Require(context.certStore == nullptr);
     Require(SSL_CTX_set_default_verify_paths_nid_postfix(&context) == 0);
+    Require(Throws([] {
+        SSL_CTX_set_default_verify_paths_nid_postfix(reinterpret_cast<LibreSslCtx*>(std::uintptr_t{1}));
+    }));
 }
 
 LibreSslCtx* NewContext(LibreSslX509Store*& store) {
@@ -431,7 +441,7 @@ void TestNegativeControl() {
     Require(!HoldsCertificates(store, 1));
     stack->num += 1;
     Require(HoldsCertificates(store, 1));
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     ClearEnvironment();
 }
 

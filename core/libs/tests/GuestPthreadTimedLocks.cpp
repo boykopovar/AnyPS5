@@ -86,6 +86,8 @@ static void CheckUnreadableDeadlines() {
     Require(pthread_rwlock_timedrdlock_nid_postfix(&rwlock, unmapped) == GUEST_EINVAL);
     Require(pthread_rwlock_timedwrlock_nid_postfix(&rwlock, unmapped) == GUEST_EINVAL);
     Require(pthread_rwlock_unlock_nid_postfix(&rwlock) == 0);
+    RequireWaitsForHolder(&rwlock, false, [&] { return pthread_rwlock_timedrdlock_nid_postfix(&rwlock, &distant); });
+    Require(pthread_rwlock_unlock_nid_postfix(&rwlock) == 0);
     RequireWaitsForHolder(&rwlock, false, [&] { return pthread_rwlock_timedwrlock_nid_postfix(&rwlock, &distant); });
     Require(pthread_rwlock_unlock_nid_postfix(&rwlock) == 0);
     Require(pthread_rwlock_destroy_nid_postfix(&rwlock) == 0);
@@ -94,6 +96,15 @@ static void CheckUnreadableDeadlines() {
     Require(sem_init_nid_postfix(&sem, 0, 0) == 0);
     *__error_nid_postfix() = 0;
     Require(sem_timedwait_nid_postfix(&sem, unmapped) == -1 && *__error_nid_postfix() == GUEST_EINVAL);
+    std::atomic<bool> posting{false};
+    std::thread poster([&] {
+        std::this_thread::sleep_for(HoldTime);
+        posting.store(true);
+        Require(sem_post_nid_postfix(&sem) == 0);
+    });
+    Require(sem_timedwait_nid_postfix(&sem, &distant) == 0);
+    Require(posting.load());
+    poster.join();
     Require(sem_destroy_nid_postfix(&sem) == 0);
 }
 

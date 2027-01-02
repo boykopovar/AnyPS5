@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## change [SSL_CTX_set_info_callback, SSL_CTX_sess_set_new_cb
+
+- [SSL_CTX_set_info_callback, SSL_CTX_sess_set_new_cb, SSL_CTX_set_cert_verify_callback, SSL_CTX_set_client_cert_cb, SSL_CTX_set_next_proto_select_cb, SSL_CTX_set_alpn_select_cb](../../../core/libs/prx/libSceLibreSsl/src/SslCtxCallbacks.cpp) (libSceLibreSsl) - nothing is checked on the console. Layouts and results follow [LibreSSL 2.5.4](https://github.com/libressl/openbsd/tree/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libssl) `ssl.h`, `ssl_locl.h`, `ssl_lib.c` and `ssl_sess.c`, the version in the [firmware 13.40 measurements](https://github.com/boykopovar/AnyPS5/discussions/8981#discussioncomment-19111214). The callbacks and their arguments are only stored in `ssl_ctx_internal_st`; no export of this module creates a context or calls them yet, so only contexts the caller builds reach them. A null or unreadable context, a null internal state and an internal state it cannot write, which LibreSSL dereferences, fault

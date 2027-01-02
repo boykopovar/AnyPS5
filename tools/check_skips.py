@@ -1,5 +1,9 @@
 import sys
+import contextlib
+import errno
+import io
 import json
+import os
 import argparse
 import re
 import xml.etree.ElementTree as ET
@@ -17,7 +21,10 @@ NO_RAW_SOCKET = re.compile(r"skipped,.*cannot create a raw socket", re.IGNORECAS
 
 HIGH_REFRESH_LIMITATION = re.compile(r"current display does not provide 120 Hz", re.IGNORECASE)
 DEVICE_LOG_SOURCE = re.compile(r"\[[^\]]*:\d+ [^\]]*\] ")
-DEVICE_LOG_SUBSYSTEM = re.compile(r"\[(?:float-controls|gpu|pipeline-cache|pipeline-journal|shader-disk-cache|time|write-watch)\] ")
+DEVICE_LOG_SUBSYSTEM = re.compile(
+    r"\[(?:barycentrics|detile|float-controls|gpu|lane-operations|pipeline-cache|pipeline-journal|shader-disk-cache|time|write-watch)\] "
+    r"|\[features\] (?!manifest failed)"
+    r"|\[image-lod\] (?!.*the probe is inconclusive)")
 VULKAN_LOADER_LOG = re.compile(r"\[Vulkan Loader\] (?:(?:DEBUG|INFO|WARNING) \| )?(?:LAYER|DRIVER):(?:\s|$)")
 HDR_OUTPUT_STATUS = re.compile(
     r"\[videoout\] HDR output (?:available: peak [0-9]+\.[0-9] nits, full frame [0-9]+\.[0-9] nits, black [0-9]+\.[0-9]{4} nits"
@@ -37,7 +44,7 @@ def device_limitations(output, patterns):
     return bool(reasons) and all(any(pattern.search(reason) for pattern in patterns) for reason in reasons)
 
 
-SYMLINK_PRIVILEGE_TESTS = tuple(f"guest_kernel_sys_paths_{case}{suffix}" for case in ("symlinkat", "readlink_limits", "readlinkat_limits") for suffix in ("", "_patched"))
+SYMLINK_PRIVILEGE_TESTS = tuple(f"guest_kernel_sys_paths_{case}{suffix}" for case in ("symlinkat", "readlink_limits", "readlinkat_limits", "dirfd_symlink_clamps") for suffix in ("", "_patched"))
 
 
 def symlink_privilege_limitation(name, output):
@@ -107,7 +114,11 @@ def skips(path, require_tests=False):
         if status is not None and status not in ("run", "fail", "notrun", "disabled", "None"):
             raise ValueError(f"{path}: invalid testcase status {status!r} for {name!r}")
         skipped = case.find("skipped")
-        ctest_skip = skipped is not None and CTEST_SKIP_STATUS.fullmatch(skipped.get("message", "").strip())
+        if skipped is not None and (status == "fail" or case.find("failure") is not None or case.find("error") is not None):
+            raise ValueError(f"{path}: testcase {name!r} is both skipped and failed")
+        if len(case.findall("skipped")) > 1:
+            raise ValueError(f"{path}: testcase {name!r} has more than one skipped record")
+        ctest_skip =skipped is not None and CTEST_SKIP_STATUS.fullmatch(skipped.get("message", "").strip())
         if status == "disabled" or (status == "notrun" and not ctest_skip):
             raise ValueError(f"{path}: testcase {name!r} is {status} and was not run")
         if skipped is None:
@@ -134,8 +145,30 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         found = sorted(skips(args.junit, require_tests=args.require_tests))
-    except (OSError, ET.ParseError, ValueError) as error:
+    except ET.ParseError as error:
+        parser.error(f"{args.junit}: {error}")
+    except (OSError, ValueError) as error:
         parser.error(str(error))
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        status = report(args, found)
+    try:
+        sys.stdout.write(output.getvalue())
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+    return status
+
+
+def report(args, found):
     if args.list:
         for name, output in found:
             reason = next((match.group(0) for line in output.splitlines()
@@ -148,7 +181,7 @@ def main(argv=None):
     else:
         unexpected = [name for name, output in found if not device_limitations(output, (DEVICE_LIMITATION,)) and not high_refresh_limitation(output)
                       and not (name == "guest_environment_binding_unload" and environment_loader_retention(output)) and not no_reserved_core(name, output)]
-        expected = "any test that reports the device limitation it needs, such as narrow subgroups, a missing extension, no display for a Vulkan window, a display without a 120 Hz mode or no permission to create a raw socket, or guest_environment_binding_unload reporting loader retention"
+        expected = "any test that reports the device limitation it needs, such as narrow subgroups, a missing extension, no display for a Vulkan window, a display without a 120 Hz mode or no permission to create a raw socket, guest_environment_binding_unload reporting loader retention"
     if args.json:
         grouped = {}
         for name, output in found:

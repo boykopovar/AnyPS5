@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationPass.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/FsrEasuFrag_spv.h"
@@ -113,13 +114,13 @@ void PresentationUpscaler::release() noexcept {
 }
 
 bool PresentationUpscaler::Upscales(std::uint32_t width, std::uint32_t height, VkExtent2D extent) {
-    const auto rect = ComputeContainRect_nid_postfix(width, height, extent.width, extent.height);
+    const auto rect = ComputePresentationRect_nid_postfix(width, height, extent.width, extent.height);
     return rect.width > width || rect.height > height;
 }
 
 VkExtent2D PresentationUpscaler::StageExtent(std::uint32_t width, std::uint32_t height, VkExtent2D extent) {
     if (Upscales(width, height, extent)) return {width, height};
-    const auto rect = ComputeContainRect_nid_postfix(width, height, extent.width, extent.height);
+    const auto rect = ComputePresentationRect_nid_postfix(width, height, extent.width, extent.height);
     return {rect.width, rect.height};
 }
 
@@ -135,7 +136,7 @@ void PresentationUpscaler::Release(std::size_t index) noexcept {
 void PresentationUpscaler::releaseSurface(Surface& surface) noexcept {
     if (surface.sampled) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, surface.sampled, nullptr);
     if (surface.image) context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, surface.image, nullptr);
-    if (surface.memory) context.Function<PFN_vkFreeMemory>("vkFreeMemory")(context.device, surface.memory, nullptr);
+    if (surface.memory) Graphics::MemoryAccounting::Free(context, surface.memory);
     surface = Surface{};
 }
 
@@ -165,7 +166,7 @@ void PresentationUpscaler::ensureSurface(Surface& surface, VkFormat format, VkEx
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        Graphics::Check(context.Function<PFN_vkAllocateMemory>("vkAllocateMemory")(context.device, &allocation, nullptr, &surface.memory), "vkAllocateMemory presentation upscaler");
+        Graphics::Check(Graphics::MemoryAccounting::Allocate(context, allocation, "presentation upscaler", &surface.memory), "vkAllocateMemory presentation upscaler");
         Graphics::Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, surface.image, surface.memory, 0), "vkBindImageMemory presentation upscaler");
         surface.sampled = createView(surface.image, format, VK_IMAGE_USAGE_SAMPLED_BIT);
         surface.format = format;
@@ -312,6 +313,7 @@ const PresentationUpscaler::Target& PresentationUpscaler::target(VkFormat format
 }
 
 VkFramebuffer PresentationUpscaler::transientFramebuffer(Slot& slot, VkRenderPass renderPass, VkImage image, VkFormat format, VkExtent2D extent, VkImageLayout finalLayout) {
+    slot.transient.reserve(slot.transient.size() + 1);
     const auto view = createView(image, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (finalLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u) | (finalLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u));
     VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     info.renderPass = renderPass;
@@ -377,7 +379,7 @@ void PresentationUpscaler::RecordPresent(VkCommandBuffer commands, std::size_t i
     auto& slot = slots[index];
     const auto staged = StageExtent(width, height, extent);
     Graphics::Require(slot.stage.extent.width == staged.width && slot.stage.extent.height == staged.height, "presentation upscaler stage does not match the source and destination");
-    const auto rect = ComputeContainRect_nid_postfix(width, height, extent.width, extent.height);
+    const auto rect = ComputePresentationRect_nid_postfix(width, height, extent.width, extent.height);
     VkImageView sharpened = slot.stage.sampled;
     if (Upscales(width, height, extent)) {
         const VkExtent2D upscaled{rect.width, rect.height};

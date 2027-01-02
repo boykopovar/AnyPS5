@@ -1,5 +1,24 @@
+// Ported from FreeType 2.13.3 src/base/ftutil.c (memory allocation functions).
+/****************************************************************************
+ *
+ * ftutil.c
+ *
+ *   FreeType utility file for memory and list management (body).
+ *
+ * Copyright (C) 2002-2024 by
+ * David Turner, Robert Wilhelm, and Werner Lemberg.
+ *
+ * This file is part of the FreeType project, and may only be used,
+ * modified, and distributed under the terms of the FreeType project
+ * license, LICENSE.TXT.  By continuing to use, modify, or distribute
+ * this file you indicate that you have read the license and
+ * understand and accept it fully.
+ *
+ */
+
 #include "prx/libSceFreeType/include/MemoryAllocation.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -12,24 +31,19 @@
 namespace {
 
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    if (!copied) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes)) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    if (!copied) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
-    const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(destination, bytes);
-    errno = savedErrno;
-    if (!writable) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    const int saved = errno;
+    const GuestArena::HostWrite guard(destination, bytes);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    errno = saved;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 FreeType::GuestMemoryRec Record(FreeType::GuestMemoryRec* memory, const char* caller) {

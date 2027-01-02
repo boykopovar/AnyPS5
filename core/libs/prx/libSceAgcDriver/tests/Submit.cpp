@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -23,13 +24,16 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -43,6 +47,20 @@ static_assert(offsetof(Packet, flags) == 12);
 namespace AgcDriver::DriverDetail {
 
 struct DriverTestAccess {
+    static std::uint64_t IssueStore(std::uint32_t queue, const volatile std::uint32_t* address) { return Driver::Get().issueLabelStore(queue, reinterpret_cast<std::uint64_t>(address), 4); }
+    static void RecordStore(std::uint32_t queue, const volatile std::uint32_t* address, std::uint64_t issued) {
+        auto& driver = Driver::Get();
+        const std::array<std::byte, 4> value{std::byte{1}};
+        driver.noteLabelStore(reinterpret_cast<std::uint64_t>(address), value, ++driver.eventSerial, queue, false, issued);
+    }
+    static void TakeLabel(std::uint32_t queue, std::span<const std::uint32_t> wait, std::span<const std::uint32_t> reset) {
+        Driver::Get().noteLabelPass(wait, queue);
+        Driver::Get().noteLabelIssue(reset, queue);
+    }
+    static void EnterSubmission(std::uint32_t queue) {
+        auto& driver = Driver::Get();
+        driver.retireLabelTakes(queue, ++driver.eventSerial);
+    }
     static std::uint64_t LabelTaken(std::uint32_t queue, const volatile std::uint32_t* address) {
         auto& driver = Driver::Get();
         std::lock_guard lock(driver.labelStoresMutex);
@@ -160,7 +178,17 @@ void testChainedIndirectBuffers() {
     std::copy(self.begin(), self.end(), loop.begin());
     Packet loopPacket{loop.data(), static_cast<std::uint32_t>(loop.size()), 0, {}};
     const auto message = expectFailure([&] { sceAgcDriverSubmitDcb(&loopPacket); });
-    check(message.find("copy limit") != std::string::npos, "a chained indirect buffer that links to itself was not stopped by the copy limit");
+    check(message.find("leads back to a buffer of its own chain") != std::string::npos, "a chained indirect buffer that links to itself was not rejected as a jump loop");
+
+    std::vector<std::uint32_t> first(4);
+    std::vector<std::uint32_t> second(4);
+    const auto toSecond = link(second.data(), 4);
+    const auto toFirst = link(first.data(), 4);
+    std::copy(toSecond.begin(), toSecond.end(), first.begin());
+    std::copy(toFirst.begin(), toFirst.end(), second.begin());
+    Packet pairPacket{first.data(), static_cast<std::uint32_t>(first.size()), 0, {}};
+    const auto pairMessage = expectFailure([&] { sceAgcDriverSubmitDcb(&pairPacket); });
+    check(pairMessage.find("leads back to a buffer of its own chain") != std::string::npos, "two chained indirect buffers that link to each other were not rejected as a jump loop");
 
     std::vector<std::vector<std::uint32_t>> chain(2000);
     chain.back() = {0xffff1000u};
@@ -168,6 +196,17 @@ void testChainedIndirectBuffers() {
     Packet chainPacket{chain.front().data(), static_cast<std::uint32_t>(chain.front().size()), 0, {}};
     check(sceAgcDriverSubmitDcb(&chainPacket) == 0, "a chain of 2000 indirect buffers was rejected as nesting");
     AgcDriverWaitIdle_nid_postfix();
+}
+
+void testNullChainedIndirectBuffer() {
+    std::array<std::uint32_t, 4> link{0xc0023f00u, 0u, 0u, 4u | (1u << 20u)};
+    Packet packet{link.data(), static_cast<std::uint32_t>(link.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "a null chained indirect buffer was rejected");
+    AgcDriverWaitIdle_nid_postfix();
+    std::array<std::uint32_t, 4> predicated{0xc0023f01u, 0u, 0u, 4u | (1u << 20u)};
+    Packet predicatedPacket{predicated.data(), static_cast<std::uint32_t>(predicated.size()), 0, {}};
+    const auto message = expectFailure([&] { sceAgcDriverSubmitDcb(&predicatedPacket); });
+    check(message.find("predicated command buffer chains are not implemented") != std::string::npos, "a predicated null chained indirect buffer was not rejected as a predicated chain");
 }
 
 void testReadOnlyResummarize() {
@@ -210,9 +249,13 @@ void testClearState() {
     packet.dw_num = 1;
     expectFailure([&] { sceAgcDriverSubmitDcb(&packet); });
     packet.dw_num = 2;
-    for (std::uint32_t state = 0; state <= 0xf; ++state) {
+    for (const std::uint32_t state : {0u, 1u, 2u, 3u, 2u}) {
         words[1] = state;
         check(sceAgcDriverSubmitDcb(&packet) == 0, "CLEAR_STATE submit failed");
+    }
+    for (const std::uint32_t state : {4u, 0xfu}) {
+        words[1] = state;
+        expectFailure([&] { sceAgcDriverSubmitDcb(&packet); });
     }
     AgcDriverWaitIdle_nid_postfix();
 }
@@ -511,6 +554,17 @@ void testLabelTakesRetire() {
     takes->Take(0x20, label);
     takes->Retire(0x20, 39);
     check(takes->Taken(0x20, label) == 40, "a take was retired by a submission entered before it");
+    takes->Pass(0x20, label, 44);
+    takes->Take(0x20, label);
+    takes->Issue(0x20, 42);
+    takes->Issue(0x20, 43);
+    takes->Retire(0x20, 45);
+    check(takes->Taken(0x20, label) == 44, "a take was dropped before the stores its queue had issued earlier were noted");
+    takes->Note(0x20, 43, 47);
+    takes->Retire(0x20, 46);
+    check(takes->Taken(0x20, label) == 44, "a take was dropped by a submission that entered before its queue's earlier stores were noted");
+    takes->Retire(0x20, 47);
+    check(takes->Taken(0x20, label) == 0, "a take was kept after a submission that entered behind every earlier store of its queue");
     takes->Pass(0x20, other, 50);
     takes->Pass(0x28, label, 50);
     takes->Retire(0x20, 50);
@@ -699,6 +753,127 @@ std::array<std::uint32_t, 7> dataFill(const void* destination, std::uint32_t val
     return {0xc0055000, 0x40300000, value, 0, static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(static_cast<std::uint64_t>(to) >> 32u), bytes};
 }
 
+void testOwnLabelTakenAndReset() {
+    alignas(64) static volatile std::uint32_t gate = 0, label = 0, first = 0, second = 0;
+    alignas(64) static const std::uint32_t one = 1;
+    const auto* const target = const_cast<const std::uint32_t*>(&label);
+    const auto address = reinterpret_cast<std::uint64_t>(target);
+    const std::array<std::uint32_t, 3> constantRam{0xc0018100, 0, 1};
+    const std::array<std::uint32_t, 5> dump{0xc0038300, 0, 1, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
+    const std::array<std::pair<std::string, std::vector<std::uint32_t>>, 5> signals{{
+        {"RELEASE_MEM", commands(endOfPipeLabel(&label, 1, 0x21))},
+        {"WRITE_DATA", commands(writeData(&label, 1))},
+        {"a DMA_DATA fill", commands(dataFill(target, 1, 4))},
+        {"a DMA_DATA copy", commands(memoryCopy(target, &one, 4))},
+        {"DUMP_CONST_RAM", commands(constantRam, dump)},
+    }};
+    for (const std::uint32_t queue : {0u, 0x20u}) {
+        for (const auto& [name, signal] : signals) {
+            if (queue != 0 && name == "DUMP_CONST_RAM") continue;
+            for (const bool split : {false, true}) {
+                gate = label = first = second = 0;
+                auto words = commands(waitEqual(&gate, 1));
+                const auto take = commands(waitEqual(&label, 1), writeData(&label, 0), writeData(&first, 1));
+                const auto next = commands(waitEqual(&label, 1), writeData(&second, 1));
+                words.insert(words.end(), signal.begin(), signal.end());
+                words.insert(words.end(), take.begin(), take.end());
+                if (!split) words.insert(words.end(), next.begin(), next.end());
+                submit(queue, words);
+                if (split) submit(queue, next);
+                gate = 1;
+                waitFor(&first, 1, "the queue never passed the wait on its own label");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                check(second == 0, ("a label that queue " + std::to_string(queue) + " had stored with " + name + ", taken and reset itself satisfied its next wait in " + (split ? "a later" : "the same") + " submission").c_str());
+                submit(queue == 0 ? 0x20 : 0, commands(writeData(&label, 1)));
+                waitFor(&second, 1, "the queue did not resume after another queue stored the label");
+                AgcDriverWaitIdle_nid_postfix();
+            }
+        }
+    }
+}
+
+void testOwnLabelTakenBeforeItWasRecorded() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    alignas(64) static volatile std::uint32_t label = 0, source = 0, recorded = 0, second = 0;
+    alignas(64) static const std::uint32_t one = 1;
+    const auto* const target = const_cast<const std::uint32_t*>(&label);
+    const auto* const written = const_cast<const std::uint32_t*>(&source);
+    struct Case {
+        std::uint32_t queue;
+        std::string name;
+        std::vector<std::uint32_t> earlier;
+    };
+    const std::array<Case, 5> cases{{
+        {0, "", {}},
+        {0x20, "", {}},
+        {0, ", stored with a DMA_DATA fill before,", commands(dataFill(target, 1, 4))},
+        {0, ", stored with a DMA_DATA copy before,", commands(memoryCopy(target, &one, 4))},
+        {0, ", stored with a DMA_DATA copy of bytes a queued fill stores before,", commands(dataFill(written, 1, 4), memoryCopy(target, written, 4))},
+    }};
+    const auto submitUnrecorded = [&](std::uint32_t queue, const std::vector<std::uint32_t>& words) {
+        const auto earlier = DriverTestAccess::LabelTaken(queue, &label);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        submit(queue, words);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (DriverTestAccess::LabelTaken(queue, &label) <= earlier) {
+            if (std::chrono::steady_clock::now() > deadline) return false;
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        submit(queue, commands(waitEqual(&label, 1), writeData(&second, 1)));
+        return true;
+    };
+    for (const auto& [queue, name, earlier] : cases) {
+        auto words = earlier;
+        const auto take = commands(writeData(&label, 1), waitEqual(&label, 1), writeData(&label, 0), writeData(&recorded, 1));
+        words.insert(words.end(), take.begin(), take.end());
+        for (std::uint32_t attempt = 0;; ++attempt) {
+            check(attempt < 20, "the queue never took its own label before it was recorded");
+            label = 0;
+            source = 0;
+            recorded = 0;
+            second = 0;
+            if (submitUnrecorded(queue, words)) break;
+            AgcDriverWaitIdle_nid_postfix();
+        }
+        waitFor(&recorded, 1, "the queue's stores were never recorded");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        check(second == 0, ("a label that queue " + std::to_string(queue) + " had taken and reset before it was recorded" + name + " satisfied a later submission's wait").c_str());
+        submit(queue == 0 ? 0x20 : 0, commands(writeData(&label, 1)));
+        waitFor(&second, 1, "the later submission did not resume after another queue stored the label");
+        AgcDriverWaitIdle_nid_postfix();
+    }
+}
+
+void testStoreWithoutSerialKeepsTakes() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    constexpr std::uint32_t queue = 0x30;
+    alignas(64) static volatile std::uint32_t label = 0, filled = 0;
+    const auto issued = DriverTestAccess::IssueStore(queue, &label);
+    DriverTestAccess::TakeLabel(queue, waitEqual(&label, 1), writeData(&label, 0));
+    DriverTestAccess::RecordStore(queue, &filled, 0);
+    DriverTestAccess::EnterSubmission(queue);
+    check(DriverTestAccess::LabelTaken(queue, &label) != 0, "a fill recorded before a label its queue had issued later dropped the take of that label");
+    DriverTestAccess::RecordStore(queue, &label, issued);
+    DriverTestAccess::EnterSubmission(queue);
+    check(DriverTestAccess::LabelTaken(queue, &label) == 0, "a take was kept after its label was recorded and a later submission entered");
+    DriverTestAccess::IssueStore(queue, &filled);
+    const auto later = DriverTestAccess::IssueStore(queue, &label);
+    DriverTestAccess::TakeLabel(queue, waitEqual(&label, 1), writeData(&label, 0));
+    DriverTestAccess::RecordStore(queue, &label, later);
+    DriverTestAccess::EnterSubmission(queue);
+    check(DriverTestAccess::LabelTaken(queue, &label) == 0, "a store that was never recorded kept the takes of its queue after a later store was recorded");
+}
+
+void testOwnLabelResetByTheCpu() {
+    alignas(64) static volatile std::uint32_t gate = 0, label = 0, done = 0;
+    submit(0x20, commands(writeData(&label, 1), waitEqual(&gate, 1), waitEqual(&label, 1), writeData(&done, 1)));
+    waitFor(&label, 1, "the queue's own label never landed");
+    label = 0;
+    gate = 1;
+    check(waitFor(&done, 1, "the queue never passed its waits") < std::chrono::milliseconds(500), "a label the queue had stored itself did not satisfy its wait after the CPU reset it");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
 void testLargeDataFill() {
     alignas(64) static volatile std::uint32_t filled = 0;
     constexpr std::size_t words = 65536;
@@ -825,11 +1000,14 @@ void testSmallCopyBehindPendingSource() {
     }
     std::fill(destination, destination + smallWords, 0u);
     const auto before = AgcDriver::DriverDetail::copiesBehindPendingSources.load();
+    const auto pipelinedBefore = AgcDriver::DriverDetail::pipelinedCopiesBehindPendingSources.load();
     submit(0, commands(memoryCopy(source, produced, bytes), memoryCopy(destination, source, smallBytes), writeData(&copied, 1)));
     waitFor(&copied, 1, "the label after a small copy behind a pending source never landed");
     AgcDriverWaitIdle_nid_postfix();
     check(std::equal(destination, destination + smallWords, produced), "a small copy did not see the GPU copy into its source before it");
     check(AgcDriver::DriverDetail::copiesBehindPendingSources.load() == before, "a small copy queued behind the pipeline write into its source was recorded inline");
+    const bool copySync = std::getenv("APS5_COPY_SYNC") != nullptr;
+    check(AgcDriver::DriverDetail::pipelinedCopiesBehindPendingSources.load() == pipelinedBefore + (copySync ? 0u : 1u), copySync ? "a small copy queued behind the pipeline write into its source went on the GPU under APS5_COPY_SYNC" : "a small copy queued behind the pipeline write into its source was not recorded on the GPU behind it");
     std::fill(destination, destination + smallWords, 0u);
     const auto settled = AgcDriver::DriverDetail::copiesBehindPendingSources.load();
     submit(0, commands(memoryCopy(destination, produced, smallBytes), writeData(&settledCopied, 1)));
@@ -1140,11 +1318,16 @@ void testRegisteredFastLaunchWorkgroupVertex() {
         {0x2d5u, 0x00482030u}, {0x1ffu, 32u}, {0x2ceu, 32u}, {0x2d3u, 64u}, {0x29bu, 2u}, {0x2abu, 4u},
     }};
     auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto settle = [] {
+        while (AgcDriver::DriverDetail::RegistrationPreparationsPending() != std::optional<std::size_t>{0}) std::this_thread::yield();
+    };
     const std::array<ShaderRegister, 2> strip{{{0x242u, 6u}, {0x25bu, 0x201u}}};
     AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, context, strip);
+    settle();
     const auto prepared = driver.PreparedEntryHashes(&header.shader);
     const std::array<ShaderRegister, 2> primitive{{{0x242u, 1u}, {0x25bu, 0x201u}}};
     AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, context, primitive);
+    settle();
     check(driver.PreparedEntryHashes(&header.shader) == prepared, "a registered fast-launch program resolved with a triangle strip was not prepared as for a point list");
 }
 
@@ -1223,8 +1406,48 @@ void testWaitProducerChain() {
 
 }
 
+void testAbPhasesFromCpuFlips() {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    check(AgcDriver::Graphics::AbConfigured(), "APS5_AB is not seen");
+    check(!RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "APS5_NO_BARRIER_BATCH started set");
+    struct Output final : AgcDriver::IVideoOutput, AgcDriver::IFlipRequest, std::enable_shared_from_this<Output> {
+        std::atomic<int> ready{0};
+        std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return shared_from_this(); }
+        void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override { ready.fetch_add(1); }
+        void Fail(std::exception_ptr error) noexcept override { if (!error) std::terminate(); }
+    };
+    const auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(7, output);
+    std::array<std::uint32_t, 8> words{0xc0064900, 0, 0, 0, 0, 0, 0, 0};
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "release submit before the CPU flips failed");
+    AgcDriverWaitIdle_nid_postfix();
+    const auto flip = [&](int expected) {
+        std::thread([] { AgcDriverSubmitFlip_nid_postfix(AgcDriver::FlipInfo{7, -1, 1, 0}); }).join();
+        AgcDriverWaitIdle_nid_postfix();
+        check(output->ready.load() == expected, "a CPU flip from a thread that never submitted queue 0 was not handed to its output");
+    };
+    flip(1);
+    flip(2);
+    check(!RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "phase A changed APS5_NO_BARRIER_BATCH");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    flip(3);
+    check(RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "CPU flips from a thread that never submitted queue 0 did not begin A/B phase B");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    flip(4);
+    check(!RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch), "CPU flips from a thread that never submitted queue 0 did not bring back A/B phase A");
+    AgcDriverUnregisterVideoOutput_nid_postfix(7, output);
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--ab-cpu-flips") {
+            testAbPhasesFromCpuFlips();
+            LibcRunShutdown_nid_postfix();
+            std::puts("AGC A/B phases from CPU flips passed");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--eop-interrupts") {
             testEndOfPipeInterrupts();
             std::array<std::uint32_t, 8> typed{0xc0064900, 0, 1u << 24u, 0, 0, 0, 0, 0x08000038u};
@@ -1340,6 +1563,7 @@ int main(int argc, char** argv) {
         testThreadDimensionGroups();
         testSelfReferencingIndirectBuffer();
         testChainedIndirectBuffers();
+    testNullChainedIndirectBuffer();
         testClearState();
         testSubmissions();
         testEndOfPipeInterrupts();
@@ -1348,6 +1572,10 @@ int main(int argc, char** argv) {
         testLabelHeldAtSubmission();
         testLabelTakenAndResetInOneSubmission();
         testLabelTakenAndResetByEarlierSubmission();
+        testOwnLabelTakenAndReset();
+        testOwnLabelTakenBeforeItWasRecorded();
+        testStoreWithoutSerialKeepsTakes();
+        testOwnLabelResetByTheCpu();
         testLabelTakesRetire();
         testLabelTakeRetiredByLaterSubmission();
         testWideLabelStoredSinceSubmission();

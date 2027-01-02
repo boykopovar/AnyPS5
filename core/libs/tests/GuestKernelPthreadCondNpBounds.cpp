@@ -1,11 +1,13 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <stdexcept>
 #include <thread>
@@ -23,12 +25,12 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::abort();
 }
 
-template <typename TFunc>
-bool ThrowsInvalidArgument(TFunc func) {
+template <typename Call>
+bool Faults(Call call) {
     try {
-        func();
-    } catch (const std::invalid_argument&) {
-        return true;
+        call();
+    } catch (const GuestFaultError& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
     }
     return false;
 }
@@ -104,9 +106,9 @@ void TestInvalidPointersAndStates() {
     PthreadMutex mutex = nullptr;
     Require(pthread_mutex_init_nid_postfix(&mutex, nullptr) == 0);
 
-    Require(pthread_cond_reltimedwait_np_nid_postfix(nullptr, &mutex, 1000) == GuestEinval);
-    Require(pthread_cond_reltimedwait_np_nid_postfix(&cond, nullptr, 1000) == GuestEinval);
-    Require(pthread_cond_reltimedwait_np_nid_postfix(nullptr, nullptr, 1000) == GuestEinval);
+    Require(Faults([&] { pthread_cond_reltimedwait_np_nid_postfix(nullptr, &mutex, 1000); }));
+    Require(Faults([&] { pthread_cond_reltimedwait_np_nid_postfix(&cond, nullptr, 1000); }));
+    Require(Faults([&] { pthread_cond_reltimedwait_np_nid_postfix(nullptr, nullptr, 1000); }));
 
     Require(pthread_cond_reltimedwait_np_nid_postfix(&cond, &mutex, 1000) == GuestEperm);
 
@@ -272,8 +274,8 @@ void TestCondSetnameNpBounds() {
 
     PthreadCond cond = nullptr;
     Require(pthread_cond_init_nid_postfix(&cond, nullptr) == 0);
+    Require(pthread_cond_setname_np_nid_postfix(&cond, nullptr) == GuestEinval);
     Require(pthread_cond_setname_np_nid_postfix(&cond, "Worker118Cond") == 0);
-    Require(ThrowsInvalidArgument([&] { return pthread_cond_setname_np_nid_postfix(&cond, nullptr); }));
 
     Require(pthread_cond_destroy_nid_postfix(&cond) == 0);
     Require(pthread_cond_setname_np_nid_postfix(&cond, "PostDestroy") == GuestEinval);

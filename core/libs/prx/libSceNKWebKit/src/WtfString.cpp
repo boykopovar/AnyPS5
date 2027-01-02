@@ -65,17 +65,72 @@
  *
  * Derived from Source/WTF/wtf/text/StringHasher.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
  */
+// Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/text/ExternalStringImpl.h
+/*
+ * Copyright (C) 2018 mce sys Ltd. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+ */
+// Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/text/StringImpl.cpp
+/*
+ * Copyright (C) 1999 Lars Knoll (knoll@kde.org)
+ *           (C) 1999 Antti Koivisto (koivisto@kde.org)
+ *           (C) 2001 Dirk Mueller ( mueller@kde.org )
+ * Copyright (C) 2003-2020 Apple Inc. All rights reserved.
+ * Copyright (C) 2006 Andrew Wellington (proton@wiretapped.net)
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Library General Public
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Library General Public License for more details.
+ *
+ * You should have received a copy of the GNU Library General Public License
+ * along with this library; see the file COPYING.LIB.  If not, write to
+ * the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+ * Boston, MA 02110-1301, USA.
+ *
+ */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfUtf8Error.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstring>
 #include <limits>
@@ -83,8 +138,11 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
+#include "WtfAtomString.hpp"
 #include "WtfStringAbi.hpp"
+#include "WtfSymbolAbi.hpp"
 
 namespace {
 
@@ -220,13 +278,21 @@ unsigned int APS5_VABI _ZN3WTF7Unicode51calculateStringHashAndLengthFromUTF8Mask
 double APS5_VABI _ZN3WTF8Internal25parseDoubleFromLongStringEPKDsmRm(
     const char16_t* string, std::size_t length, std::size_t& parsedLength) {
     std::vector<char> buffer(length + 1);
-    for (std::size_t i = 0; i < length; ++i) {
-        char16_t ch = string[i];
-        buffer[i] = (ch < 0x80) ? static_cast<char>(ch) : 0;
+    std::array<char16_t, 2048> units;
+    for (std::size_t done = 0; done < length;) {
+        const std::size_t count = std::min(units.size(), length - done);
+        if (!GuestCopyIn_nid_no_patch(units.data(), string + done, count * sizeof(char16_t)))
+            throw std::invalid_argument("WTF::Internal::parseDoubleFromLongString: unreadable string");
+        for (std::size_t i = 0; i < count; ++i) buffer[done + i] = (units[i] < 0x80) ? static_cast<char>(units[i]) : 0;
+        done += count;
     }
     buffer[length] = '\0';
 
-    return _ZN3WTF17double_conversion23StringToDoubleConverter14StringToDoubleEPKcmPm(buffer.data(), length, &parsedLength);
+    std::size_t parsed = 0;
+    const double value = _ZN3WTF17double_conversion23StringToDoubleConverter14StringToDoubleEPKcmPm(buffer.data(), length, &parsed);
+    if (!GuestCopyOut_nid_no_patch(&parsedLength, &parsed, sizeof(parsed)))
+        throw std::invalid_argument("WTF::Internal::parseDoubleFromLongString: unwritable parsed length");
+    return value;
 }
 
 }
@@ -239,22 +305,45 @@ void Deallocate(void* ptr);
 
 namespace NKWebKit::WtfAbi {
 
-void Release(StringImpl* impl) {
-    if (!impl) return;
-    if (impl->refCount != 2) {
-        impl->refCount -= 2;
-        return;
-    }
-    if (impl->hashAndFlags & 48 || (impl->hashAndFlags & 3) == 3) std::terminate();
-    switch (impl->hashAndFlags & 3) {
+namespace {
+
+void ReleaseExternalBuffer(ExternalStringImpl* string) {
+    ExternalStringFreeCallable* callable = string->free.callable;
+    if (!callable) return;
+    const unsigned characterSize = string->hashAndFlags & StringImplIs8Bit ? 1 : 2;
+    const auto size = static_cast<unsigned>(static_cast<std::size_t>(string->length) * characterSize + sizeof(StringImpl));
+    callable->vtable->call(callable, string, const_cast<void*>(string->data), size);
+    callable = std::exchange(string->free.callable, nullptr);
+    if (callable) callable->vtable->deletingDestructor(callable);
+}
+
+}  // namespace
+
+void FreeStringImpl(StringImpl* impl) {
+    if (impl->hashAndFlags & StringImplIsSymbol && static_cast<SymbolImpl*>(impl)->flags & SymbolIsRegistered && static_cast<RegisteredSymbolImpl*>(impl)->symbolRegistry)
+        RemoveRegisteredSymbol(static_cast<RegisteredSymbolImpl*>(impl));
+    switch (impl->hashAndFlags & StringImplOwnershipMask) {
     case 1:
         Deallocate(const_cast<void*>(impl->data));
         break;
     case 2:
         Release(*reinterpret_cast<StringImpl**>(reinterpret_cast<unsigned char*>(impl) + 24));
         break;
+    case BufferExternal:
+        ReleaseExternalBuffer(static_cast<ExternalStringImpl*>(impl));
+        break;
     }
     Deallocate(impl);
+}
+
+void Release(StringImpl* impl) {
+    if (!impl) return;
+    if (impl->refCount != 2) {
+        impl->refCount -= 2;
+        return;
+    }
+    if (impl->hashAndFlags & StringImplIsAtom) DestroyAtom(impl);
+    else FreeStringImpl(impl);
 }
 
 void Release(CStringBuffer* buffer) {
@@ -271,12 +360,10 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::CString;
 using NKWebKit::WtfAbi::CStringBuffer;
 using NKWebKit::WtfAbi::ExpectedCString;
+using NKWebKit::WtfAbi::MaxUtf8SourceLength;
+using NKWebKit::WtfAbi::UTF8ConversionError;
 
 constexpr unsigned MaxStringLength = 0x7FFFFFFF;
-constexpr std::uint32_t Utf8ConversionNone = 0;
-constexpr std::uint32_t Utf8ConversionOutOfMemory = 1;
-constexpr std::uint32_t Utf8ConversionIllegalSource = 2;
-constexpr std::uint32_t Utf8ConversionSourceExhausted = 3;
 constexpr std::size_t NotFound = std::numeric_limits<std::size_t>::max();
 
 template<typename T> T& Checked(T* value) {
@@ -286,6 +373,23 @@ template<typename T> T& Checked(T* value) {
 
 void CheckBuffer(const void* value, std::size_t length) {
     if (!value && length) throw std::invalid_argument("null WTF character buffer");
+}
+
+constexpr std::size_t GuestPageSize = 4096;
+
+std::string CopyGuestCString(const char* data, const char* function) {
+    const int savedErrno = errno;
+    std::string text;
+    char chunk[GuestPageSize];
+    for (const char* cursor = data;; cursor += GuestPageSize - reinterpret_cast<std::uintptr_t>(cursor) % GuestPageSize) {
+        const std::size_t size = GuestPageSize - reinterpret_cast<std::uintptr_t>(cursor) % GuestPageSize;
+        const bool copied = GuestCopyIn_nid_no_patch(chunk, cursor, size);
+        errno = savedErrno;
+        if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable C string");
+        const auto* end = static_cast<const char*>(std::memchr(chunk, 0, size));
+        text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : size);
+        if (end) return text;
+    }
 }
 
 StringView View(const StringImpl* impl) {
@@ -400,6 +504,36 @@ bool EqualImpls(const StringImpl* a, const StringImpl* b, bool ignoreCase = fals
 bool EqualBuffer(const StringImpl* impl, const void* buffer, unsigned length, bool is8Bit) {
     if (!impl) return !buffer;
     return buffer && EqualViews(View(impl), {buffer, length, is8Bit});
+}
+
+constexpr unsigned GuestChunkUnits = 2048;
+
+StringView LoadView(const StringView* self, const char* function) {
+    StringView view;
+    if (!GuestCopyIn_nid_no_patch(&view, &Checked(self), sizeof(view))) throw std::invalid_argument(std::string(function) + ": unreadable StringView");
+    return view;
+}
+
+void CopyGuestUnits(char16_t* destination, StringView view, unsigned offset, unsigned count, const char* function) {
+    unsigned char bytes[GuestChunkUnits];
+    const bool copied = view.is8Bit ? GuestCopyIn_nid_no_patch(bytes, static_cast<const unsigned char*>(view.data) + offset, count)
+                                    : GuestCopyIn_nid_no_patch(destination, static_cast<const char16_t*>(view.data) + offset, count * sizeof(char16_t));
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable WTF characters");
+    if (view.is8Bit) std::copy_n(bytes, count, destination);
+}
+
+template<typename Character>
+void CopyWithAsciiCase(StringView view, bool lower, Character* output, const char* function) {
+    CheckBuffer(view.data, view.length);
+    for (unsigned offset = 0; offset < view.length; offset += GuestChunkUnits) {
+        const unsigned count = std::min(GuestChunkUnits, view.length - offset);
+        char16_t units[GuestChunkUnits];
+        CopyGuestUnits(units, view, offset, count, function);
+        Character result[GuestChunkUnits];
+        for (unsigned i = 0; i < count; ++i) result[i] = static_cast<Character>(AsciiCase(units[i], lower));
+        if (!GuestCopyOut_nid_no_patch(output + offset, result, count * sizeof(Character)))
+            throw std::invalid_argument(std::string(function) + ": unwritable output");
+    }
 }
 
 bool Affix(const StringImpl* impl, const char* buffer, unsigned length, bool suffix) {
@@ -517,21 +651,21 @@ CString ToUTF8(StringView view, unsigned mode) {
     return CopyCString(bytes.data(), bytes.size());
 }
 
-std::uint32_t StrictConversionError(const char16_t* characters, unsigned length) {
+UTF8ConversionError StrictConversionError(const char16_t* characters, unsigned length) {
     for (unsigned i = 0; i < length; ++i) {
         const unsigned unit = characters[i];
         if (unit < 0xD800 || unit > 0xDFFF) continue;
         if (unit <= 0xDBFF) {
-            if (i + 1 == length) return Utf8ConversionSourceExhausted;
+            if (i + 1 == length) return UTF8ConversionError::SourceExhausted;
             const unsigned next = characters[i + 1];
             if (next >= 0xDC00 && next <= 0xDFFF) {
                 ++i;
                 continue;
             }
         }
-        return Utf8ConversionIllegalSource;
+        return UTF8ConversionError::IllegalSource;
     }
-    return Utf8ConversionNone;
+    return UTF8ConversionError::None;
 }
 
 String Substring(const StringImpl* original, unsigned start, unsigned length) {
@@ -643,6 +777,13 @@ const String* DefaultMIMEType() {
 
 namespace NKWebKit::WtfAbi {
 
+unsigned HashIgnoringASCIICase(const StringImpl& string) {
+    const auto view = View(&string);
+    StringHasher hasher;
+    for (unsigned i = 0; i < view.length; ++i) hasher.addCharacter(AsciiCase(Unit(view, i), true));
+    return hasher.hashWithTop8BitsMasked();
+}
+
 StringImpl* EmptyStringImpl() {
     return EmptyImpl();
 }
@@ -675,6 +816,12 @@ String SubstringSharingImpl(const String& string, unsigned start, unsigned lengt
 }  // namespace NKWebKit::WtfAbi
 
 extern "C" {
+void APS5_VABI _ZN3WTF10StringImpl7destroyEPS0_(StringImpl* impl) {
+    if (!impl) throw std::invalid_argument("WTF::StringImpl::destroy: null string");
+    if (impl->hashAndFlags & NKWebKit::WtfAbi::StringImplIsAtom) NKWebKit::WtfAbi::DestroyAtom(impl);
+    else NKWebKit::WtfAbi::FreeStringImpl(impl);
+}
+
 String APS5_VABI _ZN3WTF10StringImpl6createEPKDsj(const char16_t* data, unsigned length) {
     return String(CopyImpl({data, length, false}));
 }
@@ -713,12 +860,16 @@ void APS5_VABI _ZN3WTF6StringC2EPKDsj(String* self, const char16_t* data, unsign
 
 void APS5_VABI _ZN3WTF6StringC1EPKc(String* self, const char* data) {
     Checked(self);
-    Checked(self).impl = data ? CopyImpl({data, static_cast<unsigned>(std::strlen(data)), true}) : nullptr;
+    if (!data) {
+        Checked(self).impl = nullptr;
+        return;
+    }
+    const std::string text = CopyGuestCString(data, __func__);
+    Checked(self).impl = CopyImpl({text.data(), static_cast<unsigned>(text.size()), true});
 }
 
 void APS5_VABI _ZN3WTF6StringC2EPKc(String* self, const char* data) {
-    Checked(self);
-    Checked(self).impl = data ? CopyImpl({data, static_cast<unsigned>(std::strlen(data)), true}) : nullptr;
+    _ZN3WTF6StringC1EPKc(self, data);
 }
 
 void APS5_VABI _ZN3WTF6StringC1EPKcj(String* self, const char* data, unsigned length) {
@@ -779,7 +930,9 @@ String APS5_VABI _ZN3WTF6String8fromUTF8EPKhm(const unsigned char* data, std::si
 }
 
 String APS5_VABI _ZN3WTF6String8fromUTF8EPKh(const unsigned char* data) {
-    return FromUTF8(data, data ? std::strlen(reinterpret_cast<const char*>(data)) : 0);
+    if (!data) return FromUTF8(nullptr, 0);
+    const std::string text = CopyGuestCString(reinterpret_cast<const char*>(data), __func__);
+    return FromUTF8(reinterpret_cast<const unsigned char*>(text.data()), text.size());
 }
 
 String APS5_VABI _ZN3WTF6String8fromUTF8ERKNS_7CStringE(const CString& value) {
@@ -807,17 +960,17 @@ CString APS5_VABI _ZNK3WTF10StringImpl4utf8ENS_14ConversionModeE(const StringImp
 
 ExpectedCString APS5_VABI _ZN3WTF10StringImpl17utf8ForCharactersEPKDsjNS_14ConversionModeE(const char16_t* characters, unsigned length, unsigned mode) {
     if (!characters && length) throw std::invalid_argument("null WTF UTF-16 character buffer");
-    if (length > MaxStringLength / 3) return ExpectedCString(Utf8ConversionOutOfMemory);
+    if (length > MaxUtf8SourceLength(false)) return ExpectedCString(ProgramNumber(UTF8ConversionError::OutOfMemory));
     if (mode == 1) {
-        const std::uint32_t error = StrictConversionError(characters, length);
-        if (error != Utf8ConversionNone) return ExpectedCString(error);
+        const auto error = StrictConversionError(characters, length);
+        if (error != UTF8ConversionError::None) return ExpectedCString(ProgramNumber(error));
     }
     return ExpectedCString(ToUTF8({characters, length, false}, mode));
 }
 
 ExpectedCString APS5_VABI _ZN3WTF10StringImpl17utf8ForCharactersEPKhj(const unsigned char* characters, unsigned length) {
     if (!characters && length) throw std::invalid_argument("null WTF Latin-1 character buffer");
-    if (length > MaxStringLength / 3) return ExpectedCString(Utf8ConversionOutOfMemory);
+    if (length > MaxUtf8SourceLength(true)) return ExpectedCString(ProgramNumber(UTF8ConversionError::OutOfMemory));
     return ExpectedCString(ToUTF8({characters, length, true}, 0));
 }
 
@@ -950,16 +1103,16 @@ std::size_t APS5_VABI _ZNK3WTF10StringView4findES0_j(const StringView* self, Str
 }
 
 void APS5_VABI _ZNK3WTF10StringView26getCharactersWithASCIICaseENS0_15CaseConvertTypeEPDs(const StringView* self, unsigned type, char16_t* output) {
-    auto view = Checked(self);
+    const auto view = LoadView(self, __func__);
     CheckBuffer(output, view.length);
-    for (unsigned i = 0; i < view.length; ++i) output[i] = static_cast<char16_t>(AsciiCase(Unit(view, i), type == 1));
+    CopyWithAsciiCase(view, type == 1, output, __func__);
 }
 
 void APS5_VABI _ZNK3WTF10StringView26getCharactersWithASCIICaseENS0_15CaseConvertTypeEPh(const StringView* self, unsigned type, unsigned char* output) {
-    auto view = Checked(self);
+    const auto view = LoadView(self, __func__);
     CheckBuffer(output, view.length);
     if (!view.is8Bit) throw std::invalid_argument("cannot narrow WTF StringView case output");
-    for (unsigned i = 0; i < view.length; ++i) output[i] = static_cast<unsigned char>(AsciiCase(Unit(view, i), type == 1));
+    CopyWithAsciiCase(view, type == 1, output, __func__);
 }
 
 bool APS5_VABI _ZN3WTF22equalRespectingNullityENS_10StringViewES0_(StringView a, StringView b) {
@@ -986,7 +1139,8 @@ bool APS5_VABI _ZN3WTF5equalEPKNS_10StringImplEPKhj(const StringImpl* impl, cons
 
 bool APS5_VABI _ZN3WTF5equalEPKNS_10StringImplEPKh(const StringImpl* impl, const unsigned char* data) {
     if (!impl || !data) return !impl && !data;
-    return EqualBuffer(impl, data, static_cast<unsigned>(std::strlen(reinterpret_cast<const char*>(data))), true);
+    const std::string text = CopyGuestCString(reinterpret_cast<const char*>(data), __func__);
+    return EqualBuffer(impl, text.data(), static_cast<unsigned>(text.size()), true);
 }
 
 bool APS5_VABI _ZN3WTF20equalIgnoringNullityEPNS_10StringImplES1_(StringImpl* a, StringImpl* b) {
@@ -996,7 +1150,19 @@ bool APS5_VABI _ZN3WTF20equalIgnoringNullityEPNS_10StringImplES1_(StringImpl* a,
 bool APS5_VABI _ZN3WTF20equalIgnoringNullityEPKDsmPNS_10StringImplE(const char16_t* data, std::size_t length, StringImpl* impl) {
     if (!impl) return !length;
     if (length != impl->length) return false;
-    return EqualViews({data, static_cast<unsigned>(length), false}, View(impl));
+    const StringView guest{data, static_cast<unsigned>(length), false};
+    const auto host = View(impl);
+    CheckBuffer(guest.data, guest.length);
+    CheckBuffer(host.data, host.length);
+    for (unsigned offset = 0; offset < guest.length; offset += GuestChunkUnits) {
+        const unsigned count = std::min(GuestChunkUnits, guest.length - offset);
+        char16_t units[GuestChunkUnits];
+        CopyGuestUnits(units, guest, offset, count, __func__);
+        for (unsigned i = 0; i < count; ++i) {
+            if (units[i] != Unit(host, offset + i)) return false;
+        }
+    }
+    return true;
 }
 
 bool APS5_VABI _ZN3WTF22equalIgnoringASCIICaseEPKNS_10StringImplES2_(const StringImpl* a, const StringImpl* b) {
@@ -1010,13 +1176,13 @@ bool APS5_VABI _ZN3WTF29equalIgnoringASCIICaseNonNullEPKNS_10StringImplES2_(cons
 }
 
 void APS5_VABI _ZN3WTF7CStringC1EPKc(CString* self, const char* data) {
-    auto value = CopyCString(data, (data ? std::strlen(data) : 0));
+    const std::string text = data ? CopyGuestCString(data, __func__) : std::string();
+    auto value = CopyCString(data ? text.data() : nullptr, text.size());
     Checked(self).buffer = std::exchange(value.buffer, nullptr);
 }
 
 void APS5_VABI _ZN3WTF7CStringC2EPKc(CString* self, const char* data) {
-    auto value = CopyCString(data, (data ? std::strlen(data) : 0));
-    Checked(self).buffer = std::exchange(value.buffer, nullptr);
+    _ZN3WTF7CStringC1EPKc(self, data);
 }
 
 void APS5_VABI _ZN3WTF7CStringC1EPKcm(CString* self, const char* data, std::size_t length) {
@@ -1264,14 +1430,18 @@ bool APS5_VABI _ZN3WTF11portAllowedERKNS_3URLE(const URL* urlPtr) {
     auto port = URLPort(url);
     if (!port) return true;
     static constexpr std::uint16_t blockedPortList[] = {
-        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69,
-        77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123,
-        135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530,
-        531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719,
-        1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666,
-        6667, 6668, 6669, 6679, 6697, 10080
+        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 77,
+        79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135,
+        139, 143, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540,
+        548, 556, 563, 587, 601, 636, 993, 995, 2049, 3659, 4045, 4190, 6000, 6665,
+        6666, 6667, 6668, 6669, 6679, 6697
     };
-    if (!std::binary_search(std::begin(blockedPortList), std::end(blockedPortList), *port)) return true;
+    static constexpr std::uint16_t portsBlockedFromSdk400[] = {5060, 5061};
+    static constexpr std::uint16_t portsBlockedFromWebKit613[] = {69, 137, 161, 554, 989, 990, 1719, 1720, 1723, 6566, 10080};
+    const auto contains = [&port](const auto& ports) { return std::binary_search(std::begin(ports), std::end(ports), *port); };
+    if (!contains(blockedPortList)
+        && !(contains(portsBlockedFromSdk400) && !NKWebKit::ProgramBuiltBefore(0x04000000))
+        && !(contains(portsBlockedFromWebKit613) && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610)) return true;
     if ((*port == 21 || *port == 22) && URLProtocol(url, {"ftp", 3, true})) return true;
     if (URLProtocol(url, {"file", 4, true})) return true;
     return false;

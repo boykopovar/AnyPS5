@@ -2,6 +2,8 @@
 #include "prx/libkernel/include/Api.hpp"
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -22,6 +24,16 @@ void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 void TestCondattrLifecycleAndDefaults() {
@@ -149,7 +161,7 @@ void TestFaultPointerPrecedence() {
     Require(pthread_condattr_init_nid_postfix(&attr) == 0);
     Require(attr != nullptr);
 
-    Require(pthread_condattr_getclock_nid_postfix(&attr, nullptr) == PosixEfault);
+    Require(Faults([&] { pthread_condattr_getclock_nid_postfix(&attr, nullptr); }));
     Require(pthread_condattr_getpshared_nid_postfix(&attr, nullptr) == PosixEfault);
     Require(scePthreadCondattrGetpshared(&attr, nullptr) == SceKernelErrorEfault);
 

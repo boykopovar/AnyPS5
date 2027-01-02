@@ -1,4 +1,8 @@
 #include "SpirvBackend/SpirvBufferFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -29,6 +33,9 @@ SpirvFormatComponentType GetFormatComponentType(IrBufferFormat format) {
         case IrBufferFormat::Format16_16_16_16UInt:
         case IrBufferFormat::Format32_32_32UInt:
         case IrBufferFormat::Format32_32_32_32UInt:
+        case IrBufferFormat::Format8_24UInt:
+        case IrBufferFormat::Format24_8UInt:
+        case IrBufferFormat::FormatX24_8_32UInt:
             return SpirvFormatComponentType::Uint;
         case IrBufferFormat::Format8SInt:
         case IrBufferFormat::Format16SInt:
@@ -59,6 +66,7 @@ SpirvFormatComponentType GetFormatComponentType(IrBufferFormat format) {
         case IrBufferFormat::Format5_5_5_1UNorm:
         case IrBufferFormat::Format4_4_4_4UNorm:
         case IrBufferFormat::Format8_24UNorm:
+        case IrBufferFormat::Format24_8UNorm:
         case IrBufferFormat::Format4_4UNorm:
             return SpirvFormatComponentType::Unorm;
         case IrBufferFormat::Format8SNorm:
@@ -104,6 +112,7 @@ SpirvFormatComponentType GetFormatComponentType(IrBufferFormat format) {
         case IrBufferFormat::Format16_16_16_16Float:
         case IrBufferFormat::Format32_32_32Float:
         case IrBufferFormat::Format32_32_32_32Float:
+        case IrBufferFormat::FormatX24_8_32Float:
             return SpirvFormatComponentType::Float;
         default:
             throw std::runtime_error("GetFormatComponentType: unsupported buffer format " + std::to_string(static_cast<std::uint32_t>(format)));
@@ -124,8 +133,17 @@ SpirvBufferFormatInfo GetFormatInfo(IrBufferFormat format) {
             return {format, type, 4u, 2u, {4u, 4u, 4u, 4u}, {0u, 4u, 8u, 12u}, true};
         case IrBufferFormat::Format8_24UNorm:
             return {format, type, 1u, 4u, {24u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, true};
+        case IrBufferFormat::Format8_24UInt:
+            return {format, type, 2u, 4u, {24u, 8u, 0u, 0u}, {0u, 24u, 0u, 0u}, true};
+        case IrBufferFormat::Format24_8UNorm:
+        case IrBufferFormat::Format24_8UInt:
+            return {format, type, 2u, 4u, {8u, 24u, 0u, 0u}, {0u, 8u, 0u, 0u}, true};
+        case IrBufferFormat::FormatX24_8_32UInt:
+            return {format, type, 1u, 8u, {8u, 0u, 0u, 0u}, {32u, 0u, 0u, 0u}, true};
         case IrBufferFormat::Format4_4UNorm:
             return {format, type, 2u, 1u, {4u, 4u, 0u, 0u}, {0u, 4u, 0u, 0u}, true};
+        case IrBufferFormat::FormatX24_8_32Float:
+            return {format, type, 1u, 8u, {32u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u}, true};
         case IrBufferFormat::Format8UNorm:
         case IrBufferFormat::Format8SNorm:
         case IrBufferFormat::Format8UScaled:
@@ -230,6 +248,23 @@ SpirvBufferFormatInfo GetImageFormatInfo(IrBufferFormat format) {
     return GetFormatInfo(format);
 }
 
+std::array<std::uint32_t, PipelineSpecialization::StoreQuantizeWords> StoreQuantizeValues(std::uint32_t code) {
+    const auto format = code >= 1u && code <= static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float) ? GetFormatInfo(static_cast<IrBufferFormat>(code)) : SpirvBufferFormatInfo{};
+    const bool snorm = format.type == SpirvFormatComponentType::Snorm;
+    const auto bits = format.componentBits[0];
+    const bool uniform = format.componentCount != 0u && !format.packedBitfield && bits >= 2u && bits <= 16u && std::all_of(format.componentBits, format.componentBits + format.componentCount, [&](std::uint32_t width) { return width == bits; });
+    const bool quantized = uniform && (format.type == SpirvFormatComponentType::Unorm || snorm);
+    const auto scale = quantized ? static_cast<float>((1u << (snorm ? bits - 1u : bits)) - 1u) : 1.0f;
+    auto reciprocal = 1.0f / scale;
+    while (static_cast<double>(reciprocal) * static_cast<double>(scale) < 1.0) reciprocal = std::nextafter(reciprocal, 2.0f);
+    return {quantized ? 1u : 0u, std::bit_cast<std::uint32_t>(scale), std::bit_cast<std::uint32_t>(reciprocal), quantized && snorm ? 1u : 0u};
+}
+
+std::uint32_t FormattedSelector(IrBufferFormat format, std::uint32_t output, std::uint32_t selector) {
+    const bool ownChannel = selector == 2u && !GcnGuestShaders() && format <= IrBufferFormat::Format32_32_32_32Float && output < GetFormatInfo(format).componentCount;
+    return ownChannel ? 4u + output : selector;
+}
+
 SpirvFormattedSource ResolveFormattedSource(const SpirvBufferFormatInfo& info, std::uint32_t selector) {
     if (selector == 0u) {
         return {SpirvFormattedSourceKind::Zero, 0u};
@@ -265,6 +300,31 @@ std::uint32_t GetFormatComponentByteOffset(const SpirvBufferFormatInfo& info, st
         throw std::runtime_error("GetFormatComponentByteOffset: component " + std::to_string(component) + " is out of range");
     }
     return info.packedBitfield ? 0u : info.componentBitOffset[component] / 8u;
+}
+
+std::uint32_t StoreChannelClass(std::uint32_t code) {
+    if (code < 1u || code > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return 0u;
+    const auto info = GetFormatInfo(static_cast<IrBufferFormat>(code));
+    if (info.packedBitfield || (info.componentCount != 1u && info.componentCount != 2u && info.componentCount != 4u)) return 0u;
+    const auto bits = info.componentBits[0];
+    if (bits != 8u && bits != 16u && bits != 32u) return 0u;
+    for (std::uint32_t component = 1u; component < info.componentCount; ++component) {
+        if (info.componentBits[component] != bits) return 0u;
+    }
+    switch (info.type) {
+        case SpirvFormatComponentType::Uint:
+        case SpirvFormatComponentType::Sint:
+            return info.componentCount | StoreChannelInteger;
+        case SpirvFormatComponentType::Unorm:
+        case SpirvFormatComponentType::Snorm:
+        case SpirvFormatComponentType::Float:
+            return info.componentCount;
+        case SpirvFormatComponentType::Uscaled:
+        case SpirvFormatComponentType::Sscaled:
+        case SpirvFormatComponentType::Unknown:
+            return 0u;
+    }
+    return 0u;
 }
 
 }

@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,6 +23,8 @@ struct PosixSemaphore {
     std::mutex lock;
     TimedWait::Condition available;
     unsigned int count;
+    unsigned int sleeping = 0;
+    bool destroyed = false;
     bool named = false;
 };
 
@@ -48,9 +51,25 @@ static int Fail(int error) {
 static PosixSemaphore* Get(void* sem) {
     if (!sem) return nullptr;
     PosixSemaphore* semaphore = nullptr;
-    std::memcpy(&semaphore, sem, sizeof(semaphore));
-    return semaphore;
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&semaphore, sem, sizeof(semaphore));
+    errno = savedErrno;
+    return ok ? semaphore : nullptr;
 }
+
+static void Leave(PosixSemaphore* semaphore, std::unique_lock<std::mutex>& lock) {
+    const bool last = semaphore->destroyed && semaphore->sleeping == 0;
+    lock.unlock();
+    if (last) delete semaphore;
+}
+
+struct RetireSemaphore {
+    void operator()(PosixSemaphore* semaphore) const {
+        std::unique_lock lock(semaphore->lock);
+        semaphore->destroyed = true;
+        Leave(semaphore, lock);
+    }
+};
 
 struct NamedSemaphoreMapping {
     PosixSemaphore* semaphore;
@@ -58,7 +77,7 @@ struct NamedSemaphoreMapping {
 };
 
 struct NamedSemaphore {
-    std::unique_ptr<PosixSemaphore> semaphore;
+    std::unique_ptr<PosixSemaphore, RetireSemaphore> semaphore;
     std::unique_ptr<NamedSemaphoreMapping> mapping;
     int openCount = 0;
 };
@@ -93,25 +112,34 @@ static int CopyNamedPath(const char* function, const char* name, int notAbsolute
     return 0;
 }
 
-static int NamedFileError(const char* function, const std::string& name) {
+static int NamedFileError(const char* function, const std::string& name, bool create) {
     const std::string_view file = std::string_view(name).substr(1);
-    if (file.find('/') != std::string_view::npos)
+    if (file.find('/') != std::string_view::npos) {
+        if (!create) return GUEST_ENOENT;
         throw std::runtime_error(std::string(function) + ": the name " + name + " would resolve below /tmp, which is not modelled");
+    }
     if (NAMED_SEMAPHORE_FILE_PREFIX.size() + file.size() > GUEST_NAME_MAX) return GUEST_ENAMETOOLONG;
     return 0;
 }
 
-static int WaitFor(PosixSemaphore* semaphore, const KernelUseconds* usec) {
+static int WaitUntil(PosixSemaphore* semaphore, std::optional<std::uint64_t> deadlineNanos) {
     ThreadCancel::Check();
     std::unique_lock lock(semaphore->lock);
-    const auto ready = [&] { return semaphore->count > 0; };
-    if (usec) {
-        if (!ThreadCancel::WaitUntil(semaphore->available, lock, TimedWait::DeadlineNanos(*usec), ready)) return Fail(PosixThread::GUEST_ETIMEDOUT);
-    } else {
-        ThreadCancel::WaitUntil(semaphore->available, lock, std::nullopt, ready);
+    bool signaled = true;
+    while (semaphore->count == 0 && signaled) {
+        ++semaphore->sleeping;
+        signaled = ThreadCancel::Wait(semaphore->available, lock, deadlineNanos);
+        --semaphore->sleeping;
+        if (ThreadCancel::Requested()) {
+            semaphore->available.NotifyOne();
+            Leave(semaphore, lock);
+            ThreadCancel::Check();
+        }
     }
-    --semaphore->count;
-    return 0;
+    const bool acquired = semaphore->count > 0;
+    if (acquired) --semaphore->count;
+    Leave(semaphore, lock);
+    return acquired ? 0 : Fail(PosixThread::GUEST_ETIMEDOUT);
 }
 
 extern "C" {
@@ -119,24 +147,27 @@ extern "C" {
 int APS5_VABI sem_init_nid_postfix(void* sem, int pshared, unsigned int value) {
     (void)pshared;
     if (!sem || value > GUEST_SEM_VALUE_MAX) return Fail(PosixThread::GUEST_EINVAL);
-    auto* semaphore = new PosixSemaphore();
+    auto semaphore = std::make_unique<PosixSemaphore>();
     semaphore->count = value;
-    std::memcpy(sem, &semaphore, sizeof(semaphore));
+    PosixSemaphore* raw = semaphore.get();
+    if (!GuestCopyOut_nid_no_patch(sem, &raw, sizeof(raw))) return Fail(PosixThread::GUEST_EINVAL);
+    semaphore.release();
     return 0;
 }
 
 int APS5_VABI sem_destroy_nid_postfix(void* sem) {
     auto* semaphore = Get(sem);
     if (!semaphore || IsNamed(sem)) return Fail(PosixThread::GUEST_EINVAL);
-    delete semaphore;
-    std::memset(sem, 0, sizeof(semaphore));
+    PosixSemaphore* cleared = nullptr;
+    if (!GuestCopyOut_nid_no_patch(sem, &cleared, sizeof(cleared))) return Fail(PosixThread::GUEST_EINVAL);
+    RetireSemaphore{}(semaphore);
     return 0;
 }
 
 int APS5_VABI sem_wait_nid_postfix(void* sem) {
     auto* semaphore = Get(sem);
     if (!semaphore) return Fail(PosixThread::GUEST_EINVAL);
-    return WaitFor(semaphore, nullptr);
+    return WaitUntil(semaphore, std::nullopt);
 }
 
 int APS5_VABI sem_trywait_nid_postfix(void* sem) {
@@ -159,17 +190,16 @@ int APS5_VABI sem_timedwait_nid_postfix(void* sem, const KernelTimespec* abstime
             return 0;
         }
     }
-    if (!abstime) return WaitFor(semaphore, nullptr);
-    KernelUseconds usec = 0;
-    if (!PosixThread::RelativeMicroseconds(GUEST_REALTIME_CLOCK, abstime, &usec)) return Fail(PosixThread::GUEST_EINVAL);
-    return WaitFor(semaphore, &usec);
+    if (!abstime) return WaitUntil(semaphore, std::nullopt);
+    std::uint64_t deadlineNanos = 0;
+    if (!PosixThread::AbsoluteDeadlineNanos(GUEST_REALTIME_CLOCK, abstime, &deadlineNanos)) return Fail(PosixThread::GUEST_EINVAL);
+    return WaitUntil(semaphore, deadlineNanos);
 }
 
 int APS5_VABI sem_reltimedwait_np_nid_postfix(void* sem, uint32_t usec) {
     auto* semaphore = Get(sem);
     if (!semaphore) return Fail(PosixThread::GUEST_EINVAL);
-    const KernelUseconds timeout = usec;
-    return WaitFor(semaphore, &timeout);
+    return WaitUntil(semaphore, TimedWait::DeadlineNanos(usec));
 }
 
 int APS5_VABI sem_post_nid_postfix(void* sem) {
@@ -185,13 +215,17 @@ int APS5_VABI sem_post_nid_postfix(void* sem) {
 int APS5_VABI sem_getvalue_nid_postfix(void* sem, int* value) {
     auto* semaphore = Get(sem);
     if (!semaphore || !value) return Fail(PosixThread::GUEST_EINVAL);
-    std::lock_guard lock(semaphore->lock);
-    *value = static_cast<int>(semaphore->count);
+    int current = 0;
+    {
+        std::lock_guard lock(semaphore->lock);
+        current = static_cast<int>(semaphore->count);
+    }
+    if (!GuestCopyOut_nid_no_patch(value, &current, sizeof(current))) return Fail(PosixThread::GUEST_EINVAL);
     return 0;
 }
 
 int APS5_VABI sem_setname_nid_postfix(void* sem, const char* name) {
-    if (!sem) throw std::invalid_argument("sem_setname: null semaphore");
+    if (!sem) GuestFault_nid_no_patch(__func__);
     auto* semaphore = Get(sem);
     if (!semaphore) return Fail(GUEST_EAGAIN);
     std::lock_guard lock(semaphore->lock);
@@ -231,7 +265,7 @@ void* APS5_VABI sem_open_nid_postfix(const char* name, int flags, ...) {
         va_end(arguments);
 #endif
     }
-    if (const int error = NamedFileError("sem_open", nameCopy)) {
+    if (const int error = NamedFileError("sem_open", nameCopy, (flags & GUEST_O_CREAT) != 0)) {
         Fail(error);
         return nullptr;
     }
@@ -251,7 +285,7 @@ void* APS5_VABI sem_open_nid_postfix(const char* name, int flags, ...) {
             return nullptr;
         }
         object = std::make_shared<NamedSemaphore>();
-        object->semaphore = std::make_unique<PosixSemaphore>();
+        object->semaphore.reset(new PosixSemaphore);
         object->semaphore->count = value & GUEST_SEM_VALUE_MAX;
         named.linked.emplace(file, object);
     }
@@ -280,7 +314,7 @@ int APS5_VABI sem_close_nid_postfix(void* sem) {
 int APS5_VABI sem_unlink_nid_postfix(const char* name) {
     std::string nameCopy;
     if (const int error = CopyNamedPath("sem_unlink", name, GUEST_ENOENT, nameCopy)) return Fail(error);
-    if (const int error = NamedFileError("sem_unlink", nameCopy)) return Fail(error);
+    if (const int error = NamedFileError("sem_unlink", nameCopy, false)) return Fail(error);
     auto& named = Named();
     std::lock_guard lock(named.lock);
     if (named.linked.erase(nameCopy.substr(1)) == 0) return Fail(GUEST_ENOENT);

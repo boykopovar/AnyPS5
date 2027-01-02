@@ -1,8 +1,10 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,19 +12,29 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using Jsc::WtfAbi::StringImpl;
 using Jsc::YarrAbi::RegularExpression;
 using Jsc::YarrAbi::RegularExpressionPrivate;
 using Jsc::YarrAbi::StringReference;
+using NKWebKit::WtfAbi::String;
 
 namespace {
 
 const auto Construct = &_ZN3JSC4Yarr17RegularExpressionC1ERKN3WTF6StringENS0_19TextCaseSensitivityENS0_13MultilineModeENS0_11UnicodeModeE;
 const auto Match = &_ZNK3JSC4Yarr17RegularExpression5matchERKN3WTF6StringEiPi;
+const auto SearchRev = &_ZNK3JSC4Yarr17RegularExpression9searchRevERKN3WTF6StringE;
 const auto Destroy = &_ZN3JSC4Yarr17RegularExpressionD1Ev;
 const auto DestroyBase = &_ZN3JSC4Yarr17RegularExpressionD2Ev;
 const auto Assign = &_ZN3JSC4Yarr17RegularExpressionaSERKS1_;
+const auto MatchedLength = &_ZNK3JSC4Yarr17RegularExpression13matchedLengthEv;
+const auto Replace = &_ZN3JSC4Yarr7replaceERN3WTF6StringERKNS0_17RegularExpressionERKS2_;
 
 std::set<void*> live;
 
@@ -75,6 +87,19 @@ int MatchIn(const RegularExpression& expression, const std::string& text) {
     return Match(&expression, &reference, 0, nullptr);
 }
 
+String Latin1(const std::string& text) {
+    return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(text.data()), static_cast<unsigned>(text.size()));
+}
+
+void ReplaceIn(String& string, const RegularExpression& expression, const std::string& replacement) {
+    const String text = Latin1(replacement);
+    Replace(reinterpret_cast<StringReference*>(&string), &expression, reinterpret_cast<const StringReference*>(&text));
+}
+
+bool IsOnlyReference(const String& string, const std::string& text) {
+    return string.impl->refCount == 2 && string.impl->length == text.size() && !std::memcmp(string.impl->data, text.data(), text.size());
+}
+
 template<typename TCall>
 bool ThrowsInvalid(TCall call) {
     try {
@@ -85,6 +110,38 @@ bool ThrowsInvalid(TCall call) {
         return false;
     }
     return false;
+}
+
+unsigned char* MapReadOnlyPage(const RegularExpression& value) {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memcpy(page, &value, sizeof(value));
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memcpy(page, &value, sizeof(value));
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    return page;
+}
+
+void UnmapPage(unsigned char* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+}
+
+std::uintptr_t g_throwingWriteAddress = 0;
+
+void ThrowingWriteHook(std::uintptr_t address, std::size_t) {
+    if (address == g_throwingWriteAddress)
+        throw std::runtime_error("host write hook failure");
 }
 
 void TestDestructors() {
@@ -137,6 +194,128 @@ void TestAssignment() {
     Require(live.empty());
 }
 
+void TestMatchedLength() {
+    RegularExpression expression = Make("a+");
+    Require(MatchedLength(&expression) == -1);
+    Require(MatchIn(expression, "xaa") == 1);
+    Require(MatchedLength(&expression) == 2);
+    Require(MatchIn(expression, "zzz") == -1);
+    Require(MatchedLength(&expression) == -1);
+    Require(MatchIn(expression, "aa") == 0);
+    Require(MatchedLength(&expression) == 2);
+    Require(MatchIn(expression, "a") == 0);
+    Require(MatchedLength(&expression) == 1);
+    Destroy(&expression);
+
+    RegularExpression empty{};
+    Require(ThrowsInvalid([&] { MatchedLength(nullptr); }));
+    Require(ThrowsInvalid([&] { MatchedLength(&empty); }));
+}
+
+void TestReplaceReleasesTheOldString() {
+    RegularExpression space = Make(" ");
+    RegularExpression dash = Make("-");
+    const String base = Latin1("one two three four five six seven eight");
+    String text = _ZNK3WTF6String20substringSharingImplEjj(&base, 4, 35);
+    Require(base.impl->refCount == 4);
+    ReplaceIn(text, space, "-");
+    Require(IsOnlyReference(text, "two-three-four-five-six-seven-eight"));
+    Require(IsOnlyReference(base, "one two three four five six seven eight"));
+
+    const String shared = text;
+    ReplaceIn(text, dash, " ");
+    Require(IsOnlyReference(shared, "two-three-four-five-six-seven-eight"));
+    for (int round = 0; round < 1000; ++round) {
+        ReplaceIn(text, space, "-");
+        Require(IsOnlyReference(text, "two-three-four-five-six-seven-eight"));
+        ReplaceIn(text, dash, " ");
+        Require(IsOnlyReference(text, "two three four five six seven eight"));
+    }
+    Destroy(&space);
+    Destroy(&dash);
+    Require(live.empty());
+}
+
+void TestStartInsideSurrogatePair() {
+    const std::u16string pattern = u"\U0001F600|^\\uDE00|\\uDE00(?=a)";
+    const std::u16string text = u"\U0001F600a";
+    StringImpl patternImpl{2, static_cast<unsigned>(pattern.size()), reinterpret_cast<const char*>(pattern.data()), 0};
+    StringImpl textImpl{2, static_cast<unsigned>(text.size()), reinterpret_cast<const char*>(text.data()), 0};
+    const StringReference patternReference{&patternImpl};
+    const StringReference textReference{&textImpl};
+    RegularExpression expression{};
+    Construct(&expression, &patternReference, 0, 0, 1);
+    Require(Match(&expression, &textReference, 0, nullptr) == 0);
+    Require(Match(&expression, &textReference, 1, nullptr) == 1);
+    Require(SearchRev(&expression, &textReference) == 0);
+    Require(MatchedLength(&expression) == 2);
+    Destroy(&expression);
+
+    const std::u16string laterPattern = u"\U0001F600|\\uDE00a";
+    StringImpl laterImpl{2, static_cast<unsigned>(laterPattern.size()), reinterpret_cast<const char*>(laterPattern.data()), 0};
+    const StringReference laterReference{&laterImpl};
+    Construct(&expression, &laterReference, 0, 0, 1);
+    Require(SearchRev(&expression, &textReference) == 1);
+    Destroy(&expression);
+}
+
+void TestGuestPointers() {
+    RegularExpression expression = Make("a+");
+    RegularExpressionPrivate* const d = expression.d;
+    Require(ThrowsInvalid([] { Destroy(reinterpret_cast<RegularExpression*>(std::uintptr_t{0x10})); }));
+    Require(ThrowsInvalid([] { MatchedLength(reinterpret_cast<const RegularExpression*>(std::uintptr_t{0x10})); }));
+    Require(ThrowsInvalid([&] { Assign(reinterpret_cast<RegularExpression*>(std::uintptr_t{0x10}), &expression); }));
+    Require(ThrowsInvalid([&] { Assign(&expression, reinterpret_cast<const RegularExpression*>(std::uintptr_t{0x10})); }));
+    RegularExpression broken{reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10})};
+    Require(ThrowsInvalid([&] { MatchedLength(&broken); }));
+    Require(ThrowsInvalid([&] { Destroy(&broken); }));
+    Require(ThrowsInvalid([&] { Assign(&expression, &broken); }));
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+
+    unsigned char* page = MapReadOnlyPage(expression);
+    auto* readOnly = reinterpret_cast<RegularExpression*>(page);
+    Require(ThrowsInvalid([&] { Assign(readOnly, &expression); }));
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+    UnmapPage(page);
+
+    RegularExpression source = Make("b+");
+    RegularExpressionPrivate* const sourceState = source.d;
+    g_throwingWriteAddress = reinterpret_cast<std::uintptr_t>(&expression);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingWriteHook);
+    bool threw = false;
+    try {
+        Assign(&expression, &source);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    g_throwingWriteAddress = 0;
+    Require(threw);
+    Require(expression.d == d && d->refCount == 1 && sourceState->refCount == 1 && live.size() == 2);
+    Destroy(&source);
+    Require(live.size() == 1);
+
+    RegularExpression invalidTarget{};
+    invalidTarget.d = reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10});
+    Require(ThrowsInvalid([&] { Assign(&invalidTarget, &expression); }));
+    Require(invalidTarget.d == reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10}));
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+    RegularExpressionPrivate zeroState{};
+    RegularExpression zeroTarget{&zeroState};
+    Require(ThrowsInvalid([&] { Assign(&zeroTarget, &expression); }));
+    Require(zeroTarget.d == &zeroState && zeroState.refCount == 0);
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+    RegularExpressionPrivate unownedState{};
+    unownedState.refCount = 1;
+    RegularExpression unownedTarget{&unownedState};
+    Require(ThrowsInvalid([&] { Assign(&unownedTarget, &expression); }));
+    Require(unownedTarget.d == &unownedState && unownedState.refCount == 1);
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+
+    Destroy(&expression);
+    Require(live.empty());
+}
+
 }
 
 int main() {
@@ -148,6 +327,10 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     TestDestructors();
     TestAssignment();
+    TestGuestPointers();
+    TestMatchedLength();
+    TestStartInsideSurrogatePair();
+    TestReplaceReleasesTheOldString();
     Require(live.empty());
     return 0;
 }

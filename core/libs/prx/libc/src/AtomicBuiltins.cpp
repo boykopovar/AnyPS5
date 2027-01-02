@@ -2,15 +2,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <string>
 
 #include "prx/libc/include/General.hpp"
 
 namespace {
-
-[[noreturn]] void ConsoleTrap(const char* function) {
-    throw std::runtime_error(std::string(function) + ": the console implementation traps (ud2)");
-}
 
 bool CompareExchange16(Uint128* target, Uint128& expected, Uint128 desired) {
     std::uint64_t low = static_cast<std::uint64_t>(expected);
@@ -24,16 +19,12 @@ bool CompareExchange16(Uint128* target, Uint128& expected, Uint128 desired) {
     return exchanged;
 }
 
-Uint128 ReadHalves(const Uint128* target) {
-    const auto* halves = reinterpret_cast<const volatile std::uint64_t*>(target);
-    const std::uint64_t low = halves[0];
-    const std::uint64_t high = halves[1];
-    return (static_cast<Uint128>(high) << 64) | low;
-}
-
 template<typename TOperation>
 Uint128 FetchAndApply16(Uint128* target, TOperation operation) {
-    Uint128 expected = ReadHalves(target);
+    if (target == nullptr || (reinterpret_cast<std::uintptr_t>(target) & 15) != 0) {
+        throw std::invalid_argument("FetchAndApply16: target must be non-null and 16-byte aligned");
+    }
+    Uint128 expected = 0;
     while (!CompareExchange16(target, expected, operation(expected))) {
     }
     return expected;
@@ -43,12 +34,12 @@ Uint128 FetchAndApply16(Uint128* target, TOperation operation) {
 
 extern "C" {
 
-void APS5_VABI __atomic_load_nid_postfix(std::size_t, void*, void*, int) { ConsoleTrap("__atomic_load"); }
-void APS5_VABI __atomic_store_nid_postfix(std::size_t, void*, void*, int) { ConsoleTrap("__atomic_store"); }
-void APS5_VABI __atomic_exchange_nid_postfix(std::size_t, void*, void*, void*, int) { ConsoleTrap("__atomic_exchange"); }
+void APS5_VABI __atomic_load_nid_postfix(std::size_t, void*, void*, int) { GuestFault_nid_no_patch(__func__); }
+void APS5_VABI __atomic_store_nid_postfix(std::size_t, void*, void*, int) { GuestFault_nid_no_patch(__func__); }
+void APS5_VABI __atomic_exchange_nid_postfix(std::size_t, void*, void*, void*, int) { GuestFault_nid_no_patch(__func__); }
 
 bool APS5_VABI __atomic_compare_exchange_nid_postfix(std::size_t, void*, void*, void*, int, int) {
-    ConsoleTrap("__atomic_compare_exchange");
+    GuestFault_nid_no_patch(__func__);
 }
 
 bool APS5_VABI __atomic_is_lock_free_nid_postfix(std::size_t size, const void* pointer) {

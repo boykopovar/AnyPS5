@@ -1,0 +1,5 @@
+# libcairo
+
+## change [GlyphDrawing.cpp]
+
+- [GlyphDrawing.cpp](../../../core/libs/prx/libcairo/GlyphDrawing.cpp) - console behaviour of `cairo_show_glyphs` and `cairo_glyph_path` is unmeasured. They forward to the bundled Cairo 1.18.0, which draws or traces the glyphs with the context's current scaled font. Without an explicit `cairo_select_font_face` call that is Cairo's default toy face, and this build has no FreeType font backend: the toy face falls back to Cairo's built-in twin font, where the console's Cairo, which exports the FreeType and fontconfig `cairo_ft_*` functions, would resolve it through FreeType to a system font. Glyph shapes, coverage and paths therefore differ from the console. Where `unsigned long` is 32 bits only an index's low 32 bits reach Cairo, which [uses bits 0 to 27](https://gitlab.freedesktop.org/cairo/cairo/-/blob/1.18.0/src/cairoint.h#L409-L413) (glyph and subpixel phase) and the rest only as a cache key, so output matches LP64 hosts; a Cairo update must recheck this.

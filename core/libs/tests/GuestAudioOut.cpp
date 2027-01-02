@@ -13,6 +13,7 @@
 namespace {
 
 constexpr int AUDIO_OUT_ERROR_INVALID_PORT = static_cast<int>(0x80260003);
+constexpr int AUDIO_OUT_ERROR_CLOSED_MAIN_PORT = static_cast<int>(0x80260001);
 constexpr int audioOutErrorInvalidPort = AUDIO_OUT_ERROR_INVALID_PORT;
 constexpr int invalidPort = AUDIO_OUT_ERROR_INVALID_PORT;
 constexpr int invalidPointer = static_cast<int>(0x80260004);
@@ -21,6 +22,8 @@ constexpr int invalidFormat = static_cast<int>(0x80260007);
 constexpr int invalidFreq = static_cast<int>(0x80260008);
 constexpr int invalidPortType = static_cast<int>(0x8026000A);
 constexpr int invalidMixLevel = static_cast<int>(0x80260014);
+constexpr int invalidVolume = -2144993271;
+constexpr int invalidFlag = static_cast<int>(0x80260013);
 constexpr int alreadyInitialized = static_cast<int>(0x8026000E);
 
 constexpr int user = 0x10000000;
@@ -98,13 +101,42 @@ void TestClosedPortHandleBounds() {
     int vol[8] = {unity, unity, unity, unity, unity, unity, unity, unity};
 
     Require(sceAudioOutOutput(handle, nullptr) == AUDIO_OUT_ERROR_INVALID_PORT);
-    Require(sceAudioOutGetPortState(handle, &state) == AUDIO_OUT_ERROR_INVALID_PORT);
-    Require(sceAudioOutGetLastOutputTime(handle, &lastTime) == AUDIO_OUT_ERROR_INVALID_PORT);
-    Require(sceAudioOutSetVolume(handle, 0xFF, vol) == AUDIO_OUT_ERROR_INVALID_PORT);
+    Require(sceAudioOutGetPortState(handle, &state) == AUDIO_OUT_ERROR_CLOSED_MAIN_PORT);
+    Require(sceAudioOutGetLastOutputTime(handle, &lastTime) == AUDIO_OUT_ERROR_CLOSED_MAIN_PORT);
+    Require(sceAudioOutSetVolume(handle, 0xFF, vol) == AUDIO_OUT_ERROR_CLOSED_MAIN_PORT);
     Require(sceAudioOutSetMixLevelPadSpk(handle, defaultMixLevel) == AUDIO_OUT_ERROR_INVALID_PORT);
 
     AudioOutOutputParam badParam{handle, nullptr};
     Require(sceAudioOutOutputs(&badParam, 1) == AUDIO_OUT_ERROR_INVALID_PORT);
+}
+
+void TestClosedNonMainPortHandleKeepsInvalidPortNotMeasuredOnTheConsole() {
+    constexpr int nonMainTypes[] = {portTypeBgm, portTypePadSpk, portTypeAudio3d, portTypeAux};
+
+    for (const int type : nonMainTypes) {
+        const int handle = sceAudioOutOpen(user, type, 0, standardLen, standardFreq, 0);
+        Require(handle >= 1 && handle <= 32);
+        Require(sceAudioOutClose(handle) == 0);
+
+        AudioOutPortState state{};
+        std::uint64_t lastTime = 0;
+        int vol[8] = {unity, unity, unity, unity, unity, unity, unity, unity};
+        Require(sceAudioOutGetPortState(handle, &state) == AUDIO_OUT_ERROR_INVALID_PORT);
+        Require(sceAudioOutGetLastOutputTime(handle, &lastTime) == AUDIO_OUT_ERROR_INVALID_PORT);
+        Require(sceAudioOutSetVolume(handle, 0xFF, vol) == AUDIO_OUT_ERROR_INVALID_PORT);
+    }
+
+    const int mainHandle = sceAudioOutOpen(user, portTypeMain, 0, standardLen, standardFreq, 0);
+    Require(mainHandle >= 1 && mainHandle <= 32);
+    Require(sceAudioOutClose(mainHandle) == 0);
+
+    AudioOutPortState state{};
+    Require(sceAudioOutGetPortState(mainHandle, &state) == AUDIO_OUT_ERROR_CLOSED_MAIN_PORT);
+
+    const int otherHandle = sceAudioOutOpen(user, portTypeBgm, 0, standardLen, standardFreq, 0);
+    Require(otherHandle >= 1 && otherHandle <= 32);
+    Require(sceAudioOutClose(otherHandle) == 0);
+    Require(sceAudioOutGetPortState(otherHandle, &state) == AUDIO_OUT_ERROR_INVALID_PORT);
 }
 
 void TestSampleFrequencyValidation() {
@@ -124,7 +156,7 @@ void TestVolumeBoundaries() {
     Require(handle >= 1 && handle <= 32);
 
     int vol[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    Require(sceAudioOutSetVolume(handle, 0, vol) == 0);
+    Require(sceAudioOutSetVolume(handle, 0, vol) == invalidFlag);
     Require(sceAudioOutSetVolume(handle, 0x1, vol) == 0);
     Require(sceAudioOutSetVolume(handle, 0x2, vol) == 0);
     Require(sceAudioOutSetVolume(handle, 0x3, vol) == 0);
@@ -137,11 +169,11 @@ void TestVolumeBoundaries() {
 
     vol[0] = -unity;
     vol[1] = -1;
-    Require(sceAudioOutSetVolume(handle, 0x3, vol) == 0);
+    Require(sceAudioOutSetVolume(handle, 0x3, vol) == invalidVolume);
 
     vol[0] = std::numeric_limits<int>::max();
     vol[1] = std::numeric_limits<int>::min();
-    Require(sceAudioOutSetVolume(handle, 0x3, vol) == 0);
+    Require(sceAudioOutSetVolume(handle, 0x3, vol) == invalidVolume);
 
     Require(sceAudioOutSetVolume(handle, 0x1, nullptr) == invalidPointer);
     Require(sceAudioOutClose(handle) == 0);
@@ -186,16 +218,16 @@ void TestMillibelVolumeBitmaskClamping() {
         0xFFFFFFFFu
     };
 
-    int nominalVol[8] = {-10000, -5000, -3000, -1200, -600, -300, -100, 0};
+    int nominalVol[8] = {0, 4096, 8192, 12288, 16384, 20480, 24576, unity};
     for (const auto mask : bitmasks) {
-        Require(sceAudioOutSetVolume(handle, mask, nominalVol) == 0);
+        Require(sceAudioOutSetVolume(handle, mask, nominalVol) == ((mask & 0xFFu) == 0 ? invalidFlag : 0));
     }
 
-    int boundaryVol[8] = {-10000, -10000, -5000, -5000, 0, 0, -10000, 0};
+    int boundaryVol[8] = {0, 0, unity, unity, 0, 0, unity, 0};
     Require(sceAudioOutSetVolume(handle, 0xFF, boundaryVol) == 0);
 
-    int clampedVol[8] = {-50000, -20000, -10001, -10000, 0, 1, 1000, 10000};
-    Require(sceAudioOutSetVolume(handle, 0xFF, clampedVol) == 0);
+    int outOfRangeVol[8] = {-50000, -20000, -10001, -10000, 0, 1, 1000, 10000};
+    Require(sceAudioOutSetVolume(handle, 0xFF, outOfRangeVol) == invalidVolume);
 
     Require(sceAudioOutSetVolume(handle, 0xFF, nullptr) == invalidPointer);
     Require(sceAudioOutSetVolume(0, 0xFF, nominalVol) == AUDIO_OUT_ERROR_INVALID_PORT);
@@ -207,7 +239,7 @@ void TestMillibelVolumeBitmaskClamping() {
     Require(sceAudioOutSetVolume(std::numeric_limits<int>::max(), 0xFF, nominalVol) == AUDIO_OUT_ERROR_INVALID_PORT);
 
     Require(sceAudioOutClose(handle) == 0);
-    Require(sceAudioOutSetVolume(handle, 0xFF, nominalVol) == AUDIO_OUT_ERROR_INVALID_PORT);
+    Require(sceAudioOutSetVolume(handle, 0xFF, nominalVol) == AUDIO_OUT_ERROR_CLOSED_MAIN_PORT);
 }
 
 void TestSurround71DownmixingValidation() {
@@ -263,8 +295,8 @@ void TestSurround71DownmixingValidation() {
             Require(sceAudioOutClose(handle) == 0);
             Require(sceAudioOutClose(handle) == AUDIO_OUT_ERROR_INVALID_PORT);
             Require(sceAudioOutOutput(handle, nullptr) == AUDIO_OUT_ERROR_INVALID_PORT);
-            Require(sceAudioOutGetPortState(handle, &state) == AUDIO_OUT_ERROR_INVALID_PORT);
-            Require(sceAudioOutGetLastOutputTime(handle, &lastTime) == AUDIO_OUT_ERROR_INVALID_PORT);
+            Require(sceAudioOutGetPortState(handle, &state) == AUDIO_OUT_ERROR_CLOSED_MAIN_PORT);
+            Require(sceAudioOutGetLastOutputTime(handle, &lastTime) == AUDIO_OUT_ERROR_CLOSED_MAIN_PORT);
         }
 
         bool vibrationThrew = false;
@@ -401,8 +433,8 @@ void TestStandardFrequency48000HzPortLifecycle() {
         Require(sceAudioOutClose(handle) == 0);
         Require(sceAudioOutClose(handle) == AUDIO_OUT_ERROR_INVALID_PORT);
         Require(sceAudioOutOutput(handle, nullptr) == AUDIO_OUT_ERROR_INVALID_PORT);
-        Require(sceAudioOutGetPortState(handle, &state) == AUDIO_OUT_ERROR_INVALID_PORT);
-        Require(sceAudioOutGetLastOutputTime(handle, &lastTime) == AUDIO_OUT_ERROR_INVALID_PORT);
+        Require(sceAudioOutGetPortState(handle, &state) == (type == portTypeMain ? AUDIO_OUT_ERROR_CLOSED_MAIN_PORT : AUDIO_OUT_ERROR_INVALID_PORT));
+        Require(sceAudioOutGetLastOutputTime(handle, &lastTime) == (type == portTypeMain ? AUDIO_OUT_ERROR_CLOSED_MAIN_PORT : AUDIO_OUT_ERROR_INVALID_PORT));
     }
 }
 
@@ -452,9 +484,9 @@ void TestPortStateAudit() {
         Require(state.reserved[0] == 0);
 
         constexpr std::uint32_t bitmasks[] = {0x00u, 0x01u, 0x02u, 0x03u, 0x0Fu, 0xFFu, 0xFFFFFFFFu};
-        int vol[8] = {-1000, -2000, -3000, -4000, 0, 0, 0, 0};
+        int vol[8] = {1000, 2000, 3000, 4000, 0, 0, 0, 0};
         for (const auto mask : bitmasks) {
-            Require(sceAudioOutSetVolume(monoHandle, mask, vol) == 0);
+            Require(sceAudioOutSetVolume(monoHandle, mask, vol) == ((mask & 0xFFu) == 0 ? invalidFlag : 0));
             Require(sceAudioOutGetPortState(monoHandle, &state) == 0);
             Require(state.output == desc.expectedOutput);
             Require(state.channel == desc.expectedMonoChannels);
@@ -464,7 +496,7 @@ void TestPortStateAudit() {
         }
 
         Require(sceAudioOutClose(monoHandle) == 0);
-        Require(sceAudioOutGetPortState(monoHandle, &state) == AUDIO_OUT_ERROR_INVALID_PORT);
+        Require(sceAudioOutGetPortState(monoHandle, &state) == (desc.type == portTypeMain ? AUDIO_OUT_ERROR_CLOSED_MAIN_PORT : AUDIO_OUT_ERROR_INVALID_PORT));
 
         if (desc.supportsStereo) {
             const int stereoHandle = sceAudioOutOpen(user, desc.type, 0, standardLen, standardFreq, 1);
@@ -478,7 +510,7 @@ void TestPortStateAudit() {
             Require(stereoState.volume == 127);
 
             Require(sceAudioOutClose(stereoHandle) == 0);
-            Require(sceAudioOutGetPortState(stereoHandle, &stereoState) == AUDIO_OUT_ERROR_INVALID_PORT);
+            Require(sceAudioOutGetPortState(stereoHandle, &stereoState) == (desc.type == portTypeMain ? AUDIO_OUT_ERROR_CLOSED_MAIN_PORT : AUDIO_OUT_ERROR_INVALID_PORT));
         }
     }
 
@@ -603,6 +635,7 @@ int main() {
 
     TestPortHandleBounds();
     TestClosedPortHandleBounds();
+    TestClosedNonMainPortHandleKeepsInvalidPortNotMeasuredOnTheConsole();
     TestSampleFrequencyValidation();
     TestVolumeBoundaries();
     TestMillibelVolumeBitmaskClamping();

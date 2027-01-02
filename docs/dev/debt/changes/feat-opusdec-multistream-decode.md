@@ -1,0 +1,5 @@
+# libSceOpusDec
+
+## add Functional
+
+- [libSceOpusDec multistream decoders](../../../core/libs/prx/libSceOpusDec/include/OpusDecoder.hpp) - mapping families other than 0, 1 and 255, family 0 beyond the mono and coupled stereo of [RFC 7845](https://www.rfc-editor.org/rfc/rfc7845#section-5.1.1), family 1 beyond eight channels and a null table outside family 0 throw; PCM equivalence, and whether the console reorders family 1 channels as our AJM does, are unverified. In the [firmware 13.42 listing](https://github.com/boykopovar/AnyPS5/pull/19494) `Create` hands its 32-bit fourth and 64-bit seventh argument on to `CreateEx`, which then checks a mapping family (`0x8174001a`) and a mapping table (`0x81740018`) under conditions that were not published. Here a table entry that is neither a decoded channel nor 255 (silence) returns `0x81740018`, and bundled libopus decodes the rest in the table's order. The timeout variants ignore the timeout as the single-stream ones do. Closes when: measured on a PS5.

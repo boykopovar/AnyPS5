@@ -55,10 +55,6 @@ std::uint32_t LoadLittle32(const unsigned char* p) {
     return std::uint32_t(p[3]) << 24 | std::uint32_t(p[2]) << 16 | std::uint32_t(p[1]) << 8 | std::uint32_t(p[0]);
 }
 
-void StoreBig32(unsigned char* p, std::uint32_t value) {
-    for (int i = 0; i < 4; ++i) p[i] = static_cast<unsigned char>(value >> (24 - 8 * i));
-}
-
 std::uint32_t SubstituteWord(std::uint32_t word) {
     return std::uint32_t(Substitution[word >> 24]) << 24 | std::uint32_t(Substitution[(word >> 16) & 0xff]) << 16 |
         std::uint32_t(Substitution[(word >> 8) & 0xff]) << 8 | Substitution[word & 0xff];
@@ -240,16 +236,36 @@ int APS5_VABI AES_set_decrypt_key_nid_postfix(const unsigned char* userKey, int 
     return SetKey(userKey, bits, key, true, __func__);
 }
 
-void APS5_VABI AES_encrypt_nid_postfix(const unsigned char* in, unsigned char* out, const AesKey* key) {
+void APS5_VABI AesEncryptBlock_nid_no_patch(const unsigned char* in, unsigned char* out, const AesKey* key) {
     const auto& k = RequireKey(key, __func__);
     RequireBlocks(in, out, BlockSize, __func__);
     EncryptBlock(in, out, k);
 }
 
-void APS5_VABI AES_decrypt_nid_postfix(const unsigned char* in, unsigned char* out, const AesKey* key) {
+void APS5_VABI AesDecryptBlock_nid_no_patch(const unsigned char* in, unsigned char* out, const AesKey* key) {
     const auto& k = RequireKey(key, __func__);
     RequireBlocks(in, out, BlockSize, __func__);
     DecryptBlock(in, out, k);
+}
+
+void APS5_VABI AES_encrypt_nid_postfix(const unsigned char* in, unsigned char* out, const AesKey* key) {
+    const auto k = ReadKey(key, __func__);
+    RequireBlocks(in, out, BlockSize, __func__);
+    unsigned char input[BlockSize]{};
+    unsigned char output[BlockSize]{};
+    ReadGuest(input, in, BlockSize, __func__, "input");
+    EncryptBlock(input, output, k);
+    WriteGuest(out, output, BlockSize, __func__, "output");
+}
+
+void APS5_VABI AES_decrypt_nid_postfix(const unsigned char* in, unsigned char* out, const AesKey* key) {
+    const auto k = ReadKey(key, __func__);
+    RequireBlocks(in, out, BlockSize, __func__);
+    unsigned char input[BlockSize]{};
+    unsigned char output[BlockSize]{};
+    ReadGuest(input, in, BlockSize, __func__, "input");
+    DecryptBlock(input, output, k);
+    WriteGuest(out, output, BlockSize, __func__, "output");
 }
 
 void APS5_VABI AES_ecb_encrypt_nid_postfix(const unsigned char* in, unsigned char* out, const AesKey* key, int encrypt) {

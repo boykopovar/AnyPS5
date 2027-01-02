@@ -45,10 +45,15 @@ alignas(256) constexpr std::array<std::uint32_t, 6> StoreCode{
     0x7e000281u, 0x7e020288u, 0xe0701000u, 0x80000001u, 0xbf810000u, 0xbf810000u,
 };
 
+struct GuestBlockOptions {
+    bool isolated = false;
+    bool wholeAllocation = true;
+};
+
 class GuestBlock {
 public:
-    explicit GuestBlock(bool isolated = false) {
-        const std::size_t blocks = isolated ? 3 : 1;
+    explicit GuestBlock(GuestBlockOptions options = {}) : registrationPadding(options.wholeAllocation ? 0u : 1u) {
+        const std::size_t blocks = options.isolated ? 3 : 1;
 #ifdef _WIN32
         base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, BlockBytes * blocks, MEM_RESERVE, PAGE_NOACCESS));
         block = base == nullptr ? nullptr : static_cast<std::uint8_t*>(VirtualAlloc(base + BlockBytes * (blocks / 2), BlockBytes, MEM_COMMIT, PAGE_READWRITE));
@@ -58,11 +63,11 @@ public:
 #endif
         Require(block != nullptr, "copied writer label order: cannot allocate a guest block");
         std::memset(block, 0, BlockBytes);
-        GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
+        GuestAllocations::Mutation().Add(block + registrationPadding, BlockBytes - registrationPadding * 2, true, true, true);
     }
 
     ~GuestBlock() {
-        GuestAllocations::Mutation().Remove(block);
+        GuestAllocations::Mutation().Remove(block + registrationPadding);
 #ifdef _WIN32
         VirtualFree(base, 0, MEM_RELEASE);
 #else
@@ -79,6 +84,7 @@ public:
 private:
     std::uint8_t* base = nullptr;
     std::uint8_t* block = nullptr;
+    std::size_t registrationPadding = 0;
 };
 
 std::string Hex(std::uint32_t value) {
@@ -109,10 +115,6 @@ bool Drains() {
     return std::getenv("APS5_DRAIN_COMPLETION_LABELS") != nullptr;
 }
 
-VkDeviceSize StorageAlignment(AgcDriver::VulkanDevice& device) {
-    return device.graphicsContext().limits.minStorageBufferOffsetAlignment;
-}
-
 std::array<std::byte, 4> LabelBytes(std::uint32_t value) {
     std::array<std::byte, 4> bytes{};
     std::memcpy(bytes.data(), &value, sizeof(value));
@@ -136,18 +138,13 @@ int LabelPass(AgcDriver::VulkanDevice& device, const GuestBlock& records, std::s
     *label = 0;
     RecordDispatch(device, records.Address() + recordOffset);
     const auto pending = Recorder::PendingWriteBackCompletions();
-    if (writeBacks != 0 && pending == 0 && recordOffset % StorageAlignment(device) == 0) {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        device.WaitIdle();
-        return VulkanTestSkipped;
-    }
     Require(pending == writeBacks, what + ": " + std::to_string(pending) + " write-back completions are pending after the dispatch, expected " + std::to_string(writeBacks));
     const auto bytes = LabelBytes(LabelValue);
     int reason = 0;
     std::uint64_t epoch = 0;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        reason = device.WriteLabelOnGpu(labels.Address() + labelOffset, bytes, stamp, 0, false);
+        reason = device.WriteLabelOnGpu(labels.Address() + labelOffset, bytes, 4, stamp, 0, false);
         if (reason == 3) {
             device.WaitIdle();
             return 1;
@@ -159,7 +156,7 @@ int LabelPass(AgcDriver::VulkanDevice& device, const GuestBlock& records, std::s
         } else if (reason == 5) {
             Require(Recorder::PendingWriteBackCompletions() == 1 && Recorder::PendingCompletionStores() == 1, what + ": the label behind the write-back drained the device or is not a pending completion store");
             const std::array<std::byte, 16> wide{};
-            Require(!wideStore || device.WriteLabelOnGpu(labels.Address() + labelOffset + 0x100, wide, stamp, 0, false) == 0, what + ": a 16-byte store away from the copied writer and the pending completion store was not recorded on the GPU");
+            Require(!wideStore || device.WriteLabelOnGpu(labels.Address() + labelOffset + 0x100, wide, 4, stamp, 0, false) == 0, what + ": a 16-byte store away from the copied writer and the pending completion store was not recorded on the GPU");
             epoch = device.SubmitAndEpoch();
         } else {
             device.SubmitRecorded(true);
@@ -205,7 +202,7 @@ void StreamOrderPass(AgcDriver::VulkanDevice& device, const GuestBlock& copied, 
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Require(Recorder::PendingWriteBackCompletions() == 1, "stream order: the copied writer was written back before the first label");
-        const int reason = device.WriteLabelOnGpu(address, LabelBytes(First), stamp, 0, false);
+        const int reason = device.WriteLabelOnGpu(address, LabelBytes(First), 4, stamp, 0, false);
         Require(reason == 5, "stream order: the first label behind the copied writer was handled with reason " + std::to_string(reason) + ", expected 5");
         firstEpoch = device.SubmitAndEpoch();
     }
@@ -221,7 +218,7 @@ void StreamOrderPass(AgcDriver::VulkanDevice& device, const GuestBlock& copied, 
     std::uint64_t secondEpoch = 0;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        const int reason = device.WriteLabelOnGpu(address, LabelBytes(Second), stamp + 1, 0, false);
+        const int reason = device.WriteLabelOnGpu(address, LabelBytes(Second), 4, stamp + 1, 0, false);
         Require(reason == 5, "stream order: a later label to the address of a pending completion store was handled with reason " + std::to_string(reason) + ", expected 5");
         secondEpoch = device.SubmitAndEpoch();
         Require(secondEpoch > firstEpoch, "stream order: the second label went into the first label's batch");
@@ -250,10 +247,10 @@ int main() {
         setenv("APS5_CPU_COPIES", "1", 1);
         setenv("APS5_NO_OPPORTUNISTIC_REAP", "1", 1);
 #endif
-        const GuestBlock copied;
+        const GuestBlock copied(GuestBlockOptions{.wholeAllocation = false});
         const GuestBlock direct;
         const GuestBlock labels;
-        const GuestBlock unimportedLabels(true);
+        const GuestBlock unimportedLabels(GuestBlockOptions{.isolated = true});
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (AgcDriver::Graphics::HostImportFor(device->graphicsContext(), labels.Address(), BlockBytes) == nullptr) {
@@ -261,11 +258,6 @@ int main() {
             return VulkanTestSkipped;
         }
         const int copiedPass = LabelPass(*device, copied, CopiedRecordOffset, labels, 0x2000, 1, 1, Drains() ? 2 : 5, "copied writer");
-        if (copiedPass == VulkanTestSkipped) {
-            std::printf("skipped, the device reports a minStorageBufferOffsetAlignment of %llu, so the dispatch binds its record at +0x%zx in place and nothing is written back; the test needs an alignment above 4\n",
-                static_cast<unsigned long long>(StorageAlignment(*device)), CopiedRecordOffset);
-            return VulkanTestSkipped;
-        }
         if (copiedPass != 0 || LabelPass(*device, direct, DirectRecordOffset, labels, 0x3000, 2, 0, 0, "direct writer") != 0) {
             std::puts("skipped, the device imports no host memory");
             return VulkanTestSkipped;

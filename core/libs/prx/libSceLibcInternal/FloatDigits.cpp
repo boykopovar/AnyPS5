@@ -1,8 +1,11 @@
 #include "prx/libSceLibcInternal/include/FloatDigits.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWindow.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -22,16 +25,22 @@ struct Radix {
 constexpr Radix Decimal{10, 9, 0, 'e'};
 constexpr Radix Hexadecimal{16, 7, 4, 'p'};
 
+constexpr std::array<std::int8_t, 128> MakeDigitLut() {
+    std::array<std::int8_t, 128> lut{};
+    lut.fill(-1);
+    for (int c = '0'; c <= '9'; ++c) lut[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - '0');
+    for (int c = 'a'; c <= 'z'; ++c) lut[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - 'a' + 10);
+    for (int c = 'A'; c <= 'Z'; ++c) lut[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - 'A' + 10);
+    return lut;
+}
+
+constexpr auto DigitLut = MakeDigitLut();
+
 template<typename TChar>
 int DigitValue(const Radix& radix, TChar character) {
-    int value = -1;
-    if (character >= '0' && character <= '9') {
-        value = static_cast<int>(character - '0');
-    } else if (character >= 'a' && character <= 'z') {
-        value = static_cast<int>(character - 'a') + 10;
-    } else if (character >= 'A' && character <= 'Z') {
-        value = static_cast<int>(character - 'A') + 10;
-    }
+    const auto uc = static_cast<std::make_unsigned_t<TChar>>(character);
+    if (uc >= 128) return -1;
+    const int value = DigitLut[static_cast<std::size_t>(uc)];
     return value < radix.base ? value : -1;
 }
 
@@ -41,11 +50,11 @@ bool IsExponentMarker(const Radix& radix, TChar character) {
 }
 
 char LocalePoint(const char*) {
-    return localeconv_nid_postfix()->decimal_point[0];
+    return localeconv_nid_no_patch()->decimal_point[0];
 }
 
 char16_t LocalePoint(const char16_t*) {
-    const char narrow = localeconv_nid_postfix()->decimal_point[0];
+    const char narrow = localeconv_nid_no_patch()->decimal_point[0];
     if (narrow == '\0') return 0;
     const std::uint32_t wide = btowc_nid_postfix(static_cast<unsigned char>(narrow));
     return wide < 0x10000 ? static_cast<char16_t>(wide) : 0;
@@ -128,15 +137,32 @@ private:
 };
 
 template<typename TChar>
-bool ReadExponent(const Radix& radix, const TChar*& cursor, std::int64_t& exponent) {
-    if (!IsExponentMarker(radix, *cursor)) return false;
-    const TChar* probe = cursor + 1;
+using TextWindow = GuestSourceWindow<TChar, 256>;
+
+constexpr const char* UnreadableText = "float digits: unreadable text";
+
+void StoreOutput(void* destination, const void* source, std::size_t bytes, const char* function, const char* problem) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + problem);
+}
+
+template<typename TChar>
+void StoreEnd(TChar** end, const TChar* value, const char* function) {
+    if (end != nullptr) StoreOutput(end, &value, sizeof(value), function, ": unwritable end pointer");
+}
+
+template<typename TChar>
+bool ReadExponent(const Radix& radix, TextWindow<TChar>& source, std::size_t& cursor, std::int64_t& exponent) {
+    if (!IsExponentMarker(radix, source[cursor])) return false;
+    std::size_t probe = cursor + 1;
     bool negative = false;
-    if (*probe == '+' || *probe == '-') negative = *probe++ == '-';
-    if (*probe < '0' || *probe > '9') return false;
+    if (source[probe] == '+' || source[probe] == '-') negative = source[probe++] == '-';
+    if (source[probe] < '0' || source[probe] > '9') return false;
     std::int64_t magnitude = 0;
-    for (; *probe >= '0' && *probe <= '9'; ++probe) {
-        magnitude = std::min(ExponentCeiling, magnitude * 10 + static_cast<int>(*probe - '0'));
+    for (; source[probe] >= '0' && source[probe] <= '9'; ++probe) {
+        magnitude = std::min(ExponentCeiling, magnitude * 10 + static_cast<int>(source[probe] - '0'));
     }
     exponent = negative ? -magnitude : magnitude;
     cursor = probe;
@@ -148,44 +174,66 @@ int Scan(const Radix& radix, const TChar* start, const TChar* text, TChar** end,
     if (start == nullptr || text == nullptr || words == nullptr) throw std::invalid_argument(std::string(function) + ": null argument");
     if (maxWords < 1) NotImplemented_nid_no_patch(function);
 
+    TextWindow<TChar> source(text, SIZE_MAX / sizeof(TChar), UnreadableText);
+    const auto storeWords = [&](const std::int64_t* values, int count) {
+        StoreOutput(words, values, static_cast<std::size_t>(count) * sizeof(*values), function, ": unwritable words");
+    };
     const TChar point = LocalePoint(start);
     Significand significand(radix, std::min(maxWords, WordCapacity));
-    const TChar* cursor = text;
+    std::size_t cursor = 0;
     bool fraction = false;
     for (;; ++cursor) {
-        if (!fraction && point != 0 && *cursor == point) {
+        if (!fraction && point != 0 && source[cursor] == point) {
             fraction = true;
             continue;
         }
-        const int value = DigitValue(radix, *cursor);
+        const int value = DigitValue(radix, source[cursor]);
         if (value < 0) break;
         significand.Accept(value, fraction);
     }
 
     if (!significand.SawDigit()) {
-        words[0] = 0;
-        words[1] = 0;
-        if (end != nullptr) *end = const_cast<TChar*>(start);
+        constexpr std::int64_t none[2]{};
+        storeWords(none, 2);
+        StoreEnd(end, start, function);
         return 0;
     }
 
     significand.Normalize();
-    const int count = significand.Store(words);
+    std::int64_t parsed[WordCapacity + 1];
+    const int count = significand.Store(parsed);
     std::int64_t exponent = 0;
-    if (ReadExponent(radix, cursor, exponent) && !significand.IsZero()) words[0] += exponent;
-    if (end != nullptr) *end = const_cast<TChar*>(cursor);
+    if (ReadExponent(radix, source, cursor, exponent) && !significand.IsZero()) parsed[0] += exponent;
+    storeWords(parsed, count + 1);
+    StoreEnd(end, text + cursor, function);
     return count;
 }
 
 template<typename TFloat>
 TFloat ScaledWide(const char16_t* text, char16_t** end, std::int64_t pten, int* error, TFloat (APS5_VABI *parse)(const char*, char**, std::int64_t, int*), const char* function) {
     if (text == nullptr) throw std::invalid_argument(std::string(function) + ": null text");
-    std::string prefix;
-    for (const char16_t* character = text; *character != 0 && *character < 0x80; ++character) prefix.push_back(static_cast<char>(*character));
-    char* stop = nullptr;
-    const TFloat value = parse(prefix.c_str(), &stop, pten, error);
-    if (end != nullptr) *end = const_cast<char16_t*>(text) + (stop - prefix.c_str());
-    return value;
+    TextWindow<char16_t> source(text, SIZE_MAX / sizeof(char16_t), UnreadableText);
+    const auto convert = [&](const char* narrow) {
+        char* stop = nullptr;
+        int status = 0;
+        const TFloat value = parse(narrow, &stop, pten, &status);
+        if (error != nullptr) StoreOutput(error, &status, sizeof(status), function, ": unwritable error output");
+        StoreEnd(end, text + (stop - narrow), function);
+        return value;
+    };
+    std::array<char, 128> stackBuf{};
+    std::size_t len = 0;
+    while (len + 1 < stackBuf.size() && source[len] != 0 && source[len] < 0x80) {
+        stackBuf[len] = static_cast<char>(source[len]);
+        ++len;
+    }
+    if (source[len] == 0 || source[len] >= 0x80) {
+        stackBuf[len] = '\0';
+        return convert(stackBuf.data());
+    }
+    std::string prefix(stackBuf.data(), len);
+    for (; source[len] != 0 && source[len] < 0x80; ++len) prefix.push_back(static_cast<char>(source[len]));
+    return convert(prefix.c_str());
 }
 
 }

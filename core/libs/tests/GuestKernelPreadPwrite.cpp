@@ -1,7 +1,9 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -12,6 +14,10 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -20,6 +26,12 @@ constexpr int PosixEfault = 14;
 constexpr int PosixEisdir = 21;
 constexpr int PosixEinval = 22;
 constexpr int PosixEspipe = 29;
+constexpr int PosixEnotty = 25;
+#ifdef _WIN32
+constexpr int PosixEfbig = 27;
+constexpr int PosixEnospc = 28;
+#endif
+constexpr int GuestSeekData = 3;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -41,6 +53,32 @@ void CheckRandomDeviceNegativeOffset() {
         Require(pwrite_nid_disambig1_nid_postfix(random, "A", 1, -1) == -1 && *__error_nid_postfix() == PosixEbadf, "pwrite on a read-only random device must fail with EBADF");
         Require(close_nid_postfix(random) == 0, "closing a random device failed");
     }
+}
+
+void CheckRandomDeviceUnwritableBuffer() {
+    constexpr std::size_t Page = 0x4000;
+    constexpr int Efault = static_cast<int>(0x8002000eu);
+    auto* const pages = static_cast<unsigned char*>(mmap_nid_postfix(nullptr, 2 * Page, 3, 0x1002, -1, 0));
+    Require(pages != reinterpret_cast<unsigned char*>(-1), "mapping two pages failed");
+    Require(mprotect_nid_postfix(pages + Page, Page, 0) == 0, "protecting the second page failed");
+    for (const char* device : {"/dev/urandom", "/dev/random"}) {
+        const int random = open_nid_postfix(device, 0, 0);
+        Require(random >= 0, "opening a random device failed");
+        for (unsigned char* const buffer : {pages + Page, pages + Page - 16}) {
+            KernelIovec vector{buffer, 32};
+            Require(read_nid_postfix(random, buffer, 32) == -1 && *__error_nid_postfix() == PosixEfault, "read of a random device into an unwritable buffer must fail with EFAULT");
+            Require(sceKernelRead(random, buffer, 32) == Efault, "sceKernelRead of a random device into an unwritable buffer must fail with EFAULT");
+            Require(pread_nid_postfix(random, buffer, 32, 0) == -1 && *__error_nid_postfix() == PosixEfault, "pread of a random device into an unwritable buffer must fail with EFAULT");
+            Require(sceKernelPread(random, buffer, 32, 0) == Efault, "sceKernelPread of a random device into an unwritable buffer must fail with EFAULT");
+            Require(readv_nid_postfix(random, &vector, 1) == -1 && *__error_nid_postfix() == PosixEfault, "readv of a random device into an unwritable buffer must fail with EFAULT");
+            Require(sceKernelPreadv(random, &vector, 1, 0) == Efault, "sceKernelPreadv of a random device into an unwritable buffer must fail with EFAULT");
+        }
+        std::memset(pages, 0, Page);
+        Require(read_nid_postfix(random, pages, Page) == static_cast<std::int64_t>(Page), "read of a random device up to the end of a mapping must succeed");
+        Require(std::any_of(pages + Page - 64, pages + Page, [](unsigned char value) { return value != 0; }), "read of a random device must fill the end of the buffer");
+        Require(close_nid_postfix(random) == 0, "closing a random device failed");
+    }
+    Require(munmap_nid_postfix(pages, 2 * Page) == 0, "unmapping the pages failed");
 }
 
 void AuditNegativeOffsetRejection(int descriptor) {
@@ -170,6 +208,34 @@ void AuditDescriptorValidation(const std::string& readOnlyPath, const std::strin
         "pread on closed socket must fail with EBADF (9)");
     Require(pwrite_nid_disambig1_nid_postfix(sock, "A", 1, 0) == -1 && *__error_nid_postfix() == PosixEbadf,
         "pwrite on closed socket must fail with EBADF (9)");
+
+    const int nullFd = open_nid_postfix("/dev/null", SCE_KERNEL_O_RDWR, 0);
+    Require(nullFd >= 0, "open /dev/null failed");
+    char nullBuffer[16]{};
+    Require(sceKernelPread(nullFd, nullBuffer, sizeof(nullBuffer), 0) == 0,
+        "sceKernelPread on /dev/null must return 0");
+    Require(sceKernelPwrite(nullFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
+        "sceKernelPwrite on /dev/null must return the length");
+    const int dupFd = dup_nid_postfix(nullFd);
+    Require(dupFd >= 0, "dup of /dev/null failed");
+    Require(sceKernelPread(dupFd, nullBuffer, sizeof(nullBuffer), 0) == 0,
+        "sceKernelPread on a duplicate of /dev/null must return 0");
+    Require(sceKernelPwrite(dupFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
+        "sceKernelPwrite on a duplicate of /dev/null must return the length");
+    Require(lseek_nid_postfix(dupFd, 0, GuestSeekData) == -1 && *__error_nid_postfix() == PosixEnotty,
+        "SEEK_DATA on a duplicate of /dev/null must fail with ENOTTY, as on the original descriptor");
+    const int targetFd = open_nid_postfix("/dev/null", SCE_KERNEL_O_RDWR, 0);
+    Require(targetFd >= 0, "open /dev/null for dup2 failed");
+    Require(dup2_nid_postfix(nullFd, targetFd) == targetFd, "dup2 of /dev/null failed");
+    Require(sceKernelPwrite(targetFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
+        "sceKernelPwrite on a dup2 target of /dev/null must return the length");
+    Require(lseek_nid_postfix(targetFd, 0, GuestSeekData) == -1 && *__error_nid_postfix() == PosixEnotty,
+        "SEEK_DATA on a dup2 target of /dev/null must fail with ENOTTY");
+    Require(close_nid_postfix(targetFd) == 0, "close dup2 target of /dev/null failed");
+    Require(close_nid_postfix(nullFd) == 0, "close /dev/null failed");
+    Require(sceKernelPwrite(dupFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
+        "sceKernelPwrite on a duplicate of /dev/null must return the length after the original closes");
+    Require(close_nid_postfix(dupFd) == 0, "close duplicate of /dev/null failed");
 }
 
 void AuditNullBufferValidation(int descriptor) {
@@ -270,10 +336,40 @@ void AuditDirectoryAndLimitBounds(const std::string& directoryPath, int regularF
         "pwrite oversized nbytes must fail with EINVAL (22)");
 }
 
+#ifdef _WIN32
+void AuditWritesPastHostFileLimit(int descriptor, const std::filesystem::path& file) {
+    const auto size = std::filesystem::file_size(file);
+    char byte = 'A';
+    KernelIovec vector{&byte, sizeof(byte)};
+    for (const auto offset : {std::int64_t{1} << 62, std::numeric_limits<std::int64_t>::max()}) {
+        Require(pwrite_nid_disambig1_nid_postfix(descriptor, &byte, 1, offset) == -1 && *__error_nid_postfix() == PosixEfbig,
+            "pwrite past the largest file size must fail with EFBIG (27)");
+        Require(sceKernelPwrite(descriptor, &byte, 1, offset) == SCE_KERNEL_ERROR_EFBIG,
+            "sceKernelPwrite past the largest file size must return SCE_KERNEL_ERROR_EFBIG");
+        Require(sceKernelPread(descriptor, &byte, 1, offset) == 0,
+            "sceKernelPread past the largest file size must return 0");
+        Require(sceKernelPreadv(descriptor, &vector, 1, offset) == 0,
+            "sceKernelPreadv past the largest file size must return 0");
+        Require(sceKernelPwritev(descriptor, &vector, 1, offset) == SCE_KERNEL_ERROR_EFBIG,
+            "sceKernelPwritev past the largest file size must return SCE_KERNEL_ERROR_EFBIG");
+    }
+    constexpr std::int64_t beyondFreeSpace = std::int64_t{1} << 43;
+    const auto attributes = GetFileAttributesW(file.c_str());
+    Require(attributes != INVALID_FILE_ATTRIBUTES, "GetFileAttributesW on the test file failed");
+    const bool allocatesGaps = (attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) == 0;
+    if (allocatesGaps && std::filesystem::space(file.parent_path()).free < static_cast<std::uintmax_t>(beyondFreeSpace)) {
+        Require(pwrite_nid_disambig1_nid_postfix(descriptor, &byte, 1, beyondFreeSpace) == -1 && *__error_nid_postfix() == PosixEnospc,
+            "pwrite that needs more than the free space must fail with ENOSPC (28)");
+    }
+    Require(std::filesystem::file_size(file) == size, "a failed positioned write must not change the file size");
+}
+#endif
+
 } // namespace
 
 int main() {
     CheckRandomDeviceNegativeOffset();
+    CheckRandomDeviceUnwritableBuffer();
     const auto root = std::filesystem::path("anyps5-pread-pwrite-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root), "create temporary test root failed");
@@ -308,6 +404,9 @@ int main() {
     AuditNullBufferValidation(fd);
     AuditOffsetIndependenceFromCursor(fd);
     AuditDirectoryAndLimitBounds(subDir.string(), fd);
+#ifdef _WIN32
+    AuditWritesPastHostFileLimit(fd, dataFile);
+#endif
 
     Require(close_nid_postfix(fd) == 0, "close dataFile failed");
 

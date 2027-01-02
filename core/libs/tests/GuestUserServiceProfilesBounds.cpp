@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 
 namespace {
 
@@ -14,6 +15,16 @@ void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 bool MemoryMatches(const char* buffer, std::size_t offset, std::size_t count, char expected) {
@@ -30,16 +41,15 @@ void TestUserIdRangeBounds() {
         const int userId = USER_SERVICE_INITIAL_USER_ID + i;
 
         int number = -1;
-        Require(sceUserServiceGetUserNumber(userId, &number) == USER_SERVICE_OK);
-        Require(number == i + 1);
+        Require(sceUserServiceGetUserNumber(userId, &number) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+        Require(number == -1);
 
         int color = -1;
         Require(sceUserServiceGetUserColor(userId, &color) == USER_SERVICE_OK);
         Require(color == i);
 
         char name[32]{};
-        Require(sceUserServiceGetUserName(userId, name, sizeof(name)) == USER_SERVICE_OK);
-        Require(std::strcmp(name, USER_SERVICE_USER_NAMES[i]) == 0);
+        Require(sceUserServiceGetUserName(userId, name, sizeof(name)) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         char homePath[64]{};
         Require(sceUserServiceGetHomeDirectory(userId, homePath, sizeof(homePath)) == USER_SERVICE_OK);
@@ -77,50 +87,50 @@ void TestInvalidUserIdRejection() {
 
     for (int invalidId : invalidUserIds) {
         int number = -1;
-        Require(sceUserServiceGetUserNumber(invalidId, &number) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(sceUserServiceGetUserNumber(invalidId, &number) == USER_SERVICE_ERROR_NOT_INITIALIZED);
         Require(number == -1);
-        Require(sceUserServiceGetUserNumber(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(sceUserServiceGetUserNumber(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         int color = -1;
-        Require(sceUserServiceGetUserColor(invalidId, &color) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, &color); }));
         Require(color == -1);
-        Require(sceUserServiceGetUserColor(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(Faults([&] { sceUserServiceGetUserColor(invalidId, nullptr); }));
 
         char name[32]{};
-        Require(sceUserServiceGetUserName(invalidId, name, sizeof(name)) == USER_SERVICE_ERROR_UNKNOWN_USER);
-        Require(sceUserServiceGetUserName(invalidId, nullptr, sizeof(name)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-        Require(sceUserServiceGetUserName(invalidId, nullptr, 0) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-        Require(sceUserServiceGetUserName(invalidId, name, 5) == USER_SERVICE_ERROR_UNKNOWN_USER);
+        Require(sceUserServiceGetUserName(invalidId, name, sizeof(name)) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+        Require(sceUserServiceGetUserName(invalidId, nullptr, sizeof(name)) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+        Require(sceUserServiceGetUserName(invalidId, nullptr, 0) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+        Require(sceUserServiceGetUserName(invalidId, name, 5) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         int32_t ktype = -1;
-        Require(sceUserServiceGetKeyboardType(invalidId, &ktype) == USER_SERVICE_ERROR_UNKNOWN_USER);
+        Require(sceUserServiceGetKeyboardType(invalidId, &ktype) == USER_SERVICE_ERROR_NOT_INITIALIZED);
         Require(ktype == -1);
-        Require(sceUserServiceGetKeyboardType(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(sceUserServiceGetKeyboardType(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         int32_t jpType = -1;
-        Require(sceUserServiceGetJapaneseInputType(invalidId, &jpType) == USER_SERVICE_ERROR_UNKNOWN_USER);
+        Require(sceUserServiceGetJapaneseInputType(invalidId, &jpType) == USER_SERVICE_ERROR_NOT_INITIALIZED);
         Require(jpType == -1);
-        Require(sceUserServiceGetJapaneseInputType(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(sceUserServiceGetJapaneseInputType(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         int32_t zhType = -1;
-        Require(sceUserServiceGetTraditionalChineseInputType(invalidId, &zhType) == USER_SERVICE_ERROR_UNKNOWN_USER);
+        Require(sceUserServiceGetTraditionalChineseInputType(invalidId, &zhType) == USER_SERVICE_ERROR_NOT_INITIALIZED);
         Require(zhType == -1);
-        Require(sceUserServiceGetTraditionalChineseInputType(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(sceUserServiceGetTraditionalChineseInputType(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         uint32_t ageLevel = 0x5A5A;
-        Require(sceUserServiceGetAgeLevel(invalidId, &ageLevel) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+        Require(sceUserServiceGetAgeLevel(invalidId, &ageLevel) == USER_SERVICE_ERROR_NOT_INITIALIZED);
         Require(ageLevel == 0x5A5A);
-        Require(sceUserServiceGetAgeLevel(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+        Require(sceUserServiceGetAgeLevel(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         int32_t privacy = 0x5A5A;
         Require(sceUserServiceGetPlatformPrivacyWs1(invalidId, &privacy) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
         Require(privacy == 0x5A5A);
-        Require(sceUserServiceGetPlatformPrivacyWs1(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+        Require(sceUserServiceGetPlatformPrivacyWs1(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
 
         uint64_t accountId = 0xDEADBEEF;
-        Require(sceUserServiceGetNpAccountId(invalidId, &accountId) == USER_SERVICE_ERROR_UNKNOWN_USER);
+        Require(sceUserServiceGetNpAccountId(invalidId, &accountId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
         Require(accountId == 0xDEADBEEF);
-        Require(sceUserServiceGetNpAccountId(invalidId, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
+        Require(sceUserServiceGetNpAccountId(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
         UserServiceGamePresets presets{};
         presets.difficulty = 0x5A;
@@ -139,14 +149,15 @@ void TestInvalidUserIdRejection() {
         };
         for (auto fn : a11yFunctions) {
             int32_t val = 0x5A5A;
-            Require(fn(invalidId, &val) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+            Require(fn(invalidId, &val) == USER_SERVICE_ERROR_NOT_INITIALIZED);
             Require(val == 0x5A5A);
-            Require(fn(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+            Require(fn(invalidId, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
         }
     }
 }
 
 void TestUserNameBufferOverflowGuards() {
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
     for (int i = 0; i < USER_SERVICE_MAX_USERS; ++i) {
         const int userId = USER_SERVICE_INITIAL_USER_ID + i;
         const char* expectedName = USER_SERVICE_USER_NAMES[i];
@@ -177,6 +188,7 @@ void TestUserNameBufferOverflowGuards() {
             Require(MemoryMatches(buffer, size, sizeof(buffer) - size, 'Z'));
         }
     }
+    Require(sceUserServiceTerminate() == USER_SERVICE_OK);
 }
 
 void TestEapHomePathGuestWrite() {
@@ -193,6 +205,11 @@ void TestLoginStateTransitions() {
 
     UserServiceLoginUserIdList uninitList{};
     Require(sceUserServiceGetLoginUserIdList(&uninitList) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+
+    uint64_t uninitAccountId = 0xDEAD;
+    Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, &uninitAccountId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(uninitAccountId == 0xDEAD);
+    Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
 
     UserServiceInitParam badParam{};
     badParam.priority = USER_SERVICE_THREAD_PRIORITY_MIN - 1;

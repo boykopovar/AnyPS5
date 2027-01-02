@@ -43,7 +43,7 @@ T ReadGuest(const T* source, const char* caller) {
     const bool ok = GuestCopyIn_nid_no_patch(&value, source, sizeof(T));
     errno = savedErrno;
     if (!ok)
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     return value;
 }
 
@@ -53,7 +53,7 @@ void WriteGuest(T* destination, const T& value, const char* caller) {
     const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
     errno = savedErrno;
     if (!ok)
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
@@ -61,21 +61,48 @@ void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
     const bool ok = GuestWritable_nid_no_patch(destination, bytes);
     errno = savedErrno;
     if (!ok)
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
 }
 
-void RequireReadable(const double* source, std::size_t count, const char* caller) {
-    std::array<double, 4096> probe;
-    const int savedErrno = errno;
-    bool ok = true;
-    for (std::size_t done = 0; ok && done < count;) {
-        const std::size_t chunk = std::min(count - done, probe.size());
-        ok = GuestCopyIn_nid_no_patch(probe.data(), source + done, chunk * sizeof(double));
-        done += chunk;
+bool DashReadFaults(const double* dashes, std::size_t count) {
+    std::array<double, 4096> chunk;
+    std::size_t start = 0;
+    std::size_t loaded = 0;
+    const auto read = [&](std::size_t index, double& value) {
+        if (index - start >= loaded) {
+            const int savedErrno = errno;
+            const std::size_t wanted = std::min(count - index, chunk.size());
+            start = index;
+            loaded = 0;
+            if (dashes && GuestCopyIn_nid_no_patch(chunk.data(), dashes + index, wanted * sizeof(double)))
+                loaded = wanted;
+            while (dashes && loaded < wanted && GuestCopyIn_nid_no_patch(&chunk[loaded], dashes + index + loaded, sizeof(double)))
+                ++loaded;
+            errno = savedErrno;
+            if (!loaded)
+                return false;
+        }
+        value = chunk[index - start];
+        return true;
+    };
+    double value = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!read(i, value))
+            return true;
+        if (value < 0)
+            return false;
+        if (value == 0 && i > 0 && i < count - 1) {
+            if (!read(++i, value))
+                return true;
+            if (value < 0)
+                return false;
+        }
     }
-    errno = savedErrno;
-    if (!ok)
-        NotImplemented_nid_no_patch(caller);
+    return false;
+}
+
+bool InError(CairoContext* context) {
+    return context && aps5_cairo_status(Backend(context)) != CAIRO_STATUS_SUCCESS;
 }
 
 template <typename Fn>
@@ -97,6 +124,8 @@ void WriteExtents(CairoContext* context, double* x1, double* y1, double* x2, dou
 
 template <typename Fn>
 void TransformCoordinates(CairoContext* context, double* x, double* y, Fn transform, const char* caller) {
+    if (InError(context))
+        return;
     if (x == y) {
         double value = ReadGuest(x, caller);
         RequireWritable(x, sizeof(value), caller);
@@ -130,6 +159,14 @@ void APS5_VABI cairo_destroy(CairoContext* context) {
     aps5_cairo_destroy(Backend(context));
 }
 
+CairoContext* CairoReference_nid_no_patch(CairoContext* context) {
+    return Guest(aps5_cairo_reference(Backend(context)));
+}
+
+void CairoDestroy_nid_no_patch(CairoContext* context) {
+    aps5_cairo_destroy(Backend(context));
+}
+
 void APS5_VABI cairo_save(CairoContext* context) {
     aps5_cairo_save(Backend(context));
 }
@@ -155,11 +192,15 @@ void APS5_VABI cairo_rotate(CairoContext* context, double radians) {
 }
 
 void APS5_VABI cairo_transform(CairoContext* context, const CairoMatrix* matrix) {
+    if (InError(context))
+        return;
     const cairo_matrix_t backend = std::bit_cast<cairo_matrix_t>(ReadGuest(matrix, __func__));
     aps5_cairo_transform(Backend(context), &backend);
 }
 
 void APS5_VABI cairo_set_matrix(CairoContext* context, const CairoMatrix* matrix) {
+    if (InError(context))
+        return;
     const cairo_matrix_t backend = std::bit_cast<cairo_matrix_t>(ReadGuest(matrix, __func__));
     aps5_cairo_set_matrix(Backend(context), &backend);
 }
@@ -240,15 +281,16 @@ double APS5_VABI cairo_get_miter_limit(CairoContext* context) {
 }
 
 void APS5_VABI cairo_set_dash(CairoContext* context, const double* dashes, int numDashes, double offset) {
-    if (numDashes > 0) {
-        if (!dashes)
-            NotImplemented_nid_no_patch(__func__);
-        RequireReadable(dashes, static_cast<std::size_t>(numDashes), __func__);
-    }
+    if (InError(context))
+        return;
+    if (numDashes > 0 && DashReadFaults(dashes, static_cast<std::size_t>(numDashes)))
+        GuestFault_nid_no_patch(__func__);
     aps5_cairo_set_dash(Backend(context), dashes, numDashes, offset);
 }
 
 void APS5_VABI cairo_get_dash(CairoContext* context, double* dashes, double* offset) {
+    if (InError(context))
+        return;
     const int count = aps5_cairo_get_dash_count(Backend(context));
     std::vector<double> hostDashes(dashes && count > 0 ? static_cast<std::size_t>(count) : 0);
     if (!hostDashes.empty())
@@ -265,7 +307,7 @@ void APS5_VABI cairo_get_dash(CairoContext* context, double* dashes, double* off
         const bool ok = GuestCopyOut_nid_no_patch(dashes, hostDashes.data(), hostDashes.size() * sizeof(double));
         errno = savedErrno;
         if (!ok)
-            NotImplemented_nid_no_patch(__func__);
+            GuestFault_nid_no_patch(__func__);
     }
     if (offset)
         WriteGuest(offset, hostOffset, __func__);
@@ -308,6 +350,16 @@ void APS5_VABI cairo_curve_to(CairoContext* context, double x1, double y1,
     aps5_cairo_curve_to(Backend(context), x1, y1, x2, y2, x3, y3);
 }
 
+void APS5_VABI cairo_arc(CairoContext* context, double xc, double yc, double radius,
+                         double angle1, double angle2) {
+    aps5_cairo_arc(Backend(context), xc, yc, radius, angle1, angle2);
+}
+
+void APS5_VABI cairo_arc_negative(CairoContext* context, double xc, double yc, double radius,
+                                  double angle1, double angle2) {
+    aps5_cairo_arc_negative(Backend(context), xc, yc, radius, angle1, angle2);
+}
+
 void APS5_VABI cairo_close_path(CairoContext* context) {
     aps5_cairo_close_path(Backend(context));
 }
@@ -339,6 +391,65 @@ void APS5_VABI cairo_append_path(CairoContext* context, const CairoPath* path) {
 }
 
 void APS5_VABI cairo_path_destroy(CairoPath* path) {
+    aps5_cairo_path_destroy(reinterpret_cast<cairo_path_t*>(path));
+}
+
+CairoContext* CairoCreatePathContext_nid_no_patch() {
+    cairo_surface_t* const surface = aps5_cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
+    cairo_t* const context = aps5_cairo_create(surface);
+    aps5_cairo_surface_destroy(surface);
+    return Guest(context);
+}
+
+void CairoDestroyPathContext_nid_no_patch(CairoContext* context) {
+    aps5_cairo_destroy(Backend(context));
+}
+
+void CairoResetPath_nid_no_patch(CairoContext* context) {
+    aps5_cairo_identity_matrix(Backend(context));
+    aps5_cairo_new_path(Backend(context));
+}
+
+void CairoAppendPathAndMatrix_nid_no_patch(CairoContext* context, CairoContext* source) {
+    cairo_matrix_t matrix;
+    aps5_cairo_get_matrix(Backend(source), &matrix);
+    aps5_cairo_set_matrix(Backend(context), &matrix);
+    cairo_path_t* const path = aps5_cairo_copy_path(Backend(source));
+    aps5_cairo_append_path(Backend(context), path);
+    aps5_cairo_path_destroy(path);
+}
+
+void CairoMoveTo_nid_no_patch(CairoContext* context, double x, double y) {
+    aps5_cairo_move_to(Backend(context), x, y);
+}
+
+void CairoLineTo_nid_no_patch(CairoContext* context, double x, double y) {
+    aps5_cairo_line_to(Backend(context), x, y);
+}
+
+void CairoCurveTo_nid_no_patch(CairoContext* context, double x1, double y1,
+                               double x2, double y2, double x3, double y3) {
+    aps5_cairo_curve_to(Backend(context), x1, y1, x2, y2, x3, y3);
+}
+
+void CairoClosePath_nid_no_patch(CairoContext* context) {
+    aps5_cairo_close_path(Backend(context));
+}
+
+bool CairoGetCurrentPoint_nid_no_patch(CairoContext* context, double& x, double& y) {
+    aps5_cairo_get_current_point(Backend(context), &x, &y);
+    return aps5_cairo_has_current_point(Backend(context));
+}
+
+void CairoGetPathExtents_nid_no_patch(CairoContext* context, double& x1, double& y1, double& x2, double& y2) {
+    aps5_cairo_path_extents(Backend(context), &x1, &y1, &x2, &y2);
+}
+
+CairoPath* CairoCopyPath_nid_no_patch(CairoContext* context) {
+    return reinterpret_cast<CairoPath*>(aps5_cairo_copy_path(Backend(context)));
+}
+
+void CairoDestroyPath_nid_no_patch(CairoPath* path) {
     aps5_cairo_path_destroy(reinterpret_cast<cairo_path_t*>(path));
 }
 
@@ -389,6 +500,11 @@ void APS5_VABI cairo_stroke_extents(CairoContext* context, double* x1, double* y
 int APS5_VABI cairo_in_stroke(CairoContext* context, double x, double y) {
     if (!context) return 0;
     return aps5_cairo_in_stroke(Backend(context), x, y);
+}
+
+int APS5_VABI cairo_in_fill(CairoContext* context, double x, double y) {
+    if (!context) GuestFault_nid_no_patch(__func__);
+    return aps5_cairo_in_fill(Backend(context), x, y);
 }
 
 void APS5_VABI cairo_clip(CairoContext* context) {

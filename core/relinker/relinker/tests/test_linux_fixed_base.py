@@ -1,4 +1,4 @@
-"""Check that the Linux executable is placed at 0x400000 by default or at the --linux-fixed-base address, with every address it holds rebased and p_paddr set to p_vaddr whatever the input held, that --lazy-binding keeps it position independent and warns, and that the largest image the relinker accepts ends below the guest arena."""
+"""Check that the Linux executable is placed at 0x400000 by default or at the --linux-fixed-base address, with every address it holds rebased and p_paddr set to p_vaddr whatever the input held, that --lazy-binding keeps it position independent and warns, that --linux-page-zero-alias maps one page of an image loaded at address 0 there, and that the largest image the relinker accepts ends below the guest arena."""
 
 from pathlib import Path
 import platform
@@ -117,8 +117,15 @@ def main():
         for before, after in zip(fixed_headers, high_headers):
             shift = 0 if before[0] in (PT_NULL, PT_GNU_STACK) else SHIFT
             assert after == (*before[:3], before[3] + shift, before[4] + shift, *before[5:]), (before, after)
+        assert all(header[3] != 0 for header in fixed_headers if header[0] == PT_LOAD), "page 0 was aliased without --linux-page-zero-alias"
         assert min(header[3] for header in fixed_headers if header[0] == PT_LOAD) == BASE, "image does not start at the base"
         assert min(header[3] for header in high_headers if header[0] == PT_LOAD) == HIGH_BASE, "image does not start at the base"
+
+        result, aliased_path = relink(relinker, work, "page-zero", fixture(), "--linux-page-zero-alias")
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        aliased_headers = headers(aliased_path.read_bytes())
+        assert [header for header in aliased_headers if header[0] == PT_LOAD and header[3] == 0] == [(PT_LOAD, 7, 0x4000, 0, 0, 0x1000, 0x1000, 0x4000)], "the page-zero alias is not the first page of the lowest segment"
+        assert min(header[3] for header in aliased_headers if header[0] == PT_LOAD and header[3] != 0) == BASE, "the page-zero alias moved the image off its base"
 
         fixed_dynamic = dynamic_tags(fixed)
         high_dynamic = dynamic_tags(high)
@@ -198,7 +205,7 @@ def main():
             ("unaligned", fixture(alignment=0x20000), 0x410000, "is not a multiple of the PT_LOAD alignment 0x20000"),
             ("beyond-user-space", fixture(memory_size=0x100000), 0x7FFFFFFF0000, "outside the Linux user address space"),
             ("unsupported-type", fixture(relocation_type=11), BASE, "Unsupported relocation type 0xb"),
-            ("negative-target", fixture(addend=-16), BASE, "Relocation target -16 lies below the image at a fixed Linux base"),
+            ("negative-target", fixture(addend=-16), BASE, "Relative relocation addend is outside the ELF image"),
         ):
             result, output = relink(relinker, work, name, image, "--linux-fixed-base", hex(base))
             assert result.returncode == 2 and error in result.stderr and not output.exists(), (name, result.returncode, result.stdout, result.stderr)

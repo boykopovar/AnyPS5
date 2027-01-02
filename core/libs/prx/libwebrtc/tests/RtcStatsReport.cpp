@@ -2,8 +2,10 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -104,6 +106,67 @@ struct ReadOnlyPage {
     }
 };
 
+template<typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    explicit MappedObject(const T& value) : MappedObject() {
+        *get() = value;
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 struct FakeStats {
     const void* const* vtable;
     char name;
@@ -200,16 +263,14 @@ Tree NewBalancedReport(std::int32_t references, bool withSpecialNodes) {
     return tree;
 }
 
-WebRtcStatsReportConstIterator Begin(const WebRtcStatsReport* report) {
-    WebRtcStatsReportConstIterator iterator{};
+void BeginInto(WebRtcStatsReportConstIterator& iterator, const WebRtcStatsReport* report) {
+    iterator = WebRtcStatsReportConstIterator{};
     Require(_ZNK6webrtc14RTCStatsReport5beginEv_nid_postfix(&iterator, report) == &iterator);
-    return iterator;
 }
 
-WebRtcStatsReportConstIterator End(const WebRtcStatsReport* report) {
-    WebRtcStatsReportConstIterator iterator{};
+void EndInto(WebRtcStatsReportConstIterator& iterator, const WebRtcStatsReport* report) {
+    iterator = WebRtcStatsReportConstIterator{};
     Require(_ZNK6webrtc14RTCStatsReport3endEv_nid_postfix(&iterator, report) == &iterator);
-    return iterator;
 }
 
 bool Differ(const WebRtcStatsReportConstIterator& first, const WebRtcStatsReportConstIterator& second) {
@@ -222,8 +283,12 @@ void Destroy(WebRtcStatsReportConstIterator& iterator) {
 
 void TestEmptyReport() {
     WebRtcStatsReport* report = NewReport(1);
-    WebRtcStatsReportConstIterator begin = Begin(report);
-    WebRtcStatsReportConstIterator end = End(report);
+    MappedObject<WebRtcStatsReportConstIterator> beginObj;
+    MappedObject<WebRtcStatsReportConstIterator> endObj;
+    auto& begin = beginObj.ref();
+    auto& end = endObj.ref();
+    BeginInto(begin, report);
+    EndInto(end, report);
     Require(report->referenceCount == 3);
     Require(begin.report == report && end.report == report);
     Require(begin.node == EndNode(report) && end.node == EndNode(report));
@@ -232,7 +297,9 @@ void TestEmptyReport() {
     Require(report->referenceCount == 2);
     Destroy(end);
     Require(report->referenceCount == 1 && live.count(report) == 1);
-    WebRtcStatsReportConstIterator last = Begin(report);
+    MappedObject<WebRtcStatsReportConstIterator> lastObj;
+    auto& last = lastObj.ref();
+    BeginInto(last, report);
     report->referenceCount = 1;
     Destroy(last);
     Require(live.empty());
@@ -240,8 +307,12 @@ void TestEmptyReport() {
 
 void TestIteration() {
     Tree tree = NewBalancedReport(1, false);
-    WebRtcStatsReportConstIterator iterator = Begin(tree.report);
-    WebRtcStatsReportConstIterator end = End(tree.report);
+    MappedObject<WebRtcStatsReportConstIterator> iteratorObj;
+    MappedObject<WebRtcStatsReportConstIterator> endObj;
+    auto& iterator = iteratorObj.ref();
+    auto& end = endObj.ref();
+    BeginInto(iterator, tree.report);
+    EndInto(end, tree.report);
     Require(tree.report->referenceCount == 3);
     Require(iterator.node == tree.nodes[0] && end.node == EndNode(tree.report));
     std::string visited;
@@ -266,7 +337,8 @@ void TestIteration() {
     Require(ThrowsInvalid([&] { _ZNK6webrtc14RTCStatsReport13ConstIteratorptEv_nid_postfix(&end); }));
     Require(iterator.node == end.node);
 
-    WebRtcStatsReportConstIterator moved{nullptr, tree.nodes[6]};
+    MappedObject<WebRtcStatsReportConstIterator> movedObj(WebRtcStatsReportConstIterator{nullptr, tree.nodes[6]});
+    auto& moved = movedObj.ref();
     Require(Differ(moved, iterator));
     Require(_ZN6webrtc14RTCStatsReport13ConstIteratorppEv_nid_postfix(&moved) == &moved);
     Require(moved.node == EndNode(tree.report) && !Differ(moved, end));
@@ -276,7 +348,9 @@ void TestIteration() {
     Destroy(iterator);
     Destroy(end);
     Require(tree.report->referenceCount == 1 && destroyed.empty());
-    WebRtcStatsReportConstIterator last = Begin(tree.report);
+    MappedObject<WebRtcStatsReportConstIterator> lastObj;
+    auto& last = lastObj.ref();
+    BeginInto(last, tree.report);
     tree.report->referenceCount = 1;
     Destroy(last);
     Require(destroyed == "acbegfd");
@@ -294,8 +368,12 @@ void TestChains() {
     report->stats.root = nodes[3];
     report->stats.beginNode = nodes[0];
     report->stats.size = nodes.size();
-    WebRtcStatsReportConstIterator iterator = Begin(report);
-    WebRtcStatsReportConstIterator end = End(report);
+    MappedObject<WebRtcStatsReportConstIterator> iteratorObj;
+    MappedObject<WebRtcStatsReportConstIterator> endObj;
+    auto& iterator = iteratorObj.ref();
+    auto& end = endObj.ref();
+    BeginInto(iterator, report);
+    EndInto(end, report);
     std::string visited;
     while (Differ(iterator, end)) {
         visited.push_back(static_cast<const FakeStats*>(_ZNK6webrtc14RTCStatsReport13ConstIteratordeEv_nid_postfix(&iterator))->name);
@@ -315,7 +393,9 @@ void TestLastReference() {
     Require(tree.nodes[2]->id.capacity > WebRtcGuestStringInlineCapacity);
     Require(tree.nodes[4]->id.capacity + 1 >= GuestStringStorage::LargeAllocation);
     Require(tree.nodes[5]->stats == nullptr);
-    WebRtcStatsReportConstIterator iterator = Begin(tree.report);
+    MappedObject<WebRtcStatsReportConstIterator> iteratorObj;
+    auto& iterator = iteratorObj.ref();
+    BeginInto(iterator, tree.report);
     Require(tree.report->referenceCount == 1);
     Destroy(iterator);
     Require(destroyed == "acbegd");
@@ -325,15 +405,24 @@ void TestLastReference() {
 
 void TestInvalid() {
     Tree tree = NewBalancedReport(0, false);
-    WebRtcStatsReportConstIterator iterator{};
+    MappedObject<WebRtcStatsReportConstIterator> iteratorObj;
+    auto& iterator = iteratorObj.ref();
     const ReadOnlyPage readOnly;
     Require(ThrowsInvalid([&] { _ZNK6webrtc14RTCStatsReport5beginEv_nid_postfix(nullptr, tree.report); }));
     Require(ThrowsInvalid([&] { _ZNK6webrtc14RTCStatsReport5beginEv_nid_postfix(&iterator, nullptr); }));
     Require(ThrowsInvalid([&] { _ZNK6webrtc14RTCStatsReport3endEv_nid_postfix(nullptr, tree.report); }));
     Require(ThrowsInvalid([&] { _ZNK6webrtc14RTCStatsReport3endEv_nid_postfix(&iterator, nullptr); }));
-    Require(ThrowsInvalid([&] {
-        _ZNK6webrtc14RTCStatsReport5beginEv_nid_postfix(static_cast<WebRtcStatsReportConstIterator*>(readOnly.address), tree.report);
-    }));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+        g_expectedHostWriteSize = sizeof(WebRtcStatsReportConstIterator);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        Require(ThrowsInvalid([&] {
+            _ZNK6webrtc14RTCStatsReport5beginEv_nid_postfix(static_cast<WebRtcStatsReportConstIterator*>(readOnly.address), tree.report);
+        }));
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+    }
     Require(ThrowsInvalid([&] {
         _ZNK6webrtc14RTCStatsReport3endEv_nid_postfix(&iterator, static_cast<const WebRtcStatsReport*>(readOnly.address));
     }));
@@ -346,7 +435,7 @@ void TestInvalid() {
     Require(ThrowsInvalid([&] { _ZN6webrtc14RTCStatsReport13ConstIteratorD1Ev_nid_postfix(nullptr); }));
     Destroy(iterator);
 
-    iterator = Begin(tree.report);
+    BeginInto(iterator, tree.report);
     Require(tree.report->referenceCount == 1);
     tree.report->stats.size = 6;
     Require(ThrowsInvalid([&] { Destroy(iterator); }));

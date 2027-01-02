@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,22 +14,29 @@ BODY = (
 
 
 class BodyBomTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.template = Path(directory.name)
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-c", "user.name=Conventions Test", "-c", "user.email=test@example.com",
+                 "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", *args],
+                cwd=cls.template, capture_output=True, text=True, check=True,
+            )
+
+        git("init", "-q")
+        (cls.template / "README.md").write_text("# Example\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "docs: add readme")
+
     def run_checker(self, body, arguments=None, event=None):
         checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-
-            def git(*args):
-                return subprocess.run(
-                    ["git", "-c", "user.name=Conventions Test", "-c", "user.email=test@example.com",
-                     "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
-                )
-
-            git("init", "-q")
-            (root / "README.md").write_text("# Example\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "docs: add readme")
+            shutil.copytree(self.template, root, dirs_exist_ok=True)
             (root / "body.md").write_bytes(body)
             if event is not None:
                 (root / "event.json").write_bytes(event)
@@ -90,8 +98,27 @@ class BodyBomTests(unittest.TestCase):
         self.assertUsageError(result, "--event")
         self.assertNotIn("not a JSON object", result.stderr)
 
+    def test_event_pull_request_without_a_title_or_body_is_a_usage_error(self):
+        for pull_request in ({"body": BODY}, {"title": "fix: x"}, {"title": None, "body": BODY}, {"title": "fix: x", "body": 1}, "fix: x", [1], None, {}, "", []):
+            with self.subTest(pull_request=pull_request):
+                event = json.dumps({"pull_request": pull_request}).encode("utf-8")
+                result = self.run_checker(b"", ["--event", "event.json"], event)
+                self.assertUsageError(result, "--event")
+
+    def test_event_pull_request_with_a_null_body_is_checked(self):
+        event = json.dumps({"pull_request": {"title": "fix: x", "body": None}}).encode("utf-8")
+        result = self.run_checker(b"", ["--event", "event.json"], event)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[pr-template]", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_event_pull_request_body_is_checked(self):
         event = json.dumps({"pull_request": {"title": "fix: x", "body": BODY}}).encode("utf-8")
+        result = self.run_checker(b"", ["--event", "event.json"], event)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_event_pull_request_body_with_a_bom_keeps_its_first_section(self):
+        event = json.dumps({"pull_request": {"title": "fix: x", "body": "\ufeff" + BODY}}).encode("utf-8")
         result = self.run_checker(b"", ["--event", "event.json"], event)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

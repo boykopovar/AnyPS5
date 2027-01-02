@@ -1,13 +1,20 @@
 #include "prx/libSceNKWebKitRequirements/include/Sqlite.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <sqlite3.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <new>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -34,7 +41,7 @@ int ForwardVfs(sqlite3_vfs* vfs, TArgs... arguments) {
 int GuestFullPathname(sqlite3_vfs* vfs, const char* name, int size, char* result) {
     auto* native = NativeVfs(vfs);
     try {
-        const auto host = ResolvePath_nid_no_patch(name).u8string();
+        const auto host = ResolveArchivedPath_nid_no_patch(name).u8string();
         return native->xFullPathname(native, reinterpret_cast<const char*>(host.c_str()), size, result);
     } catch (const std::bad_alloc&) {
         return SQLITE_NOMEM;
@@ -43,10 +50,74 @@ int GuestFullPathname(sqlite3_vfs* vfs, const char* name, int size, char* result
     }
 }
 
+struct ArchiveFile : sqlite3_file {
+    AppArchiveNode node;
+};
+
+int ArchiveRead(sqlite3_file* file, void* buffer, int amount, sqlite3_int64 offset) {
+    const auto& node = static_cast<ArchiveFile*>(file)->node;
+    try {
+        const auto read = AppArchiveRead_nid_no_patch(node.Handle, offset, buffer, amount);
+        if (read == static_cast<std::uint64_t>(amount)) return SQLITE_OK;
+        std::memset(static_cast<char*>(buffer) + read, 0, amount - read);
+        return SQLITE_IOERR_SHORT_READ;
+    } catch (const std::bad_alloc&) {
+        return SQLITE_IOERR_NOMEM;
+    } catch (...) {
+        return SQLITE_IOERR_READ;
+    }
+}
+
+const sqlite3_io_methods ArchiveMethods{
+    1,
+    [](sqlite3_file* file) { file->pMethods = nullptr; return SQLITE_OK; },
+    ArchiveRead,
+    [](sqlite3_file*, const void*, int, sqlite3_int64) { return SQLITE_READONLY; },
+    [](sqlite3_file*, sqlite3_int64) { return SQLITE_READONLY; },
+    [](sqlite3_file*, int) { return SQLITE_OK; },
+    [](sqlite3_file* file, sqlite3_int64* size) {
+        *size = static_cast<sqlite3_int64>(static_cast<ArchiveFile*>(file)->node.Size);
+        return SQLITE_OK;
+    },
+    [](sqlite3_file*, int) { return SQLITE_OK; },
+    [](sqlite3_file*, int) { return SQLITE_OK; },
+    [](sqlite3_file*, int* reserved) { *reserved = 0; return SQLITE_OK; },
+    [](sqlite3_file*, int, void*) { return SQLITE_NOTFOUND; },
+    [](sqlite3_file*) { return 0; },
+    [](sqlite3_file*) { return SQLITE_IOCAP_IMMUTABLE; },
+};
+
+bool PendingSidecar(std::filesystem::path sidecar, const char* suffix) {
+    sidecar += suffix;
+    AppArchiveNode node{};
+    if (AppArchiveOnly_nid_no_patch(sidecar)) return AppArchiveLookup_nid_no_patch(sidecar, &node) && node.Size != 0;
+    std::error_code error;
+    const auto size = std::filesystem::file_size(sidecar, error);
+    return !error && size != 0;
+}
+
 int GuestFileOpen(sqlite3_vfs* vfs, sqlite3_filename name, sqlite3_file* file, int flags, int* outFlags) {
     auto* native = NativeVfs(vfs);
     int openedFlags = 0;
     int* actualFlags = outFlags ? outFlags : &openedFlags;
+    if (name && (flags & SQLITE_OPEN_MAIN_DB)) {
+        try {
+            const std::filesystem::path host(std::u8string(name, name + std::strlen(name)));
+            if (AppArchiveOnly_nid_no_patch(host)) {
+                AppArchiveNode node{};
+                if (!AppArchiveLookup_nid_no_patch(host, &node) || node.Directory ||
+                    node.Size > std::numeric_limits<sqlite3_int64>::max()) return SQLITE_CANTOPEN;
+                if (PendingSidecar(host, "-wal") || PendingSidecar(host, "-journal")) return SQLITE_CANTOPEN;
+                new (file) ArchiveFile{{&ArchiveMethods}, node};
+                *actualFlags = (flags & ~(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)) | SQLITE_OPEN_READONLY;
+                return SQLITE_OK;
+            }
+        } catch (const std::bad_alloc&) {
+            return SQLITE_NOMEM;
+        } catch (...) {
+            return SQLITE_CANTOPEN;
+        }
+    }
     const int result = native->xOpen(native, name, file, flags, actualFlags);
     if (result != SQLITE_OK || !name || !(flags & SQLITE_OPEN_MAIN_DB) || !(*actualFlags & SQLITE_OPEN_READWRITE)) {
         return result;
@@ -75,7 +146,7 @@ int RegisterGuestVfs() {
     if (!native) return SQLITE_CANTOPEN;
     static sqlite3_vfs guest{};
     guest.iVersion = native->iVersion >= 2 && native->xCurrentTimeInt64 ? 2 : 1;
-    guest.szOsFile = native->szOsFile;
+    guest.szOsFile = std::max(native->szOsFile, static_cast<int>(sizeof(ArchiveFile)));
     guest.mxPathname = native->mxPathname;
     guest.zName = native->zName;
     guest.pAppData = native;
@@ -246,12 +317,112 @@ sqlite3_destructor_type HostDestructor(NKWebKit::GuestSqliteDestructor destructo
 
 #endif
 
+constexpr std::size_t kHostPageSize = 4096;
+
+void RequireGuestBytes(const void* source, std::size_t bytes, const char* caller) {
+    if (bytes == 0) return;
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (address > std::numeric_limits<std::uintptr_t>::max() - (bytes - 1)) {
+        errno = savedErrno;
+        GuestFault_nid_no_patch(caller);
+    }
+    std::array<char, kHostPageSize> chunk{};
+    std::size_t offset = 0;
+    while (offset < bytes) {
+        const auto current = address + offset;
+        const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(current & (kHostPageSize - 1));
+        const std::size_t count = std::min(pageRemain, bytes - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), count)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        offset += count;
+    }
+    errno = savedErrno;
+}
+
+void RequireGuestCString(const char* source, const char* caller) {
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    std::array<char, kHostPageSize> chunk{};
+    std::size_t offset = 0;
+    for (;;) {
+        if (address > std::numeric_limits<std::uintptr_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        const auto current = address + offset;
+        const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(current & (kHostPageSize - 1));
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), pageRemain)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        if (std::memchr(chunk.data(), '\0', pageRemain) != nullptr) {
+            errno = savedErrno;
+            return;
+        }
+        if (pageRemain > std::numeric_limits<std::size_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        offset += pageRemain;
+    }
+}
+
+void RequireGuestUtf16String(const void* source, const char* caller) {
+    const int savedErrno = errno;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    std::array<char, kHostPageSize> chunk{};
+    std::size_t offset = 0;
+    unsigned char pending = 0;
+    bool havePending = false;
+    for (;;) {
+        if (address > std::numeric_limits<std::uintptr_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        const auto current = address + offset;
+        const std::size_t pageRemain = kHostPageSize - static_cast<std::size_t>(current & (kHostPageSize - 1));
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), pageRemain)) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        std::size_t index = 0;
+        if (havePending) {
+            if (pending == 0 && static_cast<unsigned char>(chunk[0]) == 0) {
+                errno = savedErrno;
+                return;
+            }
+            havePending = false;
+            index = 1;
+        }
+        while (index + 1 < pageRemain) {
+            if (chunk[index] == 0 && chunk[index + 1] == 0) {
+                errno = savedErrno;
+                return;
+            }
+            index += 2;
+        }
+        if (index < pageRemain) {
+            pending = static_cast<unsigned char>(chunk[index]);
+            havePending = true;
+        }
+        if (pageRemain > std::numeric_limits<std::size_t>::max() - offset) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        offset += pageRemain;
+    }
+}
+
 }
 
 extern "C" {
 
 int APS5_VABI sqlite3_bind_blob_nid_postfix(sqlite3_stmt* statement, int index, const void* data, int size,
     NKWebKit::GuestSqliteDestructor destructor) {
+    if (data && size > 0) RequireGuestBytes(data, static_cast<std::size_t>(size), __func__);
     return sqlite3_bind_blob(statement, index, data, size, HostDestructor(destructor));
 }
 
@@ -277,11 +448,19 @@ int APS5_VABI sqlite3_bind_parameter_count_nid_postfix(sqlite3_stmt* statement) 
 
 int APS5_VABI sqlite3_bind_text_nid_postfix(sqlite3_stmt* statement, int index, const char* text, int size,
     NKWebKit::GuestSqliteDestructor destructor) {
+    if (text) {
+        if (size < 0) RequireGuestCString(text, __func__);
+        else RequireGuestBytes(text, static_cast<std::size_t>(size), __func__);
+    }
     return sqlite3_bind_text(statement, index, text, size, HostDestructor(destructor));
 }
 
 int APS5_VABI sqlite3_bind_text16_nid_postfix(sqlite3_stmt* statement, int index, const void* text, int size,
     NKWebKit::GuestSqliteDestructor destructor) {
+    if (text) {
+        if (size < 0) RequireGuestUtf16String(text, __func__);
+        else RequireGuestBytes(text, static_cast<std::size_t>(size & ~1), __func__);
+    }
     return sqlite3_bind_text16(statement, index, text, size, HostDestructor(destructor));
 }
 
@@ -447,7 +626,11 @@ int APS5_VABI sqlite3_open_v2_nid_postfix(const char* filename, sqlite3** db, in
     if (!db) return SQLITE_MISUSE;
     sqlite3* localDb = nullptr;
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(db, sizeof(localDb));
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(db, sizeof(localDb));
+        writable = write.Open() && GuestWritable_nid_no_patch(db, sizeof(localDb));
+    }
     errno = savedErrno;
     if (!writable) return SQLITE_MISUSE;
     const int ready = InitializeGuestVfs();

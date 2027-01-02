@@ -7,12 +7,14 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #else
 #include <sched.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
@@ -21,7 +23,6 @@
 #endif
 #if defined(__linux__) && defined(__x86_64__)
 #include <asm/prctl.h>
-#include <sys/syscall.h>
 #endif
 
 #ifdef _WIN32
@@ -32,6 +33,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libc/include/HostExecutable.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
@@ -43,8 +45,11 @@
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include <algorithm>
 #include <array>
+#include <cstdarg>
+#include <vector>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -52,6 +57,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -82,9 +88,15 @@ constexpr int errnoNoExec = 8;
 constexpr int errnoNoEnt = 2;
 constexpr int errnoAccess = 13;
 constexpr int errnoBadFile = 9;
+constexpr int errnoNotDir = 20;
 constexpr int freebsdGroupsMax = 1023;
 std::mutex supplementaryGroupsMutex;
 std::vector<std::uint32_t> supplementaryGroups{0};
+constexpr int cpumodeForGameMode0 = 1;
+constexpr int cpumodeForGameMode1 = 5;
+std::atomic<int> gameCpumode{1};
+std::mutex processPropertiesMutex;
+std::map<std::array<char, 32>, std::array<std::int64_t, 4>> processProperties;
 constexpr unsigned freebsdWaitOptions = 0x8000003Fu;
 constexpr std::size_t ExecArgumentBytesLimit = 262144;
 constexpr std::string_view ExecDefaultSearchPath = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
@@ -281,6 +293,7 @@ constexpr std::int64_t guestRlimitInfinity = std::numeric_limits<std::int64_t>::
 constexpr std::int64_t guestStackLimit = 0x200000;
 constexpr std::int64_t guestProcessLimit = 1604;
 constexpr std::int64_t guestProcessLimitPerUser = 1443;
+constexpr std::int64_t guestOpenFileLimitPerProcess = 12555;
 
 #ifdef _WIN32
 std::int64_t hostMemoryLimit() {
@@ -323,11 +336,31 @@ bool ExecProgramFound(std::string_view name, bool search, int& error, std::strin
         std::filesystem::path native;
         std::error_code probe;
         const int resolved = ResolvePathError_nid_no_patch(candidate.c_str(), native);
-        if (resolved != 0 || !std::filesystem::exists(native, probe)) {
-            error = resolved == 0 ? NotFoundError_nid_no_patch(native) : resolved;
+        if (resolved != 0) {
+            error = resolved;
             return false;
         }
-        if (!std::filesystem::is_regular_file(native, probe) || !ExecutePermission_nid_no_patch(native)) {
+        const bool trailingSlash = !native.has_filename() && native.has_relative_path();
+        while (!native.has_filename() && native.has_relative_path()) native = native.parent_path();
+        const auto verbatim = NativeVerbatimPath_nid_no_patch(native, probe);
+        if (probe) {
+            error = FilesystemError(probe);
+            return false;
+        }
+        const auto status = std::filesystem::status(verbatim, probe);
+        if (status.type() == std::filesystem::file_type::not_found) {
+            error = NotFoundError_nid_no_patch(verbatim);
+            return false;
+        }
+        if (probe) {
+            error = FilesystemError(probe);
+            return false;
+        }
+        if (trailingSlash && !std::filesystem::is_directory(status)) {
+            error = errnoNotDir;
+            return false;
+        }
+        if (!std::filesystem::is_regular_file(status) || !ExecutePermission_nid_no_patch(verbatim)) {
             error = errnoAccess;
             return false;
         }
@@ -348,9 +381,13 @@ bool ExecProgramFound(std::string_view name, bool search, int& error, std::strin
         found = candidate;
         std::filesystem::path native;
         std::error_code probe;
-        if (ResolvePathError_nid_no_patch(candidate.c_str(), native) == 0 && std::filesystem::exists(native, probe)) {
-            if (std::filesystem::is_regular_file(native, probe) && ExecutePermission_nid_no_patch(native)) return true;
-            inaccessible = true;
+        if (ResolvePathError_nid_no_patch(candidate.c_str(), native) == 0) {
+            while (!native.has_filename() && native.has_relative_path()) native = native.parent_path();
+            const auto verbatim = NativeVerbatimPath_nid_no_patch(native, probe);
+            if (!probe && std::filesystem::exists(verbatim, probe)) {
+                if (std::filesystem::is_regular_file(verbatim, probe) && ExecutePermission_nid_no_patch(verbatim)) return true;
+                inaccessible = true;
+            }
         }
         if (separator == std::string_view::npos) {
             error = inaccessible ? errnoAccess : errnoNoEnt;
@@ -373,17 +410,25 @@ std::filesystem::path ExecConvertedTarget(const std::string& guest) {
     return target;
 }
 
-std::size_t ExecEntriesBytes(char* const* entries) {
-    std::size_t bytes = 0;
-    for (std::size_t index = 0; entries[index] != nullptr; ++index)
-        bytes += std::strlen(entries[index]) + 1;
-    return bytes;
+int ExecCopyEntries(char* const* entries, std::size_t& available, std::vector<std::string>& values) {
+    constexpr int stringTooLong = 63;
+    for (auto address = reinterpret_cast<std::uintptr_t>(entries);; address += sizeof(char*)) {
+        const char* entry = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&entry, reinterpret_cast<const void*>(address), sizeof(entry))) return errnoBadAddress;
+        if (entry == nullptr) return 0;
+        std::string value;
+        const int failure = CopyGuestString_nid_no_patch(entry, available, value);
+        if (failure != 0) return failure == stringTooLong ? errnoTooBig : failure;
+        available -= value.size() + 1;
+        values.push_back(std::move(value));
+    }
 }
 
-std::vector<std::string> ExecArgumentVector(char* const* arguments) {
-    std::vector<std::string> values;
-    for (std::size_t index = 0; arguments[index] != nullptr; ++index) values.emplace_back(arguments[index]);
-    return values;
+std::vector<char*> ExecPointers(std::vector<std::string>& values) {
+    std::vector<char*> pointers;
+    for (auto& value : values) pointers.push_back(value.data());
+    pointers.push_back(nullptr);
+    return pointers;
 }
 
 #ifdef _WIN32
@@ -501,9 +546,10 @@ bool ExecWindowsImage(const std::filesystem::path& target) {
         block.push_back(0);
     }
     block.push_back(0);
+    const auto directory = HostExecutable::LaunchDirectory("exec");
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(target.c_str(), command.data(), nullptr, nullptr, TRUE,
-                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), nullptr,
+                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, block.data(), directory.c_str(),
                         &startup.StartupInfo, &process))
         throw std::system_error(GetLastError(), std::system_category(), "exec: creating the converted executable");
     const std::unique_ptr<void, void (*)(HANDLE)> child(process.hProcess, ExecCloseHandle);
@@ -558,10 +604,34 @@ int APS5_VABI getpid_nid_postfix(void) {
     return static_cast<int>(pid);
 }
 
-int APS5_VABI sceKernelGetProcessAbiType(int pid) {
+namespace {
+std::optional<int> GuestProcessAbiType(int pid) {
     if (pid == -1 || pid == getpid_nid_postfix()) return 1;
     if (pid == 0) return 0;
-    throw std::runtime_error("sceKernelGetProcessAbiType: unsupported process id " + std::to_string(pid));
+    if (pid > 0 && pid == getppid_nid_postfix()) return 1;
+    switch (pid) {
+        case 1:
+        case 50:
+            return 1;
+        case 2:
+        case 3:
+        case 4:
+        case 5:
+        case 10:
+            return 0;
+        default:
+            return std::nullopt;
+    }
+}
+}
+
+int APS5_VABI sceKernelGetProcessAbiType(int pid) {
+    const auto type = GuestProcessAbiType(pid);
+    if (!type) {
+        *__error_nid_postfix() = errnoNoSuchProcess;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
+    return *type;
 }
 
 int APS5_VABI getsid_nid_postfix(int pid) {
@@ -616,25 +686,35 @@ int APS5_VABI getppid_nid_postfix(void) {
 }
 
 int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
-    const bool own = pid == getpid_nid_postfix();
-    if (!own && pid != 0) NotImplemented_nid_no_patch("sceKernelGetAppInfo: a pid other than the caller's and 0");
-    if (info == nullptr) return 0;
+    const int savedErrno = errno;
+    const int self = getpid_nid_postfix();
+    const bool own = pid == self;
+    if (pid < 0 || !GuestProcessAbiType(pid)) {
+        *__error_nid_postfix() = errnoNoSuchProcess;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
+    if (info == nullptr) {
+        errno = savedErrno;
+        return 0;
+    }
     constexpr std::size_t StructureBytes = 0x58;
     constexpr std::size_t TitleIdOffset = 0x10;
     constexpr std::size_t TitleIdBytes = 10;
+    constexpr std::size_t Attribute3Offset = 0x4c;
     constexpr std::size_t MarkerOffset = 0x50;
     std::uint8_t record[StructureBytes]{};
-    if (own) {
+    if (own && HasAppMetadata_nid_no_patch()) {
         const auto titleId = GetAppTitleId_nid_postfix();
         char field[TitleIdBytes] = {};
         std::strncpy(field, titleId.value, sizeof(field) - 1);
         const std::uint32_t appId = 1;
         std::memcpy(record, &appId, sizeof(appId));
         std::memcpy(record + TitleIdOffset, field, TitleIdBytes);
+        const std::uint32_t attribute3 = GetAppAttribute3_nid_no_patch();
+        std::memcpy(record + Attribute3Offset, &attribute3, sizeof(attribute3));
     }
     const std::uint32_t marker = 0xffffffffu;
     std::memcpy(record + MarkerOffset, &marker, sizeof(marker));
-    const int savedErrno = errno;
     const bool written = WriteGuest(info, record, sizeof(record));
     errno = savedErrno;
     if (!written) return SCE_KERNEL_ERROR_EFAULT;
@@ -704,7 +784,11 @@ static GuestResourceUsage ResourceUsage(const struct rusage& native) {
     result.ru_utime.tv_usec = static_cast<std::int64_t>(native.ru_utime.tv_usec);
     result.ru_stime.tv_sec = static_cast<std::int64_t>(native.ru_stime.tv_sec);
     result.ru_stime.tv_usec = static_cast<std::int64_t>(native.ru_stime.tv_usec);
+#ifdef __APPLE__
+    result.ru_maxrss = static_cast<std::int64_t>(native.ru_maxrss) / 1024;
+#else
     result.ru_maxrss = static_cast<std::int64_t>(native.ru_maxrss);
+#endif
     result.ru_ixrss = static_cast<std::int64_t>(native.ru_ixrss);
     result.ru_idrss = static_cast<std::int64_t>(native.ru_idrss);
     result.ru_isrss = static_cast<std::int64_t>(native.ru_isrss);
@@ -760,13 +844,51 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
     if ((static_cast<unsigned>(options) & 4u) != 0) hostOptions |= static_cast<unsigned>(WCONTINUED);
     int encoded = 0;
     struct rusage native{};
-    const int result = ::wait4(pid, &encoded, static_cast<int>(hostOptions), usage == nullptr ? nullptr : &native);
+    bool continued = false;
+    int result;
+    if ((static_cast<unsigned>(options) & 8u) != 0) {
+        if (pid == std::numeric_limits<int>::min()) {
+#ifdef __APPLE__
+            *__error_nid_postfix() = errnoInvalidArgument;
+#else
+            *__error_nid_postfix() = errnoNoSuchProcess;
+#endif
+            return -1;
+        }
+        int waitOptions = WEXITED | WNOWAIT;
+        if ((static_cast<unsigned>(options) & 1u) != 0) waitOptions |= WNOHANG;
+        if ((static_cast<unsigned>(options) & 2u) != 0) waitOptions |= WSTOPPED;
+        if ((static_cast<unsigned>(options) & 4u) != 0) waitOptions |= WCONTINUED;
+        const idtype_t type = pid > 0 ? P_PID : pid == -1 ? P_ALL : P_PGID;
+        const id_t id = pid > 0 ? static_cast<id_t>(pid) : pid == -1 ? 0 : static_cast<id_t>(pid == 0 ? ::getpgrp() : -pid);
+        siginfo_t info{};
+#ifdef __linux__
+        result = ::syscall(SYS_waitid, type, id, &info, waitOptions, usage == nullptr ? nullptr : &native) < 0 ? -1 : info.si_pid;
+#else
+        result = ::waitid(type, id, &info, waitOptions) < 0 ? -1 : info.si_pid;
+        if (result > 0 && usage != nullptr) {
+            NotImplemented_nid_no_patch("wait4: WNOWAIT with a resource usage pointer, which the host waitid does not report");
+            return -1;
+        }
+#endif
+        if (result > 0) {
+            switch (info.si_code) {
+            case CLD_EXITED: encoded = (info.si_status & 0xff) << 8; break;
+            case CLD_KILLED: encoded = info.si_status & 0x7f; break;
+            case CLD_DUMPED: encoded = (info.si_status & 0x7f) | 0x80; break;
+            case CLD_CONTINUED: continued = true; break;
+            default: encoded = ((info.si_status & 0xff) << 8) | 0x7f; break;
+            }
+        }
+    } else {
+        result = ::wait4(pid, &encoded, static_cast<int>(hostOptions), usage == nullptr ? nullptr : &native);
+    }
     if (result < 0) {
         *__error_nid_postfix() = errno;
         return -1;
     }
     if (result == 0) return 0;
-    if (WIFCONTINUED(encoded)) {
+    if (continued || WIFCONTINUED(encoded)) {
         encoded = 0x13;
     } else if (WIFSIGNALED(encoded) || WIFSTOPPED(encoded)) {
         const int hostSignal = WIFSIGNALED(encoded) ? WTERMSIG(encoded) : WSTOPSIG(encoded);
@@ -776,17 +898,15 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
         case 7: guestSignal = 10; break;
         case 10: guestSignal = 30; break;
         case 12: guestSignal = 31; break;
+        case 16: guestSignal = 10; break;
         case 17: guestSignal = 20; break;
         case 18: guestSignal = 19; break;
         case 19: guestSignal = 17; break;
         case 20: guestSignal = 18; break;
         case 23: guestSignal = 16; break;
         case 29: guestSignal = 23; break;
+        case 30: guestSignal = 65; break;
         case 31: guestSignal = 12; break;
-        case 16:
-        case 30:
-            NotImplemented_nid_no_patch("waitpid: a child stopped or died with a signal without a guest equivalent");
-            return -1;
         default: break;
         }
 #endif
@@ -829,11 +949,11 @@ int APS5_VABI setrlimit_nid_postfix(int resource, const GuestResourceLimit* limi
     getrlimit_nid_postfix(resource, &current);
 
     if (resource == guestRlimitNofile) {
-        if (requested.rlim_max <= current.rlim_max && requested.rlim_cur <= requested.rlim_max) {
-            std::lock_guard lock(openFileLimitMutex);
-            guestOpenFileLimit = requested;
-            return 0;
-        }
+        requested.rlim_max = std::min(requested.rlim_max, guestOpenFileLimitPerProcess);
+        requested.rlim_cur = std::min(requested.rlim_cur, requested.rlim_max);
+        std::lock_guard lock(openFileLimitMutex);
+        guestOpenFileLimit = requested;
+        return 0;
     }
     if (resource == guestRlimitNproc) {
         requested.rlim_cur = std::clamp(requested.rlim_cur, std::int64_t{1}, guestProcessLimitPerUser);
@@ -842,10 +962,12 @@ int APS5_VABI setrlimit_nid_postfix(int resource, const GuestResourceLimit* limi
         guestProcessResourceLimit = requested;
         return 0;
     }
-    if (resource == guestRlimitCore && requested.rlim_max == current.rlim_max) {
+    if (resource == guestRlimitCore) {
         std::lock_guard lock(coreLimitMutex);
-        guestCoreLimit.rlim_cur = requested.rlim_cur;
-        return 0;
+        if (requested.rlim_max <= guestCoreLimit.rlim_max) {
+            guestCoreLimit = requested;
+            return 0;
+        }
     }
     if ((resource == guestRlimitData || resource == guestRlimitStack) && requested.rlim_cur == current.rlim_cur && requested.rlim_max > current.rlim_max)
         return 0;
@@ -862,17 +984,23 @@ int ExecProgram(const char* file, char* const* arguments, char* const* environme
     const auto fail = [](int error) { *__error_nid_postfix() = error; return -1; };
     if (file == nullptr) return fail(errnoBadFile);
     if (arguments == nullptr) return fail(errnoBadAddress);
-    if (file[0] == '\0') return fail(errnoNoEnt);
-    static char* const noEnvironment[] = {nullptr};
-    char* const* entries = implicitEnvironment ? static_cast<char* const*>(environ) : (environment != nullptr ? environment : noEnvironment);
-    if (ExecEntriesBytes(arguments) + ExecEntriesBytes(entries) > ExecArgumentBytesLimit) return fail(errnoTooBig);
+    std::string path;
+    if (const int failure = CopyGuestString_nid_no_patch(file, std::numeric_limits<std::size_t>::max(), path)) return fail(failure);
+    if (path.empty()) return fail(errnoNoEnt);
+    std::size_t available = ExecArgumentBytesLimit;
+    std::vector<std::string> argumentValues;
+    std::vector<std::string> environmentValues;
+    if (const int failure = ExecCopyEntries(arguments, available, argumentValues)) return fail(failure);
+    char* const* entries = implicitEnvironment ? static_cast<char* const*>(environ) : environment;
+    if (entries != nullptr)
+        if (const int failure = ExecCopyEntries(entries, available, environmentValues)) return fail(failure);
     int error = errnoNoEnt;
     std::string program;
-    if (!ExecProgramFound(file, search, error, program)) return fail(error);
+    if (!ExecProgramFound(path, search, error, program)) return fail(error);
     const auto target = ExecConvertedTarget(program);
 #ifdef _WIN32
     if (!ExecWindowsImage(target)) return fail(errnoNoExec);
-    ExecReplaceWindows(target, ExecArgumentVector(arguments), implicitEnvironment, entries);
+    ExecReplaceWindows(target, argumentValues, implicitEnvironment, ExecPointers(environmentValues).data());
 #elif defined(__linux__)
     const int descriptor = ::open(target.c_str(), O_RDONLY | O_CLOEXEC);
     if (descriptor < 0) throw std::system_error(errno, std::generic_category(), "exec: opening the converted executable");
@@ -889,8 +1017,7 @@ int ExecProgram(const char* file, char* const* arguments, char* const* environme
         return fail(errnoAccess);
     }
     std::vector<std::string> merged;
-    if (!implicitEnvironment)
-        for (std::size_t index = 0; entries[index] != nullptr; ++index) merged.emplace_back(entries[index]);
+    if (!implicitEnvironment) merged = std::move(environmentValues);
     for (std::size_t index = 0; environ[index] != nullptr; ++index) {
         const std::string_view entry = environ[index];
         const std::size_t separator = entry.find('=');
@@ -905,10 +1032,9 @@ int ExecProgram(const char* file, char* const* arguments, char* const* environme
         }
         if (!overridden) merged.emplace_back(environ[index]);
     }
-    std::vector<char*> replacement;
-    for (auto& entry : merged) replacement.push_back(entry.data());
-    replacement.push_back(nullptr);
-    fexecve(descriptor, arguments, replacement.data());
+    const std::vector<char*> replacement = ExecPointers(merged);
+    const std::vector<char*> replacedArguments = ExecPointers(argumentValues);
+    fexecve(descriptor, replacedArguments.data(), replacement.data());
     const int replaced = errno;
     ::close(descriptor);
     throw std::system_error(replaced, std::generic_category(), "exec: replacing the executable");
@@ -929,6 +1055,94 @@ int APS5_VABI execv_nid_postfix(const char* path, char* const* arguments) {
 
 int APS5_VABI execve_nid_postfix(const char* path, char* const* arguments, char* const* environment) {
     return ExecProgram(path, arguments, environment, false, false);
+}
+
+namespace {
+
+std::vector<char*> CollectArguments(const char* first, const void* (*next)(void*), void* list) {
+    std::vector<char*> arguments;
+    for (const char* text = first; text != nullptr; text = static_cast<const char*>(next(list))) arguments.push_back(const_cast<char*>(text));
+    return arguments;
+}
+
+#ifdef _WIN32
+struct SysVVaList {
+    unsigned int gpOffset;
+    unsigned int fpOffset;
+    void* overflowArea;
+    void* registerSaveArea;
+};
+
+const void* NextVaPointer(void* list) {
+    auto* state = static_cast<SysVVaList*>(list);
+    const void* address;
+    if (state->gpOffset < 48) {
+        address = static_cast<const char*>(state->registerSaveArea) + state->gpOffset;
+        state->gpOffset += 8;
+    } else {
+        address = state->overflowArea;
+        state->overflowArea = static_cast<char*>(state->overflowArea) + 8;
+    }
+    const void* value;
+    std::memcpy(&value, address, sizeof(value));
+    return value;
+}
+#else
+const void* NextVaPointer(void* list) {
+    return va_arg(*static_cast<va_list*>(list), const void*);
+}
+#endif
+
+}
+
+int APS5_VABI execl_nid_postfix(const char* path, const char* arg, ...) {
+#ifdef _WIN32
+    __builtin_sysv_va_list list;
+    __builtin_sysv_va_start(list, arg);
+    auto arguments = CollectArguments(arg, NextVaPointer, &list);
+    __builtin_sysv_va_end(list);
+#else
+    va_list list;
+    va_start(list, arg);
+    auto arguments = CollectArguments(arg, NextVaPointer, &list);
+    va_end(list);
+#endif
+    arguments.push_back(nullptr);
+    return execv_nid_postfix(path, arguments.data());
+}
+
+int APS5_VABI execle_nid_postfix(const char* path, const char* arg, ...) {
+#ifdef _WIN32
+    __builtin_sysv_va_list list;
+    __builtin_sysv_va_start(list, arg);
+    auto arguments = CollectArguments(arg, NextVaPointer, &list);
+    char* const* environment = static_cast<char* const*>(const_cast<void*>(NextVaPointer(&list)));
+    __builtin_sysv_va_end(list);
+#else
+    va_list list;
+    va_start(list, arg);
+    auto arguments = CollectArguments(arg, NextVaPointer, &list);
+    char* const* environment = static_cast<char* const*>(const_cast<void*>(NextVaPointer(&list)));
+    va_end(list);
+#endif
+    arguments.push_back(nullptr);
+    return execve_nid_postfix(path, arguments.data(), environment);
+}
+
+int APS5_VABI execlp_nid_postfix(const char* file, const char* arg, ...) {
+#ifdef _WIN32
+    __builtin_sysv_va_list list;
+    __builtin_sysv_va_start(list, arg);
+    auto arguments = CollectArguments(arg, NextVaPointer, &list);
+    __builtin_sysv_va_end(list);
+#else
+    va_list list;
+    va_start(list, arg);
+    auto arguments = CollectArguments(arg, NextVaPointer, &list);
+    va_end(list);
+#endif
+    arguments.push_back(nullptr);
+    return execvp_nid_postfix(file, arguments.data());
 }
 
 int APS5_VABI sceKernelGetCurrentCpu(void) {
@@ -961,7 +1175,15 @@ int APS5_VABI sceKernelGetMainSocId(void) {
 }
 
 int APS5_VABI sceKernelGetCpumode(void) {
-    return 0;
+    return gameCpumode.load(std::memory_order_relaxed) == 0 ? cpumodeForGameMode0 : cpumodeForGameMode1;
+}
+
+int KernelGetCpumodeGame_nid_no_patch() {
+    return gameCpumode.load(std::memory_order_relaxed);
+}
+
+void KernelSetCpumodeGame_nid_no_patch(int mode) {
+    gameCpumode.store(mode, std::memory_order_relaxed);
 }
 
 std::uint64_t APS5_VABI sceKernelGetGPI(void) {
@@ -984,13 +1206,49 @@ void* APS5_VABI sceKernelGetProcParam(void) {
     return const_cast<void*>(ApplicationProcessParameters_nid_no_patch());
 }
 
+int KernelSetProcessProperty_nid_no_patch(const void* name, std::int64_t value1, std::int64_t value2, std::int64_t value3, std::int64_t value4) {
+    if (name == nullptr) return SCE_KERNEL_ERROR_EINVAL;
+    std::array<char, 32> key;
+    if (!GuestCopyIn_nid_no_patch(key.data(), name, key.size())) return SCE_KERNEL_ERROR_EFAULT;
+    const std::array<std::int64_t, 4> values{value1, value2, value3, value4};
+    std::lock_guard guard(processPropertiesMutex);
+    processProperties[key] = values;
+    return 0;
+}
+
 int APS5_VABI sceKernelUuidCreate(std::uint32_t* uuid) {
     if (!uuid) return sceInvalidArgument;
-    std::array<std::uint32_t, 4> value;
-    HostEntropy_nid_no_patch(value.data(), sizeof(value));
-    value[1] = (value[1] & 0x0fffffffu) | 0x40000000u;
-    value[2] = (value[2] & 0xffffff3fu) | 0x80u;
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), sizeof(value))) return SCE_KERNEL_ERROR_EFAULT;
+    static std::mutex uuidMutex;
+    static bool uuidSeeded = false;
+    static std::array<std::uint8_t, 8> uuidClockAndNode;
+    static std::uint64_t uuidLastTime = 0;
+    std::uint64_t time;
+    std::array<std::uint8_t, 8> clockAndNode;
+    {
+        std::lock_guard guard(uuidMutex);
+        if (!uuidSeeded) {
+            HostEntropy_nid_no_patch(uuidClockAndNode.data(), uuidClockAndNode.size());
+            uuidClockAndNode[0] = static_cast<std::uint8_t>((uuidClockAndNode[0] & 0x3fu) | 0x80u);
+            uuidClockAndNode[2] = static_cast<std::uint8_t>(uuidClockAndNode[2] | 0x01u);
+            uuidSeeded = true;
+        }
+        constexpr std::uint64_t gregorianToUnix100ns = 12219292800ull * 10000000ull;
+        const std::uint64_t now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count() / 100) + gregorianToUnix100ns;
+        time = now > uuidLastTime ? now : uuidLastTime + 1;
+        uuidLastTime = time;
+        clockAndNode = uuidClockAndNode;
+    }
+    std::array<std::uint8_t, 16> value;
+    for (int i = 0; i < 4; ++i) value[i] = static_cast<std::uint8_t>(time >> (8 * i));
+    value[4] = static_cast<std::uint8_t>(time >> 32);
+    value[5] = static_cast<std::uint8_t>(time >> 40);
+    value[6] = static_cast<std::uint8_t>(time >> 48);
+    value[7] = static_cast<std::uint8_t>(((time >> 56) & 0x0fu) | 0x10u);
+    std::memcpy(value.data() + 8, clockAndNode.data(), clockAndNode.size());
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) {
+        *__error_nid_postfix() = guestFault;
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     return 0;
 }
 
@@ -1000,7 +1258,7 @@ int APS5_VABI sceKernelCreateUuidV4(std::uint8_t* uuid) {
     HostEntropy_nid_no_patch(value.data(), value.size());
     value[6] = static_cast<std::uint8_t>((value[6] & 0x0fu) | 0x40u);
     value[8] = static_cast<std::uint8_t>((value[8] & 0x3fu) | 0x80u);
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -1047,6 +1305,30 @@ static int IoPermission(int operation, void* parameters) {
     return 0;
 }
 
+static int ExtendedFpuState(int operation, void* parameters) {
+    constexpr int i386GetXfpustate = 11;
+    constexpr std::uint32_t firstRejectedLength = 1024;
+    constexpr std::uint32_t largestAcceptedLength = 512;
+    std::uint64_t address = 0;
+    std::uint32_t length = 0;
+    if (operation == i386GetXfpustate) {
+        std::uint32_t arguments[2];
+        if (!GuestCopyIn_nid_no_patch(arguments, parameters, sizeof(arguments))) return SysarchFailure(guestFault);
+        address = arguments[0];
+        length = arguments[1];
+    } else {
+        unsigned char arguments[16];
+        if (!GuestCopyIn_nid_no_patch(arguments, parameters, sizeof(arguments))) return SysarchFailure(guestFault);
+        std::memcpy(&address, arguments, sizeof(address));
+        std::memcpy(&length, arguments + 8, sizeof(length));
+    }
+    if (length >= firstRejectedLength) return SysarchFailure(guestInvalid);
+    if (length == 0) return 0;
+    if (length > largestAcceptedLength) NotImplemented_nid_no_patch("sysarch: XFPUSTATE length between the largest measured accepted and smallest rejected");
+    if (address == 0) return SysarchFailure(guestFault);
+    NotImplemented_nid_no_patch("sysarch: copying out the extended FPU state");
+}
+
 int APS5_VABI sysarch(int operation, void* parameters) {
     constexpr int i386GetLdt = 0;
     constexpr int i386SetLdt = 1;
@@ -1071,6 +1353,7 @@ int APS5_VABI sysarch(int operation, void* parameters) {
     }
     if (operation == i386GetLdt || operation == i386SetLdt) return SysarchFailure(guestInvalid);
     if (operation == i386GetIoperm || operation == i386SetIoperm) return IoPermission(operation, parameters);
+    if (std::find(xfpuStateOperations.begin(), xfpuStateOperations.end(), operation) != xfpuStateOperations.end()) return ExtendedFpuState(operation, parameters);
     const bool i386 = operation == i386GetFsBase || operation == i386GetGsBase;
     if (!i386 && operation != getFsBase && operation != getGsBase && operation != setGsBase && operation != i386SetGsBase)
         NotImplemented_nid_no_patch(("sysarch: operation " + std::to_string(operation)).c_str());
@@ -1142,6 +1425,11 @@ int APS5_VABI getrusage_nid_postfix(int who, GuestResourceUsage* usage) {
         const auto times = GetReapedChildProcessTimes_nid_no_patch();
         result.ru_utime = TimevalFromHundredNanoseconds(times.user);
         result.ru_stime = TimevalFromHundredNanoseconds(times.kernel);
+#else
+        struct rusage native{};
+        if (::getrusage(RUSAGE_CHILDREN, &native) != 0)
+            throw std::system_error(errno, std::generic_category(), "getrusage: getrusage failed");
+        result = ResourceUsage(native);
 #endif
         if (!WriteGuest(usage, &result, sizeof(result))) {
             *__error_nid_postfix() = guestFault;
@@ -1170,6 +1458,10 @@ int APS5_VABI getrusage_nid_postfix(int who, GuestResourceUsage* usage) {
     result.ru_utime.tv_usec = static_cast<std::int64_t>(userMicros % 1000000ULL);
     result.ru_stime.tv_sec = static_cast<std::int64_t>(kernelMicros / 1000000ULL);
     result.ru_stime.tv_usec = static_cast<std::int64_t>(kernelMicros % 1000000ULL);
+    PROCESS_MEMORY_COUNTERS memory{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)))
+        throw std::system_error(GetLastError(), std::system_category(), "getrusage: GetProcessMemoryInfo failed");
+    result.ru_maxrss = static_cast<std::int64_t>(memory.PeakWorkingSetSize / 1024);
 #else
     struct rusage native{};
 #ifdef __APPLE__
@@ -1309,10 +1601,8 @@ int APS5_VABI setpriority_nid_postfix(int which, int who, int niceval) {
         *__error_nid_postfix() = guestAccess;
         return -1;
     }
-    if (which != guestPriorityProcess) {
-        throw std::runtime_error(std::string("setpriority: setting the nice value of ") +
-                                 (which == guestPriorityGroup ? "PRIO_PGRP" : "PRIO_USER") + " to " + std::to_string(niceval) +
-                                 " is not verified on the console");
+    if (which == guestPriorityUser) {
+        throw std::runtime_error("setpriority: setting the nice value of PRIO_USER to " + std::to_string(niceval) + " is not verified on the console");
     }
     return 0;
 }
@@ -1321,7 +1611,8 @@ int APS5_VABI getdtablesize_nid_postfix(void) {
     GuestResourceLimit limit{};
     getrlimit_nid_postfix(guestRlimitNofile, &limit);
 
-    std::int64_t tableSize = limit.rlim_cur;
+    constexpr std::int64_t ConsoleMaxFilesPerProc = 12555;
+    std::int64_t tableSize = std::min(limit.rlim_cur, ConsoleMaxFilesPerProc);
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     tableSize = std::min(tableSize, static_cast<std::int64_t>(::getdtablesize()));
 #endif
@@ -1339,13 +1630,17 @@ int APS5_VABI sceKernelHasTrinityMode(void) {
 }
 
 void APS5_VABI sceKernelGetOperationMode(int* mode, int* submode) {
-    if (!mode || !submode)
-        throw std::invalid_argument("sceKernelGetOperationMode: null output");
+    constexpr int invalidMode = -1;
+    if (!mode || !GuestWritable_nid_no_patch(mode, sizeof(invalidMode)) ||
+        !GuestCopyOut_nid_no_patch(mode, &invalidMode, sizeof(invalidMode)))
+        GuestFault_nid_no_patch(__func__);
+    if (!submode || !GuestWritable_nid_no_patch(submode, sizeof(invalidMode)))
+        GuestFault_nid_no_patch(__func__);
     constexpr int guestMode = 2;
     constexpr int guestSubmode = 0;
-    if (!GuestCopyOut_nid_no_patch(mode, &guestMode, sizeof(guestMode)) ||
-        !GuestCopyOut_nid_no_patch(submode, &guestSubmode, sizeof(guestSubmode)))
-        throw std::invalid_argument("sceKernelGetOperationMode: output is not writable");
+    if (!GuestCopyOut_nid_no_patch(submode, &guestSubmode, sizeof(guestSubmode)) ||
+        !GuestCopyOut_nid_no_patch(mode, &guestMode, sizeof(guestMode)))
+        GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI seteuid_nid_postfix(std::uint32_t euid) {

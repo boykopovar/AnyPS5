@@ -5,8 +5,6 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace {
@@ -54,14 +52,14 @@ bool CopyOutChunks(unsigned char* destination, const unsigned char* host, std::s
 extern "C" {
 
 int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, unsigned char* out, const unsigned char* in, std::uint32_t inlen) {
-    if (!key || !out || !in) throw std::invalid_argument(std::string(__func__) + ": null argument");
     if (inlen < 16 || (inlen & 7) != 0) return -1;
+    if (!key || !out || !in) GuestFault_nid_no_patch("AES_wrap_key");
     const std::uint32_t blocks = inlen / 8;
     AesKey schedule;
     unsigned char a[8];
     std::vector<unsigned char> r;
     if (!CopyIn(&schedule, key, sizeof(schedule)) || !CopyIn(a, iv ? iv : DefaultIv, sizeof(a)) || !CopyInChunks(r, in, inlen)) {
-        throw std::invalid_argument(std::string(__func__) + ": unreadable key, iv or input");
+        GuestFault_nid_no_patch("AES_wrap_key");
     }
     for (std::uint32_t round = 0; round < 6; ++round) {
         for (std::uint32_t index = 1; index <= blocks; ++index) {
@@ -69,7 +67,7 @@ int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, uns
             std::memcpy(block, a, 8);
             std::memcpy(block + 8, r.data() + (index - 1) * 8, 8);
             unsigned char encrypted[16];
-            AES_encrypt_nid_postfix(block, encrypted, &schedule);
+            AesEncryptBlock_nid_no_patch(block, encrypted, &schedule);
             std::memcpy(a, encrypted, 8);
             std::memcpy(r.data() + (index - 1) * 8, encrypted + 8, 8);
             const std::uint64_t counter = static_cast<std::uint64_t>(blocks) * round + index;
@@ -78,7 +76,7 @@ int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, uns
             }
         }
     }
-    if (!CopyOut(out, a, sizeof(a)) || !CopyOutChunks(out + 8, r.data(), inlen)) throw std::invalid_argument(std::string(__func__) + ": unwritable output");
+    if (!CopyOut(out, a, sizeof(a)) || !CopyOutChunks(out + 8, r.data(), inlen)) GuestFault_nid_no_patch("AES_wrap_key");
     return static_cast<int>(inlen + 8);
 }
 

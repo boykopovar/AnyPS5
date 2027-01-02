@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 static void Require(bool value, const char* message) {
     if (!value) {
@@ -119,9 +120,25 @@ static void CheckContentSetters() {
     }
 }
 
+template <typename TCall>
+static bool Throws(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+static void CheckRazorCallbacksNeverRegistered() {
+    Require(Throws([] { sceVideoOutRazorAddCallback(); }), "sceVideoOutRazorAddCallback did not throw");
+    Require(Throws([] { sceVideoOutRazorRemoveCallback(); }), "sceVideoOutRazorRemoveCallback did not throw");
+    Require(sceVideoOutRazorRecallCallbacks() == 0, "sceVideoOutRazorRecallCallbacks recalled a callback nothing registered");
+}
+
 int main() {
+    CheckRazorCallbacksNeverRegistered();
     Require(sceVideoOutAddBufferHdrPrivilege() == 0, "sceVideoOutAddBufferHdrPrivilege did not return 0");
-    Require(sceVideoOutRazorRecallCallbacks() == 0, "sceVideoOutRazorRecallCallbacks did not return 0");
     Require(sceVideoOutSysUpdateRenderingMode() == 0, "sceVideoOutSysUpdateRenderingMode did not return 0");
     Require(sceVideoOutCurveSamplePointsCalc_() == static_cast<int>(0x8029001Cu), "sceVideoOutCurveSamplePointsCalc_ did not return 0x8029001C");
     Require(sceVideoOutDriverGetLatestEopHandle() == static_cast<int>(0x802900FFu), "sceVideoOutDriverGetLatestEopHandle did not return 0x802900FF");

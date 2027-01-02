@@ -1,6 +1,8 @@
 import http.server
+import os
 import pathlib
 import re
+import ssl
 import subprocess
 import sys
 import threading
@@ -52,6 +54,13 @@ date_validators = {
     "date-leap-second": "Sat, 31 Dec 2016 23:59:60 GMT",
     "date-minimum-year": "Mon, 01 Jan 1900 00:00:00 GMT",
     **{name: fields[2] for name, fields in legacy_dates.items()},
+}
+folded_fields = {
+    "fold-space": b"X-Note: first\r\n second\r\n",
+    "fold-tab": b"X-Note: first\r\n\tsecond\r\n",
+    "fold-mixed": b"X-Note: first \r\n \t second\r\n \r\n\tthird: x\r\n",
+    "fold-split": b"X-Note: first\r\n second\r\n",
+    "fold-leading": b" second\r\nX-Note: first\r\n",
 }
 trailer_full_responses = {"etag-200-trailer", "etag-200-mixed-trailer"}
 trailer_responses = {
@@ -119,7 +128,35 @@ empty_ranges = {
 
 
 
+def tls_context():
+    fixture = pathlib.Path(__file__).with_name("SslCertificateFixture.hpp").read_text(encoding="utf-8")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    paths = []
+    for name in ("ServerPem", "ServerKey"):
+        paths.append(pathlib.Path(f"{name}.pem"))
+        paths[-1].write_text(re.search(rf' {name}\[\] = R"FIXTURE\((.*?)\)FIXTURE"', fixture, re.S)[1], encoding="utf-8")
+    context.load_cert_chain(*paths)
+    return context
+
+
 class Server(http.server.ThreadingHTTPServer):
+    tls = None
+
+    def get_request(self):
+        connection, address = super().get_request()
+        if self.tls is not None:
+            connection.settimeout(5)
+            connection = self.tls.wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
+        return connection, address
+
+    def shutdown_request(self, request):
+        if self.tls is not None:
+            try:
+                request.unwrap()
+            except (OSError, ValueError):
+                pass
+        super().shutdown_request(request)
+
     def handle_error(self, request, client_address):
         failures.append(repr(sys.exc_info()[1]))
         super().handle_error(request, client_address)
@@ -199,7 +236,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             self.respond()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLError):
             pass
 
     def respond(self):
@@ -219,7 +256,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.framing_status(path)
             return
         if path.startswith("/client-unsupported/"):
-            location = {"https": "https://{authority}/payload.bin", "scheme": "ftp://{authority}/payload.bin", "userinfo": "http://user@{authority}/payload.bin"}[path.removeprefix("/client-unsupported/")]
+            location = {"scheme": "ftp://{authority}/payload.bin", "userinfo": "http://user@{authority}/payload.bin"}[path.removeprefix("/client-unsupported/")]
             self.send_response(307)
             self.send_header("Location", location.format(authority=self.server.redirect_authority))
             self.send_header("Content-Length", "0")
@@ -321,7 +358,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def identity(self, path, transformed=False):
         name = path.split("/")[2]
-        if name == "late-target" or urllib.parse.urlsplit(self.path).query or self.headers.get("Host", "").startswith("localhost:"):
+        if name == "late-target" or urllib.parse.urlsplit(self.path).query or self.server.tls is None and self.headers.get("Host", "").startswith("localhost:"):
             identity_targets.append(self.path)
             content = bytes((offset * 13 + 71) % 251 for offset in range(100000))
             self.send_response(200)
@@ -606,6 +643,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         status_line = b"HTTP/1.1 200 OK\r\n" if full else b"HTTP/1.1 206 Partial Content\r\n"
         prefix = b""
         extra_headers = b""
+        content_range = b"Content-Range: bytes "
         if name == "info-100":
             prefix = b"HTTP/1.1 100 Continue\r\n\r\n"
         elif name == "info-multiple":
@@ -635,24 +673,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
             prefix = b"HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
         elif name in {"both-200", "both-206"} or (name == "both-late" and start > 0):
             extra_headers = f"Transfer-Encoding: chunked\r\nContent-Length: {len(body)}\r\n".encode()
-        elif name == "both-late":
+        elif name in {"both-late", "fold-trailer"}:
             extra_headers = b"Transfer-Encoding: chunked\r\n"
+        elif name in folded_fields:
+            status_line += folded_fields[name]
+        elif name == "fold-content-range":
+            content_range = b"Content-Range: bytes\r\n "
         else:
             raise AssertionError(name)
         headers = bytearray()
         headers.extend(prefix)
         headers.extend(status_line)
         if not full:
-            headers.extend(f"Content-Range: bytes {start}-{end - 1}/{len(content)}\r\n".encode())
-        headers.extend(b'ETag: "framing-v1"\r\n')
+            headers.extend(content_range + f"{start}-{end - 1}/{len(content)}\r\n".encode())
+        if name != "fold-trailer":
+            headers.extend(b'ETag: "framing-v1"\r\n')
         if extra_headers:
             headers.extend(extra_headers)
         else:
             headers.extend(f"Content-Length: {len(body)}\r\n".encode())
         headers.extend(b"Connection: close\r\n\r\n")
+        if name == "fold-split":
+            split = headers.index(b"\r\n second") + 2
+            self.wfile.write(headers[:split])
+            time.sleep(0.05)
+            del headers[:split]
         self.wfile.write(headers)
         if b"Transfer-Encoding: chunked" in extra_headers:
-            self.wfile.write(f"{len(body):X}\r\n".encode() + body + b"\r\n0\r\n\r\n")
+            trailer = b'X-Note: first\r\n second\r\nETag:\r\n\t"framing-v1"\r\n' if name == "fold-trailer" else b""
+            self.wfile.write(f"{len(body):X}\r\n".encode() + body + b"\r\n0\r\n" + trailer + b"\r\n")
         else:
             self.wfile.write(body)
         self.wfile.flush()
@@ -666,8 +715,14 @@ with Server(("127.0.0.1", 0), Handler) as server, Server(("127.0.0.1", 0), Handl
     thread.start()
     destination_thread.start()
     mode = sys.argv[2] if len(sys.argv) > 2 else "avplayer"
-    arguments = [sys.argv[1], f"http://127.0.0.1:{server.server_port}", *sys.argv[3:]] if mode != "avplayer" else [sys.argv[1], "--http", f"http://127.0.0.1:{server.server_port}"]
-    result = subprocess.run(arguments)
+    environment = dict(os.environ)
+    base = f"http://127.0.0.1:{server.server_port}"
+    if mode == "transport-tls":
+        server.tls = tls_context()
+        environment["ANYPS5_DNS_OVERRIDE"] = "localhost=127.0.0.1"
+        base = f"https://localhost:{server.server_port}"
+    arguments = [sys.argv[1], base, *sys.argv[3:]] if mode != "avplayer" else [sys.argv[1], "--http", base]
+    result = subprocess.run(arguments, env=environment)
     server.shutdown()
     destination.shutdown()
     thread.join()

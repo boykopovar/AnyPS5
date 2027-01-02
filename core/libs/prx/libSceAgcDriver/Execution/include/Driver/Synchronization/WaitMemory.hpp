@@ -17,6 +17,7 @@ inline constexpr std::chrono::microseconds PollTryInterval{1000};
 
 struct LabelStore {
     std::uint64_t stamp = 0;
+    std::uint64_t issued = 0;
     std::uint64_t generation = 0;
     std::uint32_t value = 0;
     std::uint32_t queue = 0xffffffffu;
@@ -28,6 +29,9 @@ struct WriteRecord {
     std::uint64_t length;
     std::uint32_t queue;
     std::uint32_t opcode;
+    std::uint64_t order = 0;
+    std::uint64_t value = 0;
+    bool valued = false;
 };
 
 struct PollStats {

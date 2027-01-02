@@ -69,7 +69,7 @@ FrameCaptureFilterPlan ReadFrameCaptureFilterPlan(const std::filesystem::path& p
 std::string DescribeFrameCapture(const std::filesystem::path& path) {
     const AgcDriver::FrameCaptureReader reader(path);
     requireFilter(!reader.Truncated(), "cannot minimize a truncated capture");
-    requireFilter(reader.Version() >= 2, "calls format 1 cannot be replayed; record the capture again");
+    requireFilter(reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersion, "calls format " + std::to_string(reader.Version()) + " cannot be replayed; record the capture again");
     std::string result = "{\"calls\":[";
     for (std::size_t index = 0; index < reader.Calls().size(); ++index) {
         if (index != 0) result += ',';
@@ -91,7 +91,7 @@ std::string DescribeFrameCapture(const std::filesystem::path& path) {
 void FilterFrameCapture(const std::filesystem::path& source, const std::filesystem::path& destination, const FrameCaptureFilterPlan& plan) {
     const AgcDriver::FrameCaptureReader reader(source);
     requireFilter(!reader.Truncated(), "cannot minimize a truncated capture");
-    requireFilter(reader.Version() >= 2, "calls format 1 cannot be replayed; record the capture again");
+    requireFilter(reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersion, "calls format " + std::to_string(reader.Version()) + " cannot be replayed; record the capture again");
     std::error_code destinationStatusError;
     const auto destinationStatus = std::filesystem::symlink_status(destination, destinationStatusError);
     requireFilter(!destinationStatusError || destinationStatusError == std::errc::no_such_file_or_directory,
@@ -132,7 +132,7 @@ void FilterFrameCapture(const std::filesystem::path& source, const std::filesyst
             const auto& chunk = reader.Chunks()[index];
             if (plan.chunks.contains(index) || (chunk.kind == AgcDriver::FrameMemoryKind::Delta && removedGroups.contains(chunk.group))) continue;
             if (chunk.kind == AgcDriver::FrameMemoryKind::Range) {
-                writer.WriteRange(chunk.address, chunk.bytes, chunk.rangeKind, chunk.protection, chunk.access);
+                writer.WriteRange(chunk.address, chunk.bytes, chunk.rangeKind, chunk.protection, chunk.access, -1, chunk.group);
                 continue;
             }
             const auto bytes = reader.Read(chunk);

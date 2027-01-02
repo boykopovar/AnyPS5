@@ -149,6 +149,27 @@ void testPersistence() {
     check(restarted.Unlock(InitialUser, 0, 7, 8000) && read("store/268435456_0.txt") == "3 3000\n7 8000\n12 1000\n", "an unlock after a restart lost earlier unlocks");
 }
 
+void testIndependentWriters() {
+    NpTrophy2::TrophyStore first("shared"), second("shared");
+    check(second.UnlockCount(InitialUser, 0) == 0, "prime the second store");
+    check(first.Unlock(InitialUser, 0, 1, 1000) && second.Unlock(InitialUser, 0, 2, 2000), "unlock through two stores");
+    check(!first.Unlock(InitialUser, 0, 2, 3000), "a stale store awarded the same trophy again");
+    NpTrophy2::TrophyStore reopened("shared");
+    check(reopened.UnlockTick(InitialUser, 0, 1) == 1000 && reopened.UnlockTick(InitialUser, 0, 2) == 2000, "a writer lost the other store's unlock");
+
+    NpTrophy2::StatStore a("shared"), b("shared");
+    check(!b.Value(InitialUser, 0, 4), "prime the second stat store");
+    a.Set(InitialUser, 0, 3, 42);
+    a.Increment(InitialUser, 0, 4, 0, 10);
+    a.Raise(InitialUser, 0, 5, 80);
+    check(b.Increment(InitialUser, 0, 4, 0, 10) == 2, "lost a counter increment");
+    check(b.Raise(InitialUser, 0, 5, 30) == 80, "lost the higher score");
+    a.Set(InitialUser, 0, 6, 12);
+    NpTrophy2::StatStore persisted("shared");
+    check(persisted.Value(InitialUser, 0, 3) == 42 && persisted.Value(InitialUser, 0, 4) == 2 &&
+          persisted.Value(InitialUser, 0, 5) == 80 && persisted.Value(InitialUser, 0, 6) == 12, "stat writes lost unrelated values");
+}
+
 void testDamagedRecords() {
     const std::filesystem::path directory("damaged");
     for (const char* text : {"12\n", "12 x\n", "x 5\n", "-1 5\n", "12 5\n12 6\n", "12 5 7\n", "\n", "12 5\r\n"}) {
@@ -323,6 +344,52 @@ void testPostedUnlockRules() {
     std::vector<std::int32_t> seenIds;
     for (const auto& unlock : seen.unlocks) seenIds.push_back(unlock.trophyId);
     check(seenIds == std::vector<std::int32_t>{1, 3, 2, 0}, "the listener did not see the posted, statistic and platinum unlocks once, in order");
+
+    const auto retryUser = InitialUser + 10;
+    NpTrophy2ApplyEvent_nid_no_patch(retryUser, 4, NpTrophy2Event{"STEPS", {{"steps", 5, "5"}}});
+    const auto record = NpTrophy2::TitleStore().RecordPath(retryUser, 4);
+    auto staged = record;
+    staged += ".tmp";
+    const auto obstructPlatinum = NpTrophy2AddUnlockListener_nid_no_patch([](void* context, const NpTrophy2Unlock& unlock) {
+        if (unlock.trophyId == 1) std::filesystem::create_directory(*static_cast<std::filesystem::path*>(context));
+    }, &staged);
+    check(throws([&] { NpTrophy2RecordUnlock_nid_no_patch(retryUser, 4, 1); }), "the platinum write did not hit the obstruction");
+    NpTrophy2RemoveUnlockListener_nid_no_patch(obstructPlatinum);
+    const auto earned = NpTrophy2::TitleStore().UnlockTick(retryUser, 4, 1);
+    check(earned && !NpTrophy2::TitleStore().UnlockTick(retryUser, 4, 0), "failed platinum save changed the existing unlocks");
+    check(std::filesystem::remove(staged), "could not remove the platinum write obstruction");
+    Seen retried;
+    const auto retryListener = NpTrophy2AddUnlockListener_nid_no_patch(remember, &retried);
+    check(!NpTrophy2RecordUnlock_nid_no_patch(retryUser, 4, 1), "reposting earned trophy reported a new ordinary unlock");
+    check(NpTrophy2::TitleStore().UnlockTick(retryUser, 4, 1) == earned, "retry changed the ordinary trophy's unlock time");
+    check(NpTrophy2::TitleStore().UnlockTick(retryUser, 4, 0).has_value(), "retry did not record the eligible platinum");
+    check(!NpTrophy2RecordUnlock_nid_no_patch(retryUser, 4, 1), "a second retry reported a new ordinary unlock");
+    NpTrophy2RemoveUnlockListener_nid_no_patch(retryListener);
+    check(retried.unlocks.size() == 1 && retried.unlocks.front().trophyId == 0, "retry notified listeners more than once or for the wrong trophy");
+}
+
+void testRegisterContextLoadsTrophies() {
+    constexpr const char* package = "app0/sce_sys/trophy2/trophy05.ucp";
+    write(package, ucp({{"tropconf.json", R"({"defaultLanguage":"en-US","trophies":[{"id":"0","grade":"B"},{"id":"1","grade":"G"}]})"},
+                        {"tropmeta_en-US.json", R"({"metadata":{"titleMetadata":{"name":"Registration"},"trophyMetadata":[]}})"}}));
+    int context = 0;
+    int handle = 0;
+    check(sceNpTrophy2CreateContext(&context, InitialUser, 5, 0) == 0, "context creation failed");
+    check(sceNpTrophy2CreateHandle(&handle) == 0, "handle creation failed");
+    check(sceNpTrophy2RegisterContext(context, -1, 0) == 0, "registration rejected an unknown handle");
+    check(sceNpTrophy2RegisterContext(context, handle, 1) == 0, "registration rejected nonzero options");
+    check(sceNpTrophy2RegisterContext(context, handle, 0) == 0, "context registration failed");
+    check(std::filesystem::remove(package), "the trophy package could not be removed");
+
+    NpTrophy2GameData data{};
+    check(sceNpTrophy2GetGameInfo(context, handle, nullptr, &data) == 0 && data.unlocked_trophies == 0,
+          "the registered context failed to read game data");
+    NpTrophy2GameDetails details{};
+    check(sceNpTrophy2GetGameInfo(context, handle, &details, nullptr) == 0 && details.num_trophies == 2,
+          "registration did not cache the title's trophy package before the first query");
+    check(sceNpTrophy2DestroyContext(context) == 0, "context destruction failed");
+    check(sceNpTrophy2RegisterContext(context, handle, 0) == 0, "registration rejected a destroyed context");
+    check(sceNpTrophy2DestroyHandle(handle) == 0, "handle destruction failed");
 }
 
 }
@@ -373,10 +440,12 @@ int main() {
     std::filesystem::current_path(root);
     write("app0/sce_sys/param.json", R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
     testPersistence();
+    testIndependentWriters();
     testDamagedRecords();
     testLocaleIndependentRecords();
     testQueries();
     testPostedUnlockRules();
+    testRegisterContextLoadsTrophies();
     testUnwritableOutputs();
     testListenerRemovalWaitsForItsCallback();
     std::filesystem::current_path(previous);

@@ -35,7 +35,9 @@
 #include <cstring>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -119,6 +121,7 @@ struct CallbackSlot {
 };
 
 static std::atomic_bool g_initialized{true};
+static std::atomic_uint g_initCalls{0};
 static std::mutex g_callbackLock;
 static CallbackSlot g_callbacks[MAX_CALLBACKS] = {};
 static CallbackSlot g_callbacksV6[MAX_CALLBACKS] = {};
@@ -606,7 +609,7 @@ static std::vector<sockaddr_in> ResolveStunServers(int& timeoutMs, std::uint64_t
     const auto dnsCap = now + std::chrono::milliseconds(STUN_DEFAULT_TIMEOUT_MS * 2);
     const auto dnsDeadline = dnsCap < totalDeadline ? dnsCap : totalDeadline;
     auto state = std::make_shared<DnsQueryState>();
-    std::thread([state, dnsDeadline] {
+    Libc::StartDetachedHostThread([state, dnsDeadline] {
         for (const auto& entry : kDefaultHosts) {
             if (std::chrono::steady_clock::now() >= dnsDeadline) break;
             addrinfo hints{};
@@ -630,7 +633,7 @@ static std::vector<sockaddr_in> ResolveStunServers(int& timeoutMs, std::uint64_t
             state->done = true;
         }
         state->cv.notify_one();
-    }).detach();
+    });
     std::unique_lock lock(state->lock);
     state->cv.wait_until(lock, dnsDeadline, [&] { return state->done; });
     return state->servers;
@@ -714,6 +717,7 @@ static bool ProbeStunServer(StunSocket descriptor, const sockaddr_in& server, in
 #else
         pollfd entry{descriptor, POLLIN, 0};
         const int ready = poll(&entry, 1, static_cast<int>((remainingUs + 999) / 1000));
+        if (ready < 0 && errno == EINTR) continue;
 #endif
         if (ready <= 0) return false;
         std::uint8_t buffer[512];
@@ -1019,6 +1023,10 @@ static void HostTraffic(std::uint64_t& sent, std::uint64_t& received) {
 #endif
 }
 
+extern "C" void NetCtlHostTraffic_nid_no_patch(std::uint64_t* sent, std::uint64_t* received) {
+    HostTraffic(*sent, *received);
+}
+
 static int CheckCallbacks(CallbackSlot (&callbacks)[MAX_CALLBACKS], bool includeV6 = false) {
     if (!g_initialized.load()) return SCE_NET_CTL_ERROR_NOT_INITIALIZED;
     const bool primary = HasCallback(callbacks);
@@ -1110,8 +1118,10 @@ int APS5_VABI sceNetCtlGetNatInfo(NetCtlNatInfo* info) {
     if (!g_initialized.load()) return SCE_NET_CTL_ERROR_NOT_INITIALIZED;
     if (!info) return SCE_NET_CTL_ERROR_INVALID_ADDR;
     std::uint32_t size = 0;
+    const int savedErrno = errno;
     const bool copiedSize = GuestCopyIn_nid_no_patch(&size, info, sizeof(size));
-    if (!copiedSize) return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    errno = savedErrno;
+    if (!copiedSize) GuestFault_nid_no_patch(__func__);
     if (size != sizeof(NetCtlNatInfo)) return SCE_NET_CTL_ERROR_INVALID_SIZE;
     HostIpv4Interface host;
     if (!FindHostIpv4Interface(host)) return SCE_NET_CTL_ERROR_NOT_CONNECTED;
@@ -1154,33 +1164,55 @@ int APS5_VABI sceNetCtlGetResult(int event, int* result) {
     if (!g_initialized.load()) return SCE_NET_CTL_ERROR_NOT_INITIALIZED;
     if (!result) return SCE_NET_CTL_ERROR_INVALID_ADDR;
     if (event == NET_CTL_EVENT_DISCONNECT_REQ_FINISHED || event == NET_CTL_EVENT_IPOBTAINED) return SCE_NET_CTL_ERROR_RESULT_EVENT_REFUSED;
-    const int val = 0;
-    if (!GuestCopyOut_nid_no_patch(result, &val, sizeof(val))) return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    if (!GuestWritable_nid_no_patch(result, sizeof(*result))) return SCE_NET_CTL_ERROR_INVALID_ADDR;
     if (event != NET_CTL_EVENT_DISCONNECTED) {
         throw std::runtime_error("sceNetCtlGetResult: event type " + std::to_string(event) + " is not implemented");
     }
+    const int val = 0;
+    if (!GuestCopyOut_nid_no_patch(result, &val, sizeof(val))) return SCE_NET_CTL_ERROR_INVALID_ADDR;
     return 0;
 }
 
 int APS5_VABI sceNetCtlGetState(int* state) {
     if (!g_initialized.load()) return SCE_NET_CTL_ERROR_NOT_INITIALIZED;
     if (!state) return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    const int savedErrno = errno;
+    const GuestArena::HostWrite write(state, sizeof(*state));
+    if (!write.Open() || !GuestWritable_nid_no_patch(state, sizeof(*state))) {
+        errno = savedErrno;
+        return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    }
     const int val = HostHasAddress(AF_UNSPEC) ? NET_CTL_STATE_IPOBTAINED : NET_CTL_STATE_DISCONNECTED;
-    if (!GuestCopyOut_nid_no_patch(state, &val, sizeof(val))) return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    const bool copied = GuestCopyOut_nid_no_patch(state, &val, sizeof(val));
+    errno = savedErrno;
+    if (!copied) return SCE_NET_CTL_ERROR_INVALID_ADDR;
     return 0;
 }
 
 int APS5_VABI sceNetCtlGetStateV6(int* state) {
     if (!g_initialized.load()) return SCE_NET_CTL_ERROR_NOT_INITIALIZED;
     if (!state) return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    const int savedErrno = errno;
+    const GuestArena::HostWrite write(state, sizeof(*state));
+    if (!write.Open() || !GuestWritable_nid_no_patch(state, sizeof(*state))) {
+        errno = savedErrno;
+        return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    }
     const int val = HostHasAddress(AF_INET6) ? NET_CTL_STATE_IPOBTAINED : NET_CTL_STATE_DISCONNECTED;
-    if (!GuestCopyOut_nid_no_patch(state, &val, sizeof(val))) return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    const bool copied = GuestCopyOut_nid_no_patch(state, &val, sizeof(val));
+    errno = savedErrno;
+    if (!copied) return SCE_NET_CTL_ERROR_INVALID_ADDR;
     return 0;
 }
 
 int APS5_VABI sceNetCtlInit(void) {
+    g_initCalls.fetch_add(1, std::memory_order_relaxed);
     g_initialized.store(true);
     return 0;
+}
+
+extern "C" unsigned int NetCtlInitCalls_nid_no_patch() {
+    return g_initCalls.load();
 }
 
 int APS5_VABI sceNetCtlRegisterCallback(NetCtlCallback func, void* arg, int* cid) {
@@ -1214,6 +1246,8 @@ int APS5_VABI sceNetCtlGetInfoV6(std::uint32_t code, NetCtlInfoV6* info) {
 }
 
 void APS5_VABI sceNetCtlTerm(void) {
+    std::lock_guard lock(g_callbackLock);
+    for (auto& slot : g_callbacks) slot = {};
 }
 
 int APS5_VABI sceNetCtlUnregisterCallback(int cid) {
@@ -1280,8 +1314,7 @@ int APS5_VABI sceNetCtlGetStateIpcInt(int* state) {
 }
 
 int APS5_VABI sceNetCtlGetState2IpcInt(int* state) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceNetCtlGetState(state);
 }
 
 int APS5_VABI sceNetCtlGetInfoIpcInt(std::uint32_t code, NetCtlInfo* info) {
@@ -1367,6 +1400,7 @@ int APS5_VABI sceNetCtlUnregisterCallbackV6IpcInt(int callbackId) {
 
 int APS5_VABI sceNetCtlGetResultV6(int event_type, int* error_code) {
     if (!error_code) return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    if (!GuestWritable_nid_no_patch(error_code, sizeof(*error_code))) return SCE_NET_CTL_ERROR_INVALID_ADDR;
     if (event_type < NET_CTL_EVENT_DISCONNECTED || event_type > NET_CTL_EVENT_IPOBTAINED) {
         throw std::runtime_error("sceNetCtlGetResultV6: event type " + std::to_string(event_type) + " is not implemented");
     }
@@ -1567,11 +1601,10 @@ int APS5_VABI sceNetCtlGetWifiInfoIpcInt(NetCtlWifiInfo* info) {
 extern "C" {
 
 int APS5_VABI sceInetStatInit() {
-    NotImplemented_nid_no_patch(__func__);
+    return sceNetCtlInit();
 }
 
-int APS5_VABI sceInetStatTerm() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI sceInetStatTerm() {
 }
 
 int APS5_VABI sceNetConnSwitcherStop() {

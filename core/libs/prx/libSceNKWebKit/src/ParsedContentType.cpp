@@ -3,6 +3,7 @@
  * Copyright (C) 2012 Intel Corporation. All rights reserved.
  *
  * Derived from Source/WebCore/platform/network/ParsedContentType.cpp@c55364d53f971f63a709976f168d932d558b8909
+ * Derived from Source/WebCore/platform/network/ParsedContentType.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are
@@ -118,7 +119,11 @@
  */
 
 #include "prx/libSceNKWebKit/include/ParsedContentTypeExports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedOptional.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -128,14 +133,15 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace {
 
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 using WebCore::Mode;
-using WebCore::OptionalParsedContentType;
 using WebCore::ParsedContentType;
 using WebCore::ParsedContentTypeNames;
 using WebCore::ParsedContentTypeParameter;
@@ -157,22 +163,78 @@ struct Text {
     bool is8Bit = true;
 };
 
+static_assert(std::is_trivially_copyable_v<StringImpl>);
+static_assert(std::is_trivially_copyable_v<StringImpl*>);
+
+template<typename T>
+T ReadGuestValue(const T* pointer, const char* function) {
+    T value{};
+    if (!GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return value;
+}
+
+void RequireReadableGuestBytes(const void* pointer, std::size_t size, const char* function) {
+    if (!size) return;
+    if (!pointer) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, size);
+    if (!GuestReadable_nid_no_patch(pointer, size))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+template<typename T>
+void RequireWritableGuestValue(T* pointer, const char* function) {
+    bool ok = false;
+    {
+        const GuestArena::HostWrite guard(pointer, sizeof(T));
+        ok = guard.Open() && GuestWritable_nid_no_patch(pointer, sizeof(T));
+    }
+    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+template<typename T>
+bool TryPublishGuestValue(T* pointer, const T& value, const T& previous) {
+    if (GuestCopyOut_nid_no_patch(pointer, &value, sizeof(T))) return true;
+    static_cast<void>(GuestCopyOut_nid_no_patch(pointer, &previous, sizeof(T)));
+    return false;
+}
+
 StringImpl* Retain(StringImpl* impl) {
     if (impl) impl->refCount += 2;
     return impl;
 }
 
-Text TextOf(const StringImpl* impl) {
+StringImpl* RetainGuest(StringImpl* impl, const char* function) {
+    if (!impl) return nullptr;
+    const StringImpl previous = ReadGuestValue(impl, function);
+    RequireWritableGuestValue(impl, function);
+    StringImpl updated = previous;
+    updated.refCount += 2;
+    if (!TryPublishGuestValue(impl, updated, previous))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return impl;
+}
+
+Text TextOfGuest(const StringImpl* impl, const char* function, unsigned* outHash = nullptr) {
     Text text;
-    if (!impl || !impl->length) return text;
-    if (!impl->data) throw std::invalid_argument("null WTF::StringImpl characters");
-    text.is8Bit = impl->hashAndFlags & Is8BitFlag;
+    if (outHash) *outHash = 0;
+    if (!impl) return text;
+    const StringImpl header = ReadGuestValue(impl, function);
+    if (outHash) *outHash = header.hashAndFlags >> HashFlagCount;
+    if (!header.length) return text;
+    if (!header.data) throw std::invalid_argument("null WTF::StringImpl characters");
+    text.is8Bit = (header.hashAndFlags & Is8BitFlag) != 0;
+    const std::size_t byteLength = static_cast<std::size_t>(header.length) * (text.is8Bit ? 1u : sizeof(char16_t));
+    RequireReadableGuestBytes(header.data, byteLength, function);
     if (text.is8Bit) {
-        const auto* characters = static_cast<const unsigned char*>(impl->data);
-        text.units.assign(characters, characters + impl->length);
+        std::vector<unsigned char> buffer(header.length);
+        if (!GuestCopyIn_nid_no_patch(buffer.data(), header.data, byteLength))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        text.units.assign(buffer.begin(), buffer.end());
     } else {
-        const auto* characters = static_cast<const char16_t*>(impl->data);
-        text.units.assign(characters, characters + impl->length);
+        text.units.resize(header.length);
+        if (!GuestCopyIn_nid_no_patch(text.units.data(), header.data, byteLength))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     return text;
 }
@@ -258,7 +320,8 @@ Range ParseToken(std::u16string_view input, unsigned& index, bool (*condition)(c
     }
     if (index == start) return std::nullopt;
     if (skipTrailingWhitespace) {
-        while (input[index - 1] == ' ') --index;
+        const bool isEveryHTTPSpaceSkipped = NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610;
+        while (isEveryHTTPSpaceSkipped ? IsHTTPSpace(input[index - 1]) : input[index - 1] == ' ') --index;
     }
     return input.substr(start, index - start);
 }
@@ -279,23 +342,28 @@ bool IsNotSemicolonOrEqualSign(char16_t c) {
     return c != ';' && c != '=';
 }
 
-std::u16string CollectHTTPQuotedString(std::u16string_view input, unsigned& index) {
+void AppendPiece(Text& builder, std::u16string_view piece, bool is8Bit) {
+    const bool isSingleLatin1 = piece.size() == 1 && piece.front() <= 0xFF;
+    builder.is8Bit = builder.is8Bit && (is8Bit || piece.empty() || isSingleLatin1);
+    builder.units.append(piece);
+}
+
+Text CollectHTTPQuotedString(const Text& contentType, unsigned& index) {
+    const std::u16string_view input = contentType.units;
     const unsigned length = static_cast<unsigned>(input.size());
     ++index;
-    std::u16string builder;
+    Text builder;
     while (true) {
         const unsigned start = index;
         ParseToken(input, index, IsNotQuoteOrBackslash, Mode::MimeSniff);
-        builder.append(input.substr(start, index - start));
+        AppendPiece(builder, input.substr(start, index - start), contentType.is8Bit);
         if (index >= length) break;
-        const char16_t quoteOrBackslash = input[index++];
-        if (quoteOrBackslash == '\\') {
-            if (index >= length) {
-                builder.push_back(quoteOrBackslash);
-                break;
-            }
-            builder.push_back(input[index++]);
-        } else break;
+        if (input[index++] != '\\') break;
+        if (index >= length) {
+            AppendPiece(builder, input.substr(index - 1, 1), contentType.is8Bit);
+            break;
+        }
+        AppendPiece(builder, input.substr(index++, 1), contentType.is8Bit);
     }
     return builder;
 }
@@ -333,6 +401,19 @@ unsigned DoubleHash(unsigned key) {
     return key;
 }
 
+class ProbeStep {
+public:
+    explicit ProbeStep(unsigned hash)
+        : m_isQuadratic(NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616)
+        , m_step(m_isQuadratic ? 1 : 1 | DoubleHash(hash)) {}
+
+    unsigned Next() { return m_isQuadratic ? m_step++ : m_step; }
+
+private:
+    bool m_isQuadratic;
+    unsigned m_step;
+};
+
 unsigned* Metadata(ParsedContentTypeParameter* table) {
     return reinterpret_cast<unsigned*>(table);
 }
@@ -359,7 +440,7 @@ ParsedContentTypeParameter* Probe(ParsedContentTypeParameter* table, const Strin
     const unsigned sizeMask = Metadata(table)[TableSizeMaskOffset];
     const unsigned hash = KeyHash(key);
     unsigned index = hash & sizeMask;
-    unsigned step = 0;
+    ProbeStep step(hash);
     while (true) {
         ParsedContentTypeParameter* entry = table + index;
         if (!entry->name) {
@@ -370,8 +451,7 @@ ParsedContentTypeParameter* Probe(ParsedContentTypeParameter* table, const Strin
             found = true;
             return entry;
         }
-        if (!step) step = 1 | DoubleHash(hash);
-        index = (index + step) & sizeMask;
+        index = (index + step.Next()) & sizeMask;
     }
 }
 
@@ -439,7 +519,7 @@ public:
 private:
     std::u16string_view Input() const { return m_input.units; }
     void SetContentType(std::u16string_view range, Mode mode);
-    void SetContentTypeParameter(std::u16string_view name, std::u16string_view value, Mode mode);
+    void SetContentTypeParameter(std::u16string_view name, const Text& value, Mode mode);
 
     ParsedContentType& m_target;
     Text m_input;
@@ -450,15 +530,15 @@ void Parser::SetContentType(std::u16string_view range, Mode mode) {
     NKWebKit::WtfAbi::Release(std::exchange(m_target.m_mimeType, MakeString(mimeType, m_input.is8Bit)));
 }
 
-void Parser::SetContentTypeParameter(std::u16string_view keyName, std::u16string_view keyValue, Mode mode) {
+void Parser::SetContentTypeParameter(std::u16string_view keyName, const Text& keyValue, Mode mode) {
     std::u16string name(keyName);
     if (mode == Mode::MimeSniff) {
         String original(MakeString(name, m_input.is8Bit));
-        if (Find(m_target.m_parameterValues, original.impl) || !IsValidHTTPToken(name) || !std::all_of(keyValue.begin(), keyValue.end(), IsQuotedStringTokenCharacter)) return;
+        if (Find(m_target.m_parameterValues, original.impl) || !IsValidHTTPToken(name) || !std::all_of(keyValue.units.begin(), keyValue.units.end(), IsQuotedStringTokenCharacter)) return;
         name = ASCIILowercase(name);
     }
     String nameString(MakeString(name, m_input.is8Bit));
-    String valueString(MakeString(keyValue, m_input.is8Bit));
+    String valueString(MakeString(keyValue.units, keyValue.is8Bit));
     SetParameter(m_target.m_parameterValues, nameString.impl, valueString.impl);
     AppendName(m_target.m_parameterNames, nameString.impl);
 }
@@ -500,11 +580,11 @@ bool Parser::Parse(Mode mode) {
             if (input[index++] == ';') continue;
         }
 
-        std::optional<std::u16string> parameterValue;
+        std::optional<Text> parameterValue;
         Range valueRange;
         if (index < length && input[index] == '"') {
             if (mode == Mode::MimeSniff) {
-                parameterValue = CollectHTTPQuotedString(input, index);
+                parameterValue = CollectHTTPQuotedString(m_input, index);
                 ParseToken(input, index, IsNotSemicolon, mode);
             } else valueRange = ParseQuotedString(input, index);
         } else valueRange = ParseToken(input, index, IsNotSemicolon, mode, mode == Mode::MimeSniff);
@@ -514,7 +594,7 @@ bool Parser::Parse(Mode mode) {
                 if (mode == Mode::MimeSniff) continue;
                 return false;
             }
-            parameterValue = std::u16string(*valueRange);
+            parameterValue = Text{std::u16string(*valueRange), m_input.is8Bit};
         }
 
         if (mode == Mode::Rfc2045 && index < length && input[index++] != ';') return false;
@@ -542,53 +622,114 @@ void Destroy(ParsedContentType& value) {
     value = {};
 }
 
+struct GuestTableMeta {
+    unsigned deletedCount;
+    unsigned keyCount;
+    unsigned tableSizeMask;
+    unsigned tableSize;
+};
+
+static_assert(std::is_trivially_copyable_v<GuestTableMeta>);
+static_assert(sizeof(GuestTableMeta) == MetadataSize);
+
+Text LookupGuestParameter(const ParsedContentTypeParameter* table, const Text& nameText, unsigned cachedHash, const char* function) {
+    if (!table) return {};
+    const auto tableAddress = reinterpret_cast<std::uintptr_t>(table);
+    if (tableAddress < MetadataSize) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    const auto meta = ReadGuestValue(reinterpret_cast<const GuestTableMeta*>(tableAddress - MetadataSize), function);
+    if (!meta.tableSize || (meta.tableSize & (meta.tableSize - 1)) != 0 || meta.tableSizeMask != meta.tableSize - 1)
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireReadableGuestBytes(table, static_cast<std::size_t>(meta.tableSize) * sizeof(ParsedContentTypeParameter), function);
+    unsigned hash = cachedHash;
+    if (!hash) {
+        const String hostKey(MakeString(nameText.units, nameText.is8Bit));
+        hash = KeyHash(hostKey.impl);
+    }
+    unsigned index = hash & meta.tableSizeMask;
+    ProbeStep step(hash);
+    for (unsigned probes = 0; probes < meta.tableSize; ++probes) {
+        const ParsedContentTypeParameter entry = ReadGuestValue(table + index, function);
+        if (!entry.name) return {};
+        const Text entryName = TextOfGuest(entry.name, function);
+        if (entryName.units == nameText.units) return TextOfGuest(entry.value, function);
+        index = (index + step.Next()) & meta.tableSizeMask;
+    }
+    NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
-extern "C" {
+struct ParsedValueGuard {
+    ParsedContentType& value;
+    bool committed = false;
 
-OptionalParsedContentType* APS5_VABI _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE(
-    OptionalParsedContentType* result, const String* contentType, Mode mode) {
-    if (!result || !contentType) throw std::invalid_argument("ParsedContentType::create requires a result and a content type");
-    if (mode != Mode::Rfc2045 && mode != Mode::MimeSniff) throw std::invalid_argument("ParsedContentType::create mode is out of range");
-    Text text = TextOf(contentType->impl);
+    ~ParsedValueGuard() {
+        if (!committed) {
+            try {
+                Destroy(value);
+            } catch (...) {
+            }
+        }
+    }
+};
+
+template<typename Layout>
+void Create(Layout* result, const String* contentType, Mode mode, const char* function) {
+    static_assert(std::is_trivially_copyable_v<Layout>);
+    static_assert(sizeof(Layout) == 48);
+    StringImpl* const inputImpl = ReadGuestValue(reinterpret_cast<StringImpl* const*>(contentType), function);
+    const Layout previousResult = ReadGuestValue(result, function);
+    RequireWritableGuestValue(result, function);
+    Text text = TextOfGuest(inputImpl, function);
     ParsedContentType value {};
-    if (mode == Mode::Rfc2045) value.m_contentType = Retain(contentType->impl);
+    ParsedValueGuard valueGuard{value};
+    if (mode == Mode::Rfc2045) value.m_contentType = RetainGuest(inputImpl, function);
     else {
         const std::u16string_view stripped = StripMatched(text.units, IsHTTPSpace);
-        if (stripped.size() == text.units.size()) value.m_contentType = Retain(contentType->impl);
+        if (stripped.size() == text.units.size()) value.m_contentType = RetainGuest(inputImpl, function);
         else {
             text.units = std::u16string(stripped);
             value.m_contentType = MakeString(text.units, text.is8Bit);
         }
     }
-    bool parsed = false;
-    try {
-        parsed = Parser(value, std::move(text)).Parse(mode);
-    } catch (...) {
-        Destroy(value);
-        throw;
-    }
-    if (!parsed) {
-        Destroy(value);
-        result->engaged = false;
-        return result;
-    }
-    result->engaged = true;
-    result->value = value;
+    const bool parsed = Parser(value, std::move(text)).Parse(mode);
+    Layout output = parsed ? Layout{} : previousResult;
+    output.hasValue = parsed;
+    if (parsed) output.value = value;
+    if (!TryPublishGuestValue(result, output, previousResult))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    valueGuard.committed = parsed;
+}
+
+}
+
+extern "C" {
+
+void* APS5_VABI _ZN7WebCore17ParsedContentType6createERKN3WTF6StringENS_4ModeE(void* result, const String* contentType, Mode mode) {
+    if (!result || !contentType) throw std::invalid_argument("ParsedContentType::create requires a result and a content type");
+    if (mode != Mode::Rfc2045 && mode != Mode::MimeSniff) throw std::invalid_argument("ParsedContentType::create mode is out of range");
+    const char* const function = __func__;
+    NKWebKit::WebCoreAbi::WithOptionalLayout<ParsedContentType>([&]<typename Layout>(std::type_identity<Layout>) {
+        Create(static_cast<Layout*>(result), contentType, mode, function);
+    });
     return result;
 }
 
 String APS5_VABI _ZNK7WebCore17ParsedContentType9serializeEv(const ParsedContentType* self) {
     if (!self) throw std::invalid_argument("ParsedContentType::serialize requires an object");
-    Text mimeType = TextOf(self->m_mimeType);
+    const ParsedContentType local = ReadGuestValue(self, __func__);
+    Text mimeType = TextOfGuest(local.m_mimeType, __func__);
     std::u16string builder = std::move(mimeType.units);
     bool is8Bit = mimeType.is8Bit;
-    for (unsigned index = 0; index < self->m_parameterNames.size; ++index) {
-        StringImpl* nameImpl = self->m_parameterNames.buffer[index];
+    if (local.m_parameterNames.size > local.m_parameterNames.capacity)
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (local.m_parameterNames.size) {
+        RequireReadableGuestBytes(local.m_parameterNames.buffer, static_cast<std::size_t>(local.m_parameterNames.size) * sizeof(StringImpl*), __func__);
+    }
+    for (unsigned index = 0; index < local.m_parameterNames.size; ++index) {
+        StringImpl* const nameImpl = ReadGuestValue(local.m_parameterNames.buffer + index, __func__);
         if (!nameImpl) throw std::invalid_argument("ParsedContentType parameter name is null");
-        const Text name = TextOf(nameImpl);
-        const ParsedContentTypeParameter* entry = Find(self->m_parameterValues, nameImpl);
-        const Text value = TextOf(entry ? entry->value : nullptr);
+        unsigned nameHash = 0;
+        const Text name = TextOfGuest(nameImpl, __func__, &nameHash);
+        const Text value = LookupGuestParameter(local.m_parameterValues, name, nameHash, __func__);
         is8Bit = is8Bit && name.is8Bit && value.is8Bit;
         builder.push_back(';');
         builder.append(name.units);

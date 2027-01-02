@@ -72,11 +72,27 @@ configure_windows_unwind(agc_command_tests)
 if(BUILD_TESTING)
     set_target_properties(agc_command_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_initialization COMMAND agc_command_tests defaults)
+    add_test(NAME agc_initialization_zero COMMAND agc_command_tests defaults-zero)
     add_test(NAME agc_commands COMMAND agc_command_tests)
     if(WIN32)
-        set_tests_properties(agc_initialization agc_commands PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_initialization agc_initialization_zero agc_commands PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+endif()
+
+add_test_executable(agc_queue_reset_tests EXCLUDE_FROM_ALL tests/QueueReset.cpp)
+target_include_directories(agc_queue_reset_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_queue_reset_tests PRIVATE libSceAgc libc)
+configure_windows_unwind(agc_queue_reset_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_queue_reset_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    foreach(mode IN ITEMS uninitialized initialized zero growth cache)
+        add_test(NAME agc_queue_reset_${mode} COMMAND agc_queue_reset_tests ${mode})
+        if(WIN32)
+            set_tests_properties(agc_queue_reset_${mode} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
 endif()
 
 add_test_executable(agc_atomic_gds_size_tests EXCLUDE_FROM_ALL tests/AtomicGdsSize.cpp)
@@ -116,6 +132,21 @@ if(BUILD_TESTING)
         set_tests_properties(agc_rewind_patch PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+endif()
+
+add_test_executable(agc_acb_initialize_hardware_tests EXCLUDE_FROM_ALL tests/AcbInitializeHardware.cpp)
+target_include_directories(agc_acb_initialize_hardware_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_acb_initialize_hardware_tests PRIVATE libSceAgc libc)
+configure_windows_unwind(agc_acb_initialize_hardware_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_acb_initialize_hardware_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    foreach(mode uninitialized 0 8 10 13)
+        add_test(NAME agc_acb_initialize_hardware_${mode} COMMAND agc_acb_initialize_hardware_tests ${mode})
+        if(WIN32)
+            set_tests_properties(agc_acb_initialize_hardware_${mode} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
 endif()
 
 add_test_executable(agc_draw_index_multi_instanced_tests EXCLUDE_FROM_ALL tests/DrawIndexMultiInstanced.cpp)
@@ -237,9 +268,30 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_library(agc_test_packet OBJECT EXCLUDE_FROM_ALL
+        Command/src/Packet.cpp
+)
+add_library(agc_test_memory OBJECT EXCLUDE_FROM_ALL
+        Command/src/Memory.cpp
+)
+add_library(agc_test_control OBJECT EXCLUDE_FROM_ALL
+        Command/src/Control.cpp
+)
+add_library(agc_test_branch OBJECT EXCLUDE_FROM_ALL
+        Cb/src/Branch.cpp
+)
+add_library(agc_test_data OBJECT EXCLUDE_FROM_ALL
+        Acb/src/Memory.cpp
+        DcbFlow/src/Memory.cpp
+)
+foreach(target IN ITEMS agc_test_packet agc_test_memory agc_test_control agc_test_branch agc_test_data)
+    target_include_directories(${target} PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(${target} PRIVATE libSceAgcDriver libc)
+endforeach()
+
 add_test_executable(agc_register_command_tests EXCLUDE_FROM_ALL
         tests/RegisterCommands.cpp
-        Command/src/Packet.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
         Cb/src/Registers.cpp
         DcbState/src/Registers.cpp
         Patch/src/IndirectRegisters.cpp
@@ -258,10 +310,10 @@ endif()
 
 add_test_executable(agc_cb_cond_write_tests EXCLUDE_FROM_ALL
         tests/CbCondWrite.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Command/src/Control.cpp
-        Cb/src/Branch.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_control>
+        $<TARGET_OBJECTS:agc_test_branch>
 )
 target_include_directories(agc_cb_cond_write_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_cb_cond_write_tests PRIVATE libSceAgcDriver libc)
@@ -301,6 +353,23 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_test_executable(agc_end_of_pipe_address_header_read_tests EXCLUDE_FROM_ALL
+        tests/EndOfPipeAddressHeaderRead.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        Patch/src/QueueEndOfPipeAction.cpp
+)
+target_include_directories(agc_end_of_pipe_address_header_read_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_end_of_pipe_address_header_read_tests PRIVATE libSceAgcDriver libc)
+configure_windows_unwind(agc_end_of_pipe_address_header_read_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_end_of_pipe_address_header_read_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    add_test(NAME agc_end_of_pipe_address_header_read COMMAND agc_end_of_pipe_address_header_read_tests)
+    if(WIN32)
+        set_tests_properties(agc_end_of_pipe_address_header_read PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
 add_test_executable(agc_end_of_pipe_type_patch_tests EXCLUDE_FROM_ALL tests/EndOfPipeActionType.cpp)
 target_include_directories(agc_end_of_pipe_type_patch_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_end_of_pipe_type_patch_tests PRIVATE libSceAgc libc)
@@ -314,10 +383,23 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_test_executable(agc_release_mem_tests EXCLUDE_FROM_ALL tests/ReleaseMem.cpp)
+target_include_directories(agc_release_mem_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_release_mem_tests PRIVATE libSceAgc libc)
+configure_windows_unwind(agc_release_mem_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_release_mem_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    add_test(NAME agc_release_mem COMMAND agc_release_mem_tests)
+    if(WIN32)
+        set_tests_properties(agc_release_mem PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
 add_test_executable(agc_branch_patch_tests EXCLUDE_FROM_ALL
         tests/BranchPatch.cpp
-        Command/src/Packet.cpp
-        Cb/src/Branch.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_branch>
         Patch/src/Branch.cpp
 )
 target_include_directories(agc_branch_patch_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -334,8 +416,8 @@ endif()
 
 add_test_executable(agc_predication_tests EXCLUDE_FROM_ALL
         tests/Predication.cpp
-        Command/src/Packet.cpp
-        Command/src/Control.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_control>
         DcbState/src/Predication.cpp
         DcbDraw/src/IndexBuffer.cpp
         Predication/src/Predication.cpp
@@ -381,6 +463,20 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_test_executable(agc_default_cx_state_range_tests EXCLUDE_FROM_ALL tests/DefaultCxStateRange.cpp)
+target_include_directories(agc_default_cx_state_range_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_default_cx_state_range_tests PRIVATE libSceAgc libc)
+configure_windows_unwind(agc_default_cx_state_range_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_default_cx_state_range_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    add_test(NAME agc_default_cx_state_range COMMAND agc_default_cx_state_range_tests)
+    set_tests_properties(agc_default_cx_state_range PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_default_cx_state_range PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
 add_test_executable(agc_context_state_size_tests EXCLUDE_FROM_ALL tests/ContextStateSize.cpp)
 target_include_directories(agc_context_state_size_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_context_state_size_tests PRIVATE libSceAgc libc)
@@ -392,6 +488,38 @@ if(BUILD_TESTING)
         set_tests_properties(agc_context_state_size_tests PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+endif()
+
+add_test_executable(agc_context_default_push_tests EXCLUDE_FROM_ALL tests/ContextDefaultPush.cpp)
+target_include_directories(agc_context_default_push_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_context_default_push_tests PRIVATE libSceAgc libSceAgcDriver libc)
+configure_windows_unwind(agc_context_default_push_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_context_default_push_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    foreach(mode IN ITEMS uninitialized 0 10 13)
+        add_test(NAME agc_context_default_push_${mode} COMMAND agc_context_default_push_tests ${mode})
+        set_tests_properties(agc_context_default_push_${mode} PROPERTIES TIMEOUT 30)
+        if(WIN32)
+            set_tests_properties(agc_context_default_push_${mode} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()
+
+add_test_executable(agc_context_default_restore_tests EXCLUDE_FROM_ALL tests/ContextDefaultRestore.cpp)
+target_include_directories(agc_context_default_restore_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_context_default_restore_tests PRIVATE libSceAgc libSceAgcDriver libc)
+configure_windows_unwind(agc_context_default_restore_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_context_default_restore_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    foreach(mode IN ITEMS uninitialized 0 8 10 13)
+        add_test(NAME agc_context_default_restore_${mode} COMMAND agc_context_default_restore_tests ${mode})
+        set_tests_properties(agc_context_default_restore_${mode} PROPERTIES TIMEOUT 30)
+        if(WIN32)
+            set_tests_properties(agc_context_default_restore_${mode} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
 endif()
 
 add_test_executable(agc_wait_on_address_size_tests EXCLUDE_FROM_ALL tests/WaitOnAddressSize.cpp)
@@ -491,10 +619,9 @@ endif()
 
 add_test_executable(agc_dma_data_tests EXCLUDE_FROM_ALL
         tests/DmaData.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Acb/src/Memory.cpp
-        DcbFlow/src/Memory.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_data>
         Patch/src/Dma.cpp
 )
 target_include_directories(agc_dma_data_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -511,10 +638,9 @@ endif()
 
 add_test_executable(agc_write_data_patch_tests EXCLUDE_FROM_ALL
         tests/WriteDataPatch.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Acb/src/Memory.cpp
-        DcbFlow/src/Memory.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_data>
         Patch/src/WaitRegMem.cpp
 )
 target_include_directories(agc_write_data_patch_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -531,10 +657,9 @@ endif()
 
 add_test_executable(agc_prime_utcl2_tests EXCLUDE_FROM_ALL
         tests/PrimeUtcl2.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Acb/src/Memory.cpp
-        DcbFlow/src/Memory.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_data>
         DcbState/src/Display.cpp
 )
 target_include_directories(agc_prime_utcl2_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -551,9 +676,9 @@ endif()
 
 add_test_executable(agc_cond_exec_patch_tests EXCLUDE_FROM_ALL
         tests/CondExecPatch.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Command/src/Control.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_control>
         DcbFlow/src/Sync.cpp
         Acb/src/Sync.cpp
         Patch/src/CondExec.cpp

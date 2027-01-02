@@ -1,3 +1,5 @@
+#include "GuardedBuffer.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -75,6 +77,38 @@ void TestSizeAndTime() {
     Require(_ZNSt10filesystem10_File_sizeEPKcPi_nid_postfix(At("missing").c_str(), reinterpret_cast<int*>(0x10)) == UINT64_MAX, "size of a missing file with an unwritable error output");
 }
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const GuestFaultError&) {
+        return true;
+    }
+    return false;
+}
+
+void TestInaccessibleDirectoryOutputs() {
+    std::filesystem::create_directory(At("faulting"));
+    Write(At("faulting/abc"), 1);
+    auto* const unmappedName = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    auto* const unmappedInteger = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    char name[260];
+    int error = -1;
+    int type = -1;
+    const auto path = At("faulting");
+    Require(Faults([&] { _ZNSt10filesystem9_Open_dirERA260_cPKcRiRNS_9file_typeE_nid_postfix(name, At("missing").c_str(), unmappedInteger, &type); }), "a missing directory with an unwritable error");
+    Require(Faults([&] { _ZNSt10filesystem9_Open_dirERA260_cPKcRiRNS_9file_typeE_nid_postfix(name, path.c_str(), unmappedInteger, &type); }), "open a directory with an unwritable error");
+    Require(Faults([&] { _ZNSt10filesystem9_Open_dirERA260_cPKcRiRNS_9file_typeE_nid_postfix(name, path.c_str(), &error, unmappedInteger); }), "open a directory with an unwritable type");
+    Require(Faults([&] { _ZNSt10filesystem9_Open_dirERA260_cPKcRiRNS_9file_typeE_nid_postfix(unmappedName, path.c_str(), &error, &type); }), "open a directory with an unwritable name");
+    GuardedBuffer pages;
+    char* const edge = pages.At<char>(4);
+    void* handle = _ZNSt10filesystem9_Open_dirERA260_cPKcRiRNS_9file_typeE_nid_postfix(edge, path.c_str(), &error, &type);
+    Require(handle != nullptr && std::strcmp(edge, "abc") == 0, "a name that fits before a guard page");
+    Require(Faults([&] { _ZNSt10filesystem9_Read_dirERA260_cPvRNS_9file_typeE_nid_postfix(name, handle, unmappedInteger); }), "read a directory with an unwritable type");
+    Require(Faults([&] { _ZNSt10filesystem9_Read_dirERA260_cPvRNS_9file_typeE_nid_postfix(unmappedName, handle, &type); }), "read a directory with an unwritable name");
+    Require(_ZNSt10filesystem10_Close_dirEPv_nid_postfix(handle) == 0, "close the directory after the faults");
+}
+
 void TestDirectories() {
     Require(_ZNSt10filesystem9_Make_dirEPKcS1__nid_postfix(At("made").c_str(), nullptr) == 1, "make a directory");
     Require(_ZNSt10filesystem9_Make_dirEPKcS1__nid_postfix(At("made").c_str(), nullptr) == 0, "make an existing directory");
@@ -106,10 +140,26 @@ void TestFiles() {
     Require(_ZNSt10filesystem6_ChmodEPKcNS_5permsE_nid_postfix(At("missing").c_str(), 0600) == -1, "chmod of a missing file");
     Require(_ZNSt10filesystem7_UnlinkEPKc_nid_postfix(At("made/one").c_str()) == 0, "unlink");
     Require(_ZNSt10filesystem7_UnlinkEPKc_nid_postfix(At("made/one").c_str()) == NoSuchFile, "unlink a missing file");
+}
+
+void TestCurrentDirectory() {
+    const auto directory = At("current");
+    Require(std::filesystem::create_directory(directory), "create a working directory");
+    Require(chdir_nid_postfix(directory.c_str()) == 0, "enter the working directory");
     char current[260];
-    char expected[256];
-    Require(getcwd_nid_postfix(expected, sizeof(expected)) != nullptr, "getcwd");
-    Require(_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(current) && std::strcmp(current, expected) == 0, "current directory");
+    std::memset(current, 'x', sizeof(current));
+    const auto expected = "/" + directory;
+    *__error_nid_postfix() = 71;
+    Require(_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(current) && expected == current, "current directory");
+    Require(current[expected.size() + 1] == 'x' && *__error_nid_postfix() == 71, "the path copy preserves the tail and errno");
+    Require(!_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(nullptr), "a null current directory output");
+
+    Require(std::filesystem::remove(directory), "remove the working directory");
+    std::memset(current, 'x', sizeof(current));
+    Require(!_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(current), "a missing working directory");
+    Require(current[0] == '\0' && current[1] == 'x' && *__error_nid_postfix() == NoSuchFile, "a failed lookup clears only the first byte and preserves the error");
+    Require(!_ZNSt10filesystem12_Current_getERA260_c_nid_postfix(nullptr) && *__error_nid_postfix() == NoSuchFile, "a missing working directory with a null output");
+    Require(chdir_nid_postfix("/") == 0, "return to the root directory");
 }
 
 }
@@ -120,7 +170,9 @@ int main() {
     TestStat();
     TestSizeAndTime();
     TestDirectories();
+    TestInaccessibleDirectoryOutputs();
     TestFiles();
+    TestCurrentDirectory();
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
     return 0;

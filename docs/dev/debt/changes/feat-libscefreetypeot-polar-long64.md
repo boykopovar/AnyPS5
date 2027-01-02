@@ -1,0 +1,5 @@
+# libSceFreeTypeOt
+
+## change [FT_Vector_Length, FT_Vector_Polarize, FT_Vector_From_Polar, FT_Vector_Rotate]
+
+- [FT_Vector_Length, FT_Vector_Polarize, FT_Vector_From_Polar, FT_Vector_Rotate](../../../core/libs/prx/libSceFreeTypeOt/src/Polar.cpp) (libSceFreeTypeOt) - console prototypes are unverified. The CORDIC follows 2.4.11 [fttrigon.c](https://github.com/freetype/freetype/blob/c6a66b49e64e9a21c013f23c867d238cf1aa98cb/src/base/fttrigon.c), the version `FT_Library_Version` reported on a console in [#15865](https://github.com/boykopovar/AnyPS5/pull/15865), with the `FT_LONG64` downscale: ftcalc.c, built into the same ftbase object, shows that build on the console ([#23823](https://github.com/boykopovar/AnyPS5/pull/23823)). Components of 2^32 or more are shifted right by 4, as its normalization does; an INT64_MIN component or a downscale product above INT64_MAX overflows there and throws before writing. Turns beyond ±90° are reduced by whole half turns instead of the source's loop. Null pointers that 2.4.11 dereferences throw before anything is written.

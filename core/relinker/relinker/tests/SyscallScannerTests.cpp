@@ -20,6 +20,19 @@ const Bytes kConstantStub = {
     0xC3,
 };
 
+const Bytes kPathconfStub = {
+    0x48, 0xC7, 0xC0, 0xBF, 0x00, 0x00, 0x00,
+    0x49, 0x89, 0xCA,
+    0x0F, 0x05,
+    0xC3,
+};
+
+Bytes NumberedStub(const std::uint32_t number) {
+    Bytes code = kConstantStub;
+    for (std::size_t index = 0; index < sizeof(number); ++index) code[3 + index] = static_cast<std::uint8_t>(number >> (index * 8));
+    return code;
+}
+
 const Bytes kUnsignedStub = {
     0xB8, 0x39, 0x00, 0x00, 0x00,
     0x0F, 0x05,
@@ -229,10 +242,12 @@ void RequireHint(const std::string& binary, const Bytes& code, const bool expect
 }
 
 void RequireSdkStubsAreTrapped(const std::string& binary) {
-    Bytes code = kConstantStub;
+    Bytes code = NumberedStub(20);
     const auto numberedOffset = code.size() - 3u;
     code.insert(code.end(), kSdkGenericStub.begin(), kSdkGenericStub.end());
     const auto genericOffset = kConstantStub.size() + kSdkGenericStub.size() - 3u;
+    code.insert(code.end(), kPathconfStub.begin(), kPathconfStub.end());
+    const auto pathconfOffset = kConstantStub.size() + kSdkGenericStub.size() + kPathconfStub.size() - 3u;
     const TempDirectory directory;
     const auto input = directory.Path() / "input.elf";
     const auto output = directory.Path() / "output.elf";
@@ -244,6 +259,43 @@ void RequireSdkStubsAreTrapped(const std::string& binary) {
             "Relinker did not replace the numbered SDK syscall with UD2");
     require(Read<std::uint16_t>(relinked, kCodeOffset + genericOffset) == 0x0B0Fu,
             "Relinker did not replace the generic SDK syscall with UD2");
+    require(Read<std::uint16_t>(relinked, kCodeOffset + pathconfOffset) == 0x0B0Fu,
+            "Relinker did not replace the unimported pathconf SDK syscall with UD2 under trap mode");
+}
+
+void RequireUnimportedPathconfStubFails(const std::string& binary) {
+    const TempDirectory directory;
+    const auto input = directory.Path() / "input.elf";
+    const auto output = directory.Path() / "output.elf";
+    WriteFile(input, MakeExecutable(kPathconfStub));
+    const auto run = RunRelinker(binary, {"--skip-sce-module", input.string(), output.string()}, directory.Path() / "relinker.log");
+    require(run.ExitCode != 0, "Relinker accepted unimported pathconf stub without trap mode:\n" + run.Output);
+    require(run.Output.find("Homebrew ps5-payload-dev syscall stub 191 cannot be routed: missing libkernel pathconf import") != std::string::npos,
+            "Relinker did not report missing pathconf import:\n" + run.Output);
+}
+
+void RequireRoutedStubsNeedAnImport(const std::string& binary) {
+    for (const auto& [number, name] : {std::pair<std::uint32_t, std::string>{9, "link"}, {57, "symlink"}, {58, "readlink"}, {191, "pathconf"}}) {
+        const auto output = RunScanner(binary, NumberedStub(number));
+        require(output.find("Routing SDK syscall stub") == std::string::npos,
+                "Relinker reported a route for SDK syscall stub " + std::to_string(number) + ", which it cannot route:\n" + output);
+        require(output.find("Homebrew ps5-payload-dev syscall stub " + std::to_string(number) + " cannot be routed: missing libkernel " + name + " import") != std::string::npos,
+                "Relinker did not report the missing " + name + " import:\n" + output);
+        require(output.find("--trap-sdk-syscall-stubs replaces the stub's syscall with UD2") != std::string::npos,
+                "Relinker did not name --trap-sdk-syscall-stubs for the unroutable stub " + std::to_string(number) + ":\n" + output);
+        require(output.find("Forbidden syscall instruction") == std::string::npos,
+                "Relinker reported routed SDK syscall stub " + std::to_string(number) + " as an unknown syscall:\n" + output);
+    }
+}
+
+void RequireOtherNumberedStubsAreNotRouted(const std::string& binary) {
+    for (const std::uint32_t number : {0u, 8u, 10u, 20u, 56u, 59u, 190u, 192u, 0x109u, 0x10009u, 0xBF00u}) {
+        const auto output = RunScanner(binary, NumberedStub(number));
+        require(output.find("Forbidden syscall instruction at code offset 0x") != std::string::npos && output.find(kStubHint) != std::string::npos,
+                "Relinker did not refuse numbered SDK stub " + std::to_string(number) + " with the trap hint:\n" + output);
+        require(output.find("Routing SDK syscall stub") == std::string::npos,
+                "Relinker routed numbered SDK stub " + std::to_string(number) + ":\n" + output);
+    }
 }
 
 void RequireInterruptTableIsTrapped(const std::string& binary) {
@@ -284,9 +336,9 @@ void RequireUnknownSyscallsStillFail(const std::string& binary) {
 int main(const int argc, char** argv) {
     try {
         require(argc == 2, "usage: syscall_scanner_tests <relinker>");
-        const std::string binary = argv[1];
+        const std::string binary = RelinkerArgument(argv);
 
-        RequireNumber(binary, kConstantStub, "syscall number 9", "64-bit constant stub");
+        RequireNumber(binary, NumberedStub(20), "syscall number 20", "64-bit constant stub");
         RequireNumber(binary, kUnsignedStub, "syscall number 57", "32-bit constant stub");
         RequireNumber(binary, kInt80Stub, "syscall number 11", "int 0x80 stub");
         RequireNumber(binary, kSignExtendedStub, "syscall number 18446744073709551615", "negative 32-bit constant stub");
@@ -313,12 +365,15 @@ int main(const int argc, char** argv) {
         RequireNumber(binary, kPrefixedConstantStub, "syscall number 9", "prefixed constant stub");
         RequireNoNumber(binary, kPrefixedClobberedStub, "prefixed stub whose intervening instruction writes rax");
 
-        RequireHint(binary, kConstantStub, true, "numbered SDK stub");
+        RequireHint(binary, NumberedStub(20), true, "numbered SDK stub");
         RequireHint(binary, kSdkGenericStub, true, "generic SDK stub");
         for (const auto* bare : {&kUnsignedStub, &kRegisterStub, &kInt80Stub, &kSysenterStub, &kSysretStub, &kClobberedStub, &kPrefixedConstantStub})
             RequireHint(binary, *bare, false, "bare syscall");
 
         RequireSdkStubsAreTrapped(binary);
+        RequireUnimportedPathconfStubFails(binary);
+        RequireRoutedStubsNeedAnImport(binary);
+        RequireOtherNumberedStubsAreNotRouted(binary);
         RequireUnknownSyscallsStillFail(binary);
 
         RequireInterruptTableIsTrapped(binary);

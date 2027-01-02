@@ -190,6 +190,13 @@ static void CheckNumberSyntax(const std::filesystem::path& path) {
 static void CheckUtf8(const std::filesystem::path& path) {
     const std::string prefix = R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":")";
     const std::string suffix = R"("}}})";
+    const std::string bom = "\xEF\xBB\xBF";
+    Require(ParseText(path, bom + prefix + "Example" + suffix).title == "Example", "UTF-8 byte order mark rejected");
+    for (const auto& start : {bom + bom, " " + bom}) {
+        bool rejected = false;
+        try { ParseText(path, start + prefix + "Example" + suffix); } catch (const std::exception&) { rejected = true; }
+        Require(rejected, "Accepted a misplaced UTF-8 byte order mark");
+    }
     for (const auto& title : {std::string("ASCII"), std::string("\xC2\x80"), std::string("\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0"),
                               std::string("\xF0\x9F\x8E\xAE"), std::string("\xF4\x8F\xBF\xBF")}) {
         Require(ParseText(path, prefix + title + suffix).title == title, "Valid UTF-8 title changed");

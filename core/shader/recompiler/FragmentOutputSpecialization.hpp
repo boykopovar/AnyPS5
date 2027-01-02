@@ -3,6 +3,7 @@
 
 #include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
+#include "SpirvBackend/src/SpirvInstructionOperands.hpp"
 #include <array>
 #include <initializer_list>
 #include <limits>
@@ -19,6 +20,7 @@ namespace ShaderRecompiler {
 inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uint32_t> words, std::span<const PipelineSpecializationConstant> constants, const std::set<std::uint32_t>& specializedIds) {
     namespace Code = ReversedBlendCode;
     std::set<std::uint32_t> packed;
+    std::set<std::uint32_t> signedPacked;
     bool dualSource = false;
     std::uint32_t reversed = 0;
     for (const auto& constant : constants) {
@@ -32,8 +34,9 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
             reversed = constant.value;
         }
         if (constant.id < PipelineSpecialization::ExportPackingBase || constant.id >= PipelineSpecialization::ExportPackingBase + 8u) continue;
-        if (constant.value > static_cast<std::uint32_t>(ColorExportPacking::UintMask10_10_10_2)) throw std::runtime_error("invalid prepared fragment export packing");
-        if (constant.value != static_cast<std::uint32_t>(ColorExportPacking::None)) packed.insert(constant.id - PipelineSpecialization::ExportPackingBase);
+        if (constant.value > static_cast<std::uint32_t>(LastColorExportPacking)) throw std::runtime_error("invalid prepared fragment export packing");
+        if (constant.value != static_cast<std::uint32_t>(ColorExportPacking::None) && !TruncatesUnorm(static_cast<ColorExportPacking>(constant.value))) packed.insert(constant.id - PipelineSpecialization::ExportPackingBase);
+        if (constant.value == static_cast<std::uint32_t>(ColorExportPacking::Sint)) signedPacked.insert(constant.id - PipelineSpecialization::ExportPackingBase);
     }
     if (packed.empty() && !dualSource && reversed == 0u) return words;
     if (words.size() < 5u || words[0] != spv::MagicNumber) throw std::runtime_error("invalid fragment output specialization module");
@@ -43,9 +46,8 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
     std::map<std::vector<std::uint32_t>, std::uint32_t> types;
     std::map<std::uint32_t, std::uint32_t> outputs;
     for (std::size_t cursor = 5; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
         const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
-        if (count == 0u || count > words.size() - cursor) throw std::runtime_error("truncated fragment output specialization instruction");
         if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationLocation) locations.emplace(words[cursor + 1u], words[cursor + 3u]);
         if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationIndex) indexed.insert(words[cursor + 1u]);
         if ((op == spv::OpTypeInt || op == spv::OpTypeFloat || op == spv::OpTypeVector || op == spv::OpTypePointer) && count >= 3u) {
@@ -78,12 +80,14 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
         return variable;
     };
     std::set<std::uint32_t> retyped;
+    std::set<std::uint32_t> signedRetyped;
     for (const auto location : packed) {
         const auto variable = output(location);
         if (variable == 0u) continue;
         if (!specializedIds.contains(PipelineSpecialization::ExportPackingBase + location)) throw std::runtime_error("fragment output " + std::to_string(location) + " has no color export packing path");
         if (!floatVectorPointer(outputs.at(variable))) throw std::runtime_error("packed fragment output " + std::to_string(location) + " is not a float4");
         retyped.insert(variable);
+        if (signedPacked.contains(location)) signedRetyped.insert(variable);
     }
     const auto secondSource = dualSource ? output(1u) : 0u;
     if (retyped.contains(secondSource)) throw std::runtime_error("the second dual-source blend color cannot be packed");
@@ -117,6 +121,9 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
     const auto wordType = retyped.empty() ? 0u : declare({spv::OpTypeInt, 32u, 0u});
     const auto vectorType = retyped.empty() ? 0u : declare({spv::OpTypeVector, wordType, 4u});
     const auto pointerType = retyped.empty() ? 0u : declare({spv::OpTypePointer, spv::StorageClassOutput, vectorType});
+    const auto signedWordType = signedRetyped.empty() ? 0u : declare({spv::OpTypeInt, 32u, 1u});
+    const auto signedVectorType = signedRetyped.empty() ? 0u : declare({spv::OpTypeVector, signedWordType, 4u});
+    const auto signedPointerType = signedRetyped.empty() ? 0u : declare({spv::OpTypePointer, spv::StorageClassOutput, signedVectorType});
     const auto colorType = blended == 0u ? 0u : key(outputs.at(blended))[2];
     const auto floatType = blended == 0u ? 0u : key(colorType)[1];
     const auto zero = blended == 0u ? 0u : allocate();
@@ -135,13 +142,13 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
     };
     bool inserted = false;
     for (std::size_t cursor = 5; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
         const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
         const auto operand = [&](std::size_t index) { return index < count ? words[cursor + index] : 0u; };
         if (op == spv::OpVariable && retyped.contains(operand(2u))) {
             if (count != 4u) throw std::runtime_error("a packed fragment output has an initializer");
             std::vector<std::uint32_t> variable(words.begin() + cursor, words.begin() + cursor + count);
-            variable[1] = pointerType;
+            variable[1] = signedRetyped.contains(operand(2u)) ? signedPointerType : pointerType;
             variables.push_back(std::move(variable));
             cursor += count;
             continue;
@@ -158,6 +165,7 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
             continue;
         }
         if (op == spv::OpEntryPoint && secondColor != 0u) {
+            if (count == std::numeric_limits<std::uint16_t>::max()) throw std::runtime_error("fragment output specialization entry point word count overflow");
             result.push_back(((count + 1u) << 16u) | spv::OpEntryPoint);
             result.insert(result.end(), words.begin() + cursor + 1u, words.begin() + cursor + count);
             result.push_back(secondColor);
@@ -172,7 +180,7 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
         if (op == spv::OpStore && count >= 3u && retyped.contains(operand(1u))) {
             if (bound == std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("fragment output specialization module ID overflow");
             const auto bits = bound++;
-            result.insert(result.end(), {(4u << 16u) | spv::OpBitcast, vectorType, bits, operand(2u)});
+            result.insert(result.end(), {(4u << 16u) | spv::OpBitcast, signedRetyped.contains(operand(1u)) ? signedVectorType : vectorType, bits, operand(2u)});
             result.insert(result.end(), words.begin() + cursor, words.begin() + cursor + count);
             result[result.size() - count + 2u] = bits;
             cursor += count;

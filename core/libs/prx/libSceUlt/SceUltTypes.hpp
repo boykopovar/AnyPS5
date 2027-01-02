@@ -1,6 +1,8 @@
 #ifndef CORE_LIBS_PRX_LIBSCEULT_SCEULTTYPES_HPP
 #define CORE_LIBS_PRX_LIBSCEULT_SCEULTTYPES_HPP
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -62,6 +64,17 @@ struct alignas(8) UltCommonOptParam {
 };
 
 static_assert(sizeof(UltCommonOptParam) == 128);
+
+constexpr std::array<std::uint32_t, 3> UltOptParamHeader{0x6C696275, 0x6C746D61, 0x67696300};
+
+inline int InitializeCommonOptParam(UltOptParam* optParam, std::uint32_t buildVersion) {
+    if (optParam == nullptr) return ULT_ERROR_NULL;
+    UltCommonOptParam initial{};
+    std::copy(UltOptParamHeader.begin(), UltOptParamHeader.end(), initial.header);
+    initial.buildVersion = buildVersion;
+    if (!GuestCopyOut_nid_no_patch(optParam, &initial, sizeof(initial))) return ULT_ERROR_NULL;
+    return ULT_OK;
+}
 
 struct UltWaitingThreadInfo {
     std::uint64_t size;
@@ -352,6 +365,7 @@ struct UltQueueDataPoolState {
     std::vector<std::uint32_t> _next;
     std::uint32_t _free = UINT32_MAX;
     std::uint32_t _queues = 0;
+    std::uint32_t _waitingPushers = 0;
     std::uint32_t _numData = 0;
     std::uint64_t _dataSize = 0;
     std::uint32_t _numQueueObject = 0;

@@ -1,6 +1,6 @@
 #include "prx/libSceUsbStorageDialog/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
-#include <atomic>
+#include <mutex>
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
@@ -12,23 +12,23 @@
 
 namespace {
 
-std::atomic<int> g_status{COMMON_DIALOG_STATUS_NONE};
-std::uint32_t g_sdkVersion = 0;
-std::atomic_bool g_closed{false};
+struct DialogState {
+    int status = COMMON_DIALOG_STATUS_NONE;
+    std::uint32_t sdkVersion = 0;
+    bool closed = false;
+};
+
+std::mutex g_mutex;
+DialogState g_dialog;
 
 }
 
 extern "C" {
 
 int APS5_VABI sceUsbStorageDialogInitialize(void) {
-    if (g_status.load() != COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
-    const auto* process = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
-    std::uint32_t sdkVersion;
-    std::memcpy(&sdkVersion, process + 16, sizeof(sdkVersion));
-    int expected = COMMON_DIALOG_STATUS_NONE;
-    if (!g_status.compare_exchange_strong(expected, COMMON_DIALOG_STATUS_INITIALIZED)) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
-    g_sdkVersion = sdkVersion;
-    g_closed = false;
+    std::lock_guard lock(g_mutex);
+    if (g_dialog.status != COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
+    g_dialog = {COMMON_DIALOG_STATUS_INITIALIZED, ApplicationCompiledSdkVersion(), false};
     return 0;
 }
 
@@ -38,57 +38,68 @@ int APS5_VABI sceUsbStorageDialogOpen(const UsbStorageDialogParam* param) {
     const int savedErrno = errno;
     if (!GuestCopyIn_nid_no_patch(&local, param, sizeof(local))) {
         errno = savedErrno;
-        return COMMON_DIALOG_ERROR_ARG_NULL;
+        GuestFault_nid_no_patch(__func__);
     }
     errno = savedErrno;
     if (!ValidateCommonDialogBaseParam(local.base, reinterpret_cast<std::uintptr_t>(param))) return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
-    const int status = g_status.load();
-    if (status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    {
+        std::lock_guard lock(g_mutex);
+        if (g_dialog.status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    }
     UserServiceLoginUserIdList users{};
-    if (local.userId == -1 || sceUserServiceGetLoginUserIdList(&users) != 0 || std::find(std::begin(users.user_id), std::end(users.user_id), local.userId) == std::end(users.user_id)) return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
+    const bool loggedIn = local.userId != -1 && sceUserServiceGetLoginUserIdList(&users) == 0 &&
+        std::find(std::begin(users.user_id), std::end(users.user_id), local.userId) != std::end(users.user_id);
+    std::lock_guard lock(g_mutex);
+    if (g_dialog.status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    if (!loggedIn) return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
     if (local.path[1023] != 0 || local.path[0] == 0) return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
-    if (g_sdkVersion >= 0x04500000 && (std::strpbrk(local.path, ",*?\"<>|") != nullptr || std::strstr(local.path, "..") != nullptr)) return static_cast<int>(0x812D0003u);
-    if (status == COMMON_DIALOG_STATUS_RUNNING) return COMMON_DIALOG_ERROR_INVALID_STATE;
-    g_closed = false;
-    g_status = COMMON_DIALOG_STATUS_RUNNING;
+    if (g_dialog.sdkVersion >= 0x04500000 && (std::strpbrk(local.path, ",*?\"<>|") != nullptr || std::strstr(local.path, "..") != nullptr)) return static_cast<int>(0x812D0003u);
+    if (g_dialog.status == COMMON_DIALOG_STATUS_RUNNING) return COMMON_DIALOG_ERROR_INVALID_STATE;
+    g_dialog.closed = false;
+    g_dialog.status = COMMON_DIALOG_STATUS_RUNNING;
     return 0;
 }
 
 int APS5_VABI sceUsbStorageDialogGetStatus(void) {
-    return g_status.load();
+    std::lock_guard lock(g_mutex);
+    return g_dialog.status;
 }
 
 int APS5_VABI sceUsbStorageDialogUpdateStatus(void) {
-    int expected = COMMON_DIALOG_STATUS_RUNNING;
-    g_status.compare_exchange_strong(expected, COMMON_DIALOG_STATUS_FINISHED);
-    return g_status.load();
+    std::lock_guard lock(g_mutex);
+    if (g_dialog.status == COMMON_DIALOG_STATUS_RUNNING) g_dialog.status = COMMON_DIALOG_STATUS_FINISHED;
+    return g_dialog.status;
 }
 
 int APS5_VABI sceUsbStorageDialogGetResult(UsbStorageDialogResult* result) {
     if (result == nullptr) return COMMON_DIALOG_ERROR_ARG_NULL;
-    const int status = g_status.load();
-    if (status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
-    if (g_closed.load()) {
+    DialogState dialog;
+    {
+        std::lock_guard lock(g_mutex);
+        dialog = g_dialog;
+    }
+    if (dialog.status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    if (dialog.closed) {
         const std::int32_t notFinished = COMMON_DIALOG_ERROR_NOT_FINISHED;
         const std::int32_t zeroStatus = 0;
         const int savedErrno = errno;
         if (!GuestCopyOut_nid_no_patch(&result->result, &notFinished, sizeof(notFinished)) ||
             !GuestCopyOut_nid_no_patch(&result->status, &zeroStatus, sizeof(zeroStatus))) {
             errno = savedErrno;
-            return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
+            GuestFault_nid_no_patch(__func__);
         }
         errno = savedErrno;
         return 0;
     }
-    if (status != COMMON_DIALOG_STATUS_FINISHED) return COMMON_DIALOG_ERROR_NOT_FINISHED;
-    if (g_sdkVersion >= 0x04500000) {
+    if (dialog.status != COMMON_DIALOG_STATUS_FINISHED) return COMMON_DIALOG_ERROR_NOT_FINISHED;
+    if (dialog.sdkVersion >= 0x04500000) {
         std::uint64_t size = 0;
         std::int32_t currentResult = 0;
         const int savedErrno = errno;
         if (!GuestCopyIn_nid_no_patch(&size, &result->size, sizeof(size)) ||
             !GuestCopyIn_nid_no_patch(&currentResult, &result->result, sizeof(currentResult))) {
             errno = savedErrno;
-            return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
+            GuestFault_nid_no_patch(__func__);
         }
         errno = savedErrno;
         if (size != sizeof(*result) || currentResult != COMMON_DIALOG_ERROR_RESULT_NONE) return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
@@ -97,23 +108,25 @@ int APS5_VABI sceUsbStorageDialogGetResult(UsbStorageDialogResult* result) {
     const int savedErrno = errno;
     if (!GuestCopyOut_nid_no_patch(&result->result, &cancelResult, sizeof(cancelResult))) {
         errno = savedErrno;
-        return COMMON_DIALOG_ERROR_INVALID_ARGUMENT;
+        GuestFault_nid_no_patch(__func__);
     }
     errno = savedErrno;
     return COMMON_DIALOG_RESULT_USER_CANCELED;
 }
 
 int APS5_VABI sceUsbStorageDialogClose(void) {
-    const int status = g_status.load();
-    if (status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
-    if (status != COMMON_DIALOG_STATUS_RUNNING) return COMMON_DIALOG_ERROR_NOT_RUNNING;
-    g_closed = true;
-    g_status = COMMON_DIALOG_STATUS_FINISHED;
+    std::lock_guard lock(g_mutex);
+    if (g_dialog.status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    if (g_dialog.status != COMMON_DIALOG_STATUS_RUNNING) return COMMON_DIALOG_ERROR_NOT_RUNNING;
+    g_dialog.closed = true;
+    g_dialog.status = COMMON_DIALOG_STATUS_FINISHED;
     return 0;
 }
 
 int APS5_VABI sceUsbStorageDialogTerminate(void) {
-    if (g_status.exchange(COMMON_DIALOG_STATUS_NONE) == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    std::lock_guard lock(g_mutex);
+    if (g_dialog.status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    g_dialog = {};
     return 0;
 }
 

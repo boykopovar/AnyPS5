@@ -13,6 +13,8 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+#include "prx/libSceFreeType/include/ClassicTrueType.hpp"
+
 namespace Font {
 
 constexpr float ONE_OVER_64 = 1.0f / 64.0f;
@@ -23,12 +25,11 @@ inline std::int32_t TruncateFloatToInt(float value) {
 }
 
 inline std::int32_t RoundMulFixed(std::int64_t value, std::int64_t fixed16) {
-    const std::int64_t product = value * fixed16;
-    const std::int64_t signAdjust = ((~value) >> 63) * -0x10000LL;
-    const std::int64_t base = signAdjust + product;
-    std::int64_t rounded = base - 0x8000LL;
-    if (rounded < 0) rounded = base + 0x7FFFLL;
-    return static_cast<std::int32_t>(static_cast<std::uint64_t>(rounded) >> 16);
+    const std::uint64_t product = static_cast<std::uint64_t>(value) * static_cast<std::uint64_t>(fixed16);
+    const std::uint64_t base = value >= 0 ? product + 0x10000ULL : product;
+    std::uint64_t rounded = base - 0x8000ULL;
+    if ((rounded & (1ULL << 63)) != 0) rounded = base + 0x7FFFULL;
+    return static_cast<std::int32_t>(rounded >> 16);
 }
 
 inline std::int32_t TruncFixed(std::int64_t fixed16) {
@@ -51,14 +52,14 @@ inline float FixedMulUnitsToF26Dot6(std::int64_t fixed16, std::uint16_t unitsPer
     return static_cast<float>(rounded >> 16) * ONE_OVER_64;
 }
 
-inline int FloorToInt(float value) {
-    int result = static_cast<int>(std::trunc(value));
+inline std::int64_t FloorToInt(float value) {
+    auto result = static_cast<std::int64_t>(std::trunc(value));
     if (static_cast<float>(result) > value) --result;
     return result;
 }
 
-inline int CeilToInt(float value) {
-    int result = static_cast<int>(std::trunc(value));
+inline std::int64_t CeilToInt(float value) {
+    auto result = static_cast<std::int64_t>(std::trunc(value));
     if (static_cast<float>(result) < value) ++result;
     return result;
 }
@@ -97,6 +98,7 @@ inline FT_Error SetCharSizeCompat(FT_Face face, FT_F26Dot6 charW, FT_F26Dot6 cha
     }
     FT_Error error = FT_Set_Char_Size(face, charW, charH, dpiX, dpiY);
     if (error == 0) {
+        FreeType::RoundTrueTypeScale(face);
         writeUsed(charW, charH);
         return 0;
     }
@@ -105,6 +107,7 @@ inline FT_Error SetCharSizeCompat(FT_Face face, FT_F26Dot6 charW, FT_F26Dot6 cha
     if (clampedW != charW || clampedH != charH) {
         error = FT_Set_Char_Size(face, clampedW, clampedH, dpiX, dpiY);
         if (error == 0) {
+            FreeType::RoundTrueTypeScale(face);
             writeUsed(clampedW, clampedH);
             return 0;
         }

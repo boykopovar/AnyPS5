@@ -1,0 +1,11 @@
+if(BUILD_TESTING AND WIN32)
+    add_test_executable(guest_raise_in_connect_tests ${LIBS_INCLUDE_DIR}/tests/GuestRaiseInConnect.cpp)
+    target_include_directories(guest_raise_in_connect_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_raise_in_connect_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_raise_in_connect_tests)
+    foreach(call accept connect)
+        add_test(NAME guest_raise_in_${call} COMMAND guest_raise_in_connect_tests ${call})
+        set_tests_properties(guest_raise_in_${call} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endforeach()
+endif()

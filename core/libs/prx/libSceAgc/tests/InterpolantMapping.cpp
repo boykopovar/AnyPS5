@@ -2,6 +2,7 @@
 #include "SceShaders.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 
 #include <array>
@@ -34,6 +35,16 @@ void expectFailure(TAction action) {
         return;
     }
     throw std::runtime_error("expected an exception");
+}
+
+template <typename TAction>
+void expectFault(TAction action) {
+    try {
+        action();
+    } catch (const GuestFaultError&) {
+        return;
+    }
+    throw std::runtime_error("expected a console fault");
 }
 
 Registers filled() {
@@ -237,6 +248,128 @@ void testUpdate0100Boundary() {
     check(mappings == mappingsBefore && links == linksBefore, "_0100 full mapping resolved an ABI");
 }
 
+void testUpdate0100UnmappedPointers() {
+    const auto* unmappedShader = reinterpret_cast<const Shader*>(std::uintptr_t{0x10});
+    auto* unmappedSemantics = reinterpret_cast<ShaderSemantic*>(std::uintptr_t{0x10});
+    std::array<ShaderSemantic, 1> inputs{semantic(1, 0, 0)};
+    std::array<ShaderSemantic, 1> outputs{semantic(1, 5, 0)};
+    Shader vs{};
+    vs.output_semantics = outputs.data();
+    vs.num_output_semantics = 1;
+    Shader ps{};
+    ps.input_semantics = inputs.data();
+    ps.num_input_semantics = 1;
+    auto regs = filled();
+    const auto untouched = filled();
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), &vs, unmappedShader); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), unmappedShader, &ps); });
+    ps.input_semantics = unmappedSemantics;
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), &vs, &ps); });
+    ps.input_semantics = inputs.data();
+    vs.output_semantics = unmappedSemantics;
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), &vs, &ps); });
+    check(std::memcmp(regs.data(), untouched.data(), sizeof(regs)) == 0, "_0100 update with an unreadable shader wrote registers");
+    vs.output_semantics = outputs.data();
+    auto* unmappedRegs = reinterpret_cast<ShaderRegister*>(std::uintptr_t{0x10});
+    static const std::array<ShaderRegister, 1> readOnly{};
+    auto* readOnlyRegs = const_cast<ShaderRegister*>(readOnly.data());
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(unmappedRegs, &vs, &ps); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(readOnlyRegs, &vs, &ps); });
+    check(readOnly[0].offset == 0 && readOnly[0].value == 0, "_0100 update wrote a read-only register array");
+    ps.num_input_semantics = 0;
+    check(sceAgcUpdateInterpolantMapping_0100(unmappedRegs, unmappedShader, &ps) == 0, "_0100 update without inputs touched regs or vs");
+}
+
+void testUnmappedPointers() {
+    using MappingFunction = decltype(&sceAgcCreateInterpolantMapping_0100);
+    const auto* unmappedShader = reinterpret_cast<const Shader*>(std::uintptr_t{0x10});
+    auto* unmappedSemantics = reinterpret_cast<ShaderSemantic*>(std::uintptr_t{0x10});
+    auto* unmappedRegs = reinterpret_cast<ShaderRegister*>(std::uintptr_t{0x10});
+    static const Registers readOnly{};
+    auto* readOnlyRegs = const_cast<ShaderRegister*>(readOnly.data());
+    const auto untouched = filled();
+    for (const MappingFunction map : {&sceAgcCreateInterpolantMapping_0100, &sceAgcCreateInterpolantMapping_10000, &sceAgcUpdateInterpolantMapping_10000,
+                                      &sceAgcCreateInterpolantMapping_nid_postfix, &sceAgcUpdateInterpolantMapping_nid_postfix}) {
+        std::array<ShaderSemantic, 1> inputs{semantic(1, 0, 0)};
+        std::array<ShaderSemantic, 1> outputs{semantic(1, 5, 0)};
+        Shader gs{};
+        gs.output_semantics = outputs.data();
+        gs.num_output_semantics = 1;
+        Shader ps{};
+        ps.input_semantics = inputs.data();
+        ps.num_input_semantics = 1;
+        auto regs = filled();
+        const unsigned mappingsBefore = mappings;
+        const unsigned linksBefore = links;
+        expectFault([&] { map(regs.data(), &gs, unmappedShader); });
+        expectFault([&] { map(regs.data(), unmappedShader, &ps); });
+        ps.input_semantics = unmappedSemantics;
+        expectFault([&] { map(regs.data(), &gs, &ps); });
+        ps.input_semantics = inputs.data();
+        gs.output_semantics = unmappedSemantics;
+        expectFault([&] { map(regs.data(), &gs, &ps); });
+        check(mappings == mappingsBefore && links == linksBefore, "a mapping with an unreadable shader resolved an ABI");
+        gs.output_semantics = outputs.data();
+        expectFault([&] { map(unmappedRegs, &gs, &ps); });
+        check(mappings == mappingsBefore + 1 && links == linksBefore + 1, "a mapping to unmapped registers did not resolve its shaders once");
+        expectFault([&] { map(readOnlyRegs, &gs, &ps); });
+        check(mappings == mappingsBefore + 2 && links == linksBefore + 2, "a mapping to read-only registers did not resolve its shaders once");
+        check(std::memcmp(regs.data(), untouched.data(), sizeof(regs)) == 0, "a mapping with an unreadable shader wrote registers");
+        check(readOnly[0].offset == 0 && readOnly[0].value == 0, "a mapping wrote a read-only register array");
+        check(map(regs.data(), &gs, &ps) == 0 && mappings == mappingsBefore + 3 && links == linksBefore + 3, "a valid mapping after the rejected ones failed");
+    }
+}
+
+void testConsolePointerCases() {
+    using MappingFunction = decltype(&sceAgcCreateInterpolantMapping_0100);
+    struct Case {
+        MappingFunction map;
+        bool create;
+    };
+    const auto* unmappedShader = reinterpret_cast<const Shader*>(std::uintptr_t{0x10});
+    const auto untouched = filled();
+    for (const Case& current : {Case{&sceAgcCreateInterpolantMapping_0100, true}, Case{&sceAgcCreateInterpolantMapping_10000, true}, Case{&sceAgcCreateInterpolantMapping_nid_postfix, true},
+                                Case{&sceAgcUpdateInterpolantMapping_0100, false}, Case{&sceAgcUpdateInterpolantMapping_10000, false}, Case{&sceAgcUpdateInterpolantMapping_nid_postfix, false}}) {
+        const Shader empty{};
+        const auto checkResult = [&](const Registers& regs) {
+            if (current.create) checkIdentity(regs, 0, "a mapping without inputs is not the identity");
+            else check(std::memcmp(regs.data(), untouched.data(), sizeof(regs)) == 0, "an update without inputs wrote registers");
+        };
+        for (const Shader* gs : {static_cast<const Shader*>(nullptr), unmappedShader}) {
+            auto regs = untouched;
+            check(current.map(regs.data(), gs, &empty) == 0, "a mapping without inputs read gs");
+            checkResult(regs);
+        }
+        if (current.create) {
+            expectFault([&] { current.map(nullptr, &empty, &empty); });
+            for (const Shader* gs : {static_cast<const Shader*>(nullptr), unmappedShader, &empty}) {
+                auto regs = untouched;
+                check(current.map(regs.data(), gs, nullptr) == 0, "a mapping without a pixel shader failed");
+                checkResult(regs);
+                expectFault([&] { current.map(nullptr, gs, nullptr); });
+            }
+        } else {
+            check(current.map(nullptr, &empty, &empty) == 0, "an update without inputs read regs");
+            auto regs = untouched;
+            for (const Shader* gs : {static_cast<const Shader*>(nullptr), unmappedShader, &empty}) expectFault([&] { current.map(regs.data(), gs, nullptr); });
+            checkResult(regs);
+        }
+        std::array<ShaderSemantic, 1> semantics{semantic(1, 0, 0)};
+        Shader noTable{};
+        noTable.num_input_semantics = 1;
+        noTable.num_output_semantics = 1;
+        Shader table = noTable;
+        table.input_semantics = semantics.data();
+        table.output_semantics = semantics.data();
+        auto regs = untouched;
+        expectFault([&] { current.map(regs.data(), &table, &noTable); });
+        expectFault([&] { current.map(regs.data(), &noTable, &table); });
+        expectFault([&] { current.map(regs.data(), nullptr, &table); });
+        expectFault([&] { current.map(nullptr, &table, &table); });
+        check(std::memcmp(regs.data(), untouched.data(), sizeof(regs)) == 0, "a faulting mapping wrote registers");
+    }
+}
+
 void testUnversionedMapping() {
     std::array<ShaderSemantic, 5> inputs{
         semantic(1, 0, 2), semantic(2, 0, 2), semantic(5, 0, 2), semantic(3, 0, 0), semantic(4, 0, 3)};
@@ -287,20 +420,20 @@ void testRejections() {
     expectFailure([&] { sceAgcUpdateInterpolantMapping_10000(regs.data(), &gs, &ps); });
     check(std::memcmp(regs.data(), saved.data(), sizeof(regs)) == 0, "rejected mapping wrote registers");
     ps.num_input_semantics = 1;
-    expectFailure([&] { sceAgcCreateInterpolantMapping_10000(regs.data(), nullptr, &ps); });
-    expectFailure([&] { sceAgcCreateInterpolantMapping_10000(nullptr, &gs, &ps); });
-    expectFailure([&] { sceAgcUpdateInterpolantMapping_10000(regs.data(), nullptr, &ps); });
-    expectFailure([&] { sceAgcUpdateInterpolantMapping_10000(nullptr, &gs, &ps); });
-    expectFailure([&] { sceAgcUpdateInterpolantMapping_10000(regs.data(), &gs, nullptr); });
-    expectFailure([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), nullptr, &ps); });
-    expectFailure([&] { sceAgcUpdateInterpolantMapping_0100(nullptr, &gs, &ps); });
-    expectFailure([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), &gs, nullptr); });
+    expectFault([&] { sceAgcCreateInterpolantMapping_10000(regs.data(), nullptr, &ps); });
+    expectFault([&] { sceAgcCreateInterpolantMapping_10000(nullptr, &gs, &ps); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_10000(regs.data(), nullptr, &ps); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_10000(nullptr, &gs, &ps); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_10000(regs.data(), &gs, nullptr); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), nullptr, &ps); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(nullptr, &gs, &ps); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), &gs, nullptr); });
     ps.input_semantics = nullptr;
-    expectFailure([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), &gs, &ps); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), &gs, &ps); });
     ps.input_semantics = inputs.data();
     gs.output_semantics = nullptr;
     gs.num_output_semantics = 1;
-    expectFailure([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), &gs, &ps); });
+    expectFault([&] { sceAgcUpdateInterpolantMapping_0100(regs.data(), &gs, &ps); });
 }
 
 }
@@ -325,9 +458,12 @@ int main() {
         testUpdateMapping();
         testUpdate0100Mapping();
         testUpdate0100Boundary();
+        testUpdate0100UnmappedPointers();
+        testUnmappedPointers();
+        testConsolePointerCases();
         testUnversionedMapping();
         testRejections();
-        check(mappings == 10u && links == 8u, "mapping preparation call count changed");
+        check(mappings == 47u && links == 35u, "mapping preparation call count changed");
         LibcRunShutdown_nid_postfix();
         std::puts("AGC interpolant mapping tests passed");
         return 0;

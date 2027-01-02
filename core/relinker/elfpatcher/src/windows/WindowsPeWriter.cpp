@@ -11,15 +11,46 @@ std::vector<std::uint8_t> WindowsPeWriter::Write(const std::vector<PeSection>& s
     constexpr std::size_t sectionTable = optionalOffset + 240;
     if (sections.empty() || sections.size() > 96 || sectionTable + sections.size() * 40 > LoadRva)
         throw Domain::RelinkerException("Invalid PE section count");
-    std::vector<std::uint8_t> result(LoadRva);
+    if (imageBase < 0x10000 || (imageBase & 0xffff) != 0 || (fixedBase && directories[5].Size != 0))
+        throw Domain::RelinkerException("Invalid Windows image base or base relocations");
+    std::uint32_t endRva = LoadRva;
+    bool foundEntry = false;
+    for (const auto& section : sections) {
+        if (section.Name.empty() || section.Name.size() > 8 || section.MemorySize() == 0 || section.Rva != endRva)
+            throw Domain::RelinkerException("Invalid PE section layout: " + section.Name, section.Rva);
+        if ((section.Characteristics & SectionExecute) != 0)
+            foundEntry |= entryRva >= section.Rva && entryRva - section.Rva < section.Data.size();
+        endRva = AlignRva(section.Rva + section.MemorySize());
+    }
+    if (!foundEntry)
+        throw Domain::RelinkerException("PE entry point is not inside executable section data", entryRva);
+    if (endRva > 0x77000000)
+        throw Domain::RelinkerException("PE image exceeds the Windows image size limit", endRva);
+    if (fixedBase && imageBase > 0x7fffffff0000 - static_cast<std::uint64_t>(endRva))
+        throw Domain::RelinkerException("Fixed Windows image exceeds the user address space");
+    for (std::size_t index = 0; index < directories.size(); ++index) {
+        const auto& directory = directories[index];
+        if ((directory.Rva == 0) != (directory.Size == 0) || directory.Rva > endRva || directory.Size > endRva - directory.Rva)
+            throw Domain::RelinkerException("Invalid PE data directory", index);
+    }
+    std::array<std::size_t, 96> initializedSizes{};
+    std::uint64_t totalRawEnd = LoadRva;
+    for (std::size_t index = 0; index < sections.size(); ++index) {
+        const auto& data = sections[index].Data;
+        const auto end = std::find_if(data.rbegin(), data.rend(), [](const std::uint8_t value) { return value != 0; }).base();
+        const auto initialized = static_cast<std::size_t>(end - data.begin());
+        initializedSizes[index] = initialized;
+        totalRawEnd += Io::AlignUp(static_cast<std::uint64_t>(initialized), static_cast<std::uint64_t>(FileAlignment));
+    }
+    std::vector<std::uint8_t> result;
+    result.reserve(static_cast<std::size_t>(totalRawEnd));
+    result.resize(LoadRva);
     Io::WriteU16(result, 0, 0x5a4d);
     Io::WriteU32(result, 0x3c, peOffset);
     Io::WriteU32(result, peOffset, 0x4550);
     Io::WriteU16(result, peOffset + 4, 0x8664);
     Io::WriteU16(result, peOffset + 6, static_cast<std::uint16_t>(sections.size()));
     Io::WriteU16(result, peOffset + 20, 240);
-    if (imageBase < 0x10000 || (imageBase & 0xffff) != 0 || (fixedBase && directories[5].Size != 0))
-        throw Domain::RelinkerException("Invalid Windows image base or base relocations");
     Io::WriteU16(result, peOffset + 22, fixedBase ? 0x23 : 0x22);
     Io::WriteU16(result, optionalOffset, 0x20b);
     Io::WriteU32(result, optionalOffset + 16, entryRva);
@@ -38,15 +69,11 @@ std::vector<std::uint8_t> WindowsPeWriter::Write(const std::vector<PeSection>& s
     Io::WriteU64(result, optionalOffset + 88, 0x100000);
     Io::WriteU64(result, optionalOffset + 96, 0x1000);
     Io::WriteU32(result, optionalOffset + 108, static_cast<std::uint32_t>(directories.size()));
-    std::uint32_t endRva = LoadRva;
     std::uint32_t codeSize = 0;
     std::uint32_t dataSize = 0;
-    bool foundEntry = false;
     for (std::size_t index = 0; index < sections.size(); ++index) {
         const auto& section = sections[index];
-        if (section.Name.empty() || section.Name.size() > 8 || section.MemorySize() == 0 || section.Rva != endRva)
-            throw Domain::RelinkerException("Invalid PE section layout: " + section.Name, section.Rva);
-        const auto initialized = static_cast<std::size_t>(std::find_if(section.Data.rbegin(), section.Data.rend(), [](const std::uint8_t value) { return value != 0; }).base() - section.Data.begin());
+        const auto initialized = initializedSizes[index];
         const auto rawSize = Io::AlignUp(CheckedRva(initialized), FileAlignment);
         const auto rawOffset = rawSize == 0 ? 0u : CheckedRva(result.size());
         const auto header = sectionTable + index * 40;
@@ -60,7 +87,6 @@ std::vector<std::uint8_t> WindowsPeWriter::Write(const std::vector<PeSection>& s
             if (codeSize == 0)
                 Io::WriteU32(result, optionalOffset + 20, section.Rva);
             codeSize = CheckedRva(static_cast<std::uint64_t>(codeSize) + rawSize);
-            foundEntry |= entryRva >= section.Rva && entryRva - section.Rva < section.Data.size();
         } else {
             dataSize = CheckedRva(static_cast<std::uint64_t>(dataSize) + rawSize);
         }
@@ -68,21 +94,12 @@ std::vector<std::uint8_t> WindowsPeWriter::Write(const std::vector<PeSection>& s
             result.insert(result.end(), section.Data.begin(), section.Data.begin() + static_cast<std::ptrdiff_t>(initialized));
             result.resize(static_cast<std::size_t>(rawOffset) + rawSize);
         }
-        endRva = AlignRva(section.Rva + section.MemorySize());
     }
-    if (!foundEntry)
-        throw Domain::RelinkerException("PE entry point is not inside executable section data", entryRva);
-    if (endRva > 0x77000000)
-        throw Domain::RelinkerException("PE image exceeds the Windows image size limit", endRva);
-    if (fixedBase && imageBase > 0x7fffffff0000 - static_cast<std::uint64_t>(endRva))
-        throw Domain::RelinkerException("Fixed Windows image exceeds the user address space");
     Io::WriteU32(result, optionalOffset + 4, codeSize);
     Io::WriteU32(result, optionalOffset + 8, dataSize);
     Io::WriteU32(result, optionalOffset + 56, endRva);
     for (std::size_t index = 0; index < directories.size(); ++index) {
         const auto& directory = directories[index];
-        if ((directory.Rva == 0) != (directory.Size == 0) || directory.Rva > endRva || directory.Size > endRva - directory.Rva)
-            throw Domain::RelinkerException("Invalid PE data directory", index);
         Io::WriteU32(result, optionalOffset + 112 + index * 8, directory.Rva);
         Io::WriteU32(result, optionalOffset + 116 + index * 8, directory.Size);
     }

@@ -1,0 +1,5 @@
+# libSceVideoOut
+
+## change [sceVideoOutVrrPegToFixedRate, sceVideoOutVrrUnpegFromFixedRate]
+
+- [sceVideoOutVrrPegToFixedRate, sceVideoOutVrrUnpegFromFixedRate](../../../core/libs/prx/libSceVideoOut/src/Output.cpp) (libSceVideoOut) - VRR is not modelled, so both calls only validate the handle and return 0. PPSA05684 passes the handle to both and two zero arguments to `sceVideoOutVrrPegToFixedRate`, and ignores the results. The meaning of those two arguments is unknown: every direct call in the titles checked passes 0 for both, the value behind a tail jump is not known, and non-zero values are unmeasured and throw for an open handle. A PS5 (firmware 11.60, payload process) returned 0x8029000b from both for -1, 0x7ffffff0 and a closed handle with zero arguments, which is returned here for every handle that is not open, before the arguments are looked at. For a valid handle it returned 0x8029001c in all seven cases tried (three also printed "System processes should use sceVideoOutSysSetDrrPeg() instead"), so the title-process result is not measured and not modelled

@@ -10,6 +10,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
 #include <unistd.h>
@@ -42,29 +43,41 @@ static std::filesystem::path FollowedPath(const std::filesystem::path& path) {
 }
 #endif
 
-extern "C" int APS5_VABI access_nid_postfix(const char* path, int mode) {
+extern "C" int GuestAccess_nid_no_patch(const char* path, int mode) {
     if (mode < 0 || (mode & ~7)) { errno = 22; return -1; }
     if (!path) { errno = 14; return -1; }
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) { errno = error; return -1; }
     if (copy.empty()) { errno = 2; return -1; }
+    const bool randomDevice = copy == "/dev/random" || copy == "/dev/urandom";
+    if (randomDevice || copy == "/dev/null") {
+        constexpr int ExecuteAccess = 1;
+        constexpr int WriteAccess = 2;
+        if ((mode & (randomDevice ? ExecuteAccess | WriteAccess : ExecuteAccess)) != 0) { errno = 13; return -1; }
+        return 0;
+    }
     try {
         const auto resolved = ResolveArchivedPath_nid_no_patch(copy.c_str());
         if (AppArchiveOnly_nid_no_patch(resolved)) {
             AppArchiveNode node{};
             if (!AppArchiveLookup_nid_no_patch(resolved, &node)) throw std::logic_error("access: " + resolved.string() + " left app0.zar while checking it");
+            if (!node.Directory && !resolved.has_filename()) { errno = 20; return -1; }
             if (mode == 0 || mode == 4 || (node.Directory && (mode & 2) == 0)) return 0;
             if ((mode & 2) == 0) { errno = 13; return -1; }
-            NotImplemented_nid_no_patch(("access for writing to the app0.zar entry " + copy).c_str());
+            errno = 30;
+            return -1;
         }
+        const auto lookupFailure = [&](int error) {
+            errno = error == 2 && AppArchiveHasFilePrefix_nid_no_patch(resolved.parent_path()) ? 20 : error;
+            return -1;
+        };
 #ifdef _WIN32
         const auto target = FollowedPath(resolved);
         const DWORD attributes = target.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(target.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) {
             const DWORD failure = GetLastError();
-            errno = failure == ERROR_CANT_RESOLVE_FILENAME ? 62 : FilesystemError(std::error_code(static_cast<int>(failure), std::system_category()));
-            if (errno == 2) errno = NotFoundError_nid_no_patch(resolved);
-            return -1;
+            const int error = failure == ERROR_CANT_RESOLVE_FILENAME ? 62 : FilesystemError(std::error_code(static_cast<int>(failure), std::system_category()));
+            return lookupFailure(error == 2 ? NotFoundError_nid_no_patch(resolved) : error);
         }
         if (mode == 0) return 0;
         if ((mode & 2) && !(attributes & FILE_ATTRIBUTE_DIRECTORY) && (attributes & FILE_ATTRIBUTE_READONLY)) {
@@ -104,13 +117,17 @@ extern "C" int APS5_VABI access_nid_postfix(const char* path, int mode) {
         return 0;
 #else
         if (::access(resolved.c_str(), mode) == 0) return 0;
-        errno = FilesystemError(std::error_code(errno, std::generic_category()));
-        return -1;
+        return lookupFailure(FilesystemError(std::error_code(errno, std::generic_category())));
 #endif
     } catch (const std::bad_alloc&) { errno = 12; return -1; }
+      catch (const GuestPathAmbiguityError&) { errno = 2; return -1; }
       catch (const std::filesystem::filesystem_error& error) {
         errno = FilesystemError(error.code()); return -1;
     }
+}
+
+extern "C" int APS5_VABI access_nid_postfix(const char* path, int mode) {
+    return GuestAccess_nid_no_patch(path, mode);
 }
 
 extern "C" bool ExecutePermission_nid_no_patch(const std::filesystem::path& native) {
@@ -173,8 +190,10 @@ extern "C" int APS5_VABI remove_nid_postfix(const char* path) {
             const DWORD writable = attributes & ~FILE_ATTRIBUTE_READONLY;
             const bool unlocked = writable != attributes &&
                 SetFileAttributesW(targetPath.c_str(), writable ? writable : FILE_ATTRIBUTE_NORMAL);
-            removed = (attributes & FILE_ATTRIBUTE_DIRECTORY) ?
-                RemoveDirectoryW(targetPath.c_str()) != 0 : DeleteFileW(targetPath.c_str()) != 0;
+            removed = File::RetryWhileHeld([&] {
+                return (attributes & FILE_ATTRIBUTE_DIRECTORY) ?
+                    RemoveDirectoryW(targetPath.c_str()) != 0 : DeleteFileW(targetPath.c_str()) != 0;
+            }, [](bool deleted) { return !deleted && GetLastError() == ERROR_SHARING_VIOLATION; });
             if (!removed && unlocked) {
                 const DWORD nativeError = GetLastError();
                 SetFileAttributesW(targetPath.c_str(), attributes);
@@ -197,6 +216,7 @@ extern "C" int APS5_VABI remove_nid_postfix(const char* path) {
         RecordWrittenPath_nid_no_patch(resolved);
         return 0;
     } catch (const std::bad_alloc&) { errno = 12; return -1; }
+      catch (const GuestPathAmbiguityError&) { errno = 2; return -1; }
       catch (const std::filesystem::filesystem_error& error) {
         errno = FilesystemError(error.code());
         return -1;

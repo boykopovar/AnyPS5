@@ -2,17 +2,28 @@
 #include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
 constexpr int audioOut2ErrorInvalidParam = static_cast<int>(0x80268001);
 constexpr int audioOut2ErrorInvalidArgument = static_cast<int>(0x80260502);
-constexpr int audioOut2ErrorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int audioOut2ErrorInvalidHandle = static_cast<int>(0x80268001);
 
 void Require(bool condition, const std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -75,16 +86,16 @@ void TestAudioOut2LoPortSetAttributesExAndPortAttributes() {
         Require(sceAudioOut2PortSetAttributesEx(badHandle, nullptr, 0) == audioOut2ErrorInvalidHandle);
     }
 
-    Require(sceAudioOut2LoPortSetAttributesEx(port, nullptr, 1) == audioOut2ErrorInvalidArgument);
-    Require(sceAudioOut2PortSetAttributes(port, nullptr, 1) == audioOut2ErrorInvalidArgument);
-    Require(sceAudioOut2PortSetAttributesEx(port, nullptr, 1) == audioOut2ErrorInvalidArgument);
-    Require(sceAudioOut2LoPortSetAttributesEx(port, nullptr, 4) == audioOut2ErrorInvalidArgument);
-    Require(sceAudioOut2PortSetAttributes(port, nullptr, 4) == audioOut2ErrorInvalidArgument);
-    Require(sceAudioOut2PortSetAttributesEx(port, nullptr, 4) == audioOut2ErrorInvalidArgument);
+    Require(sceAudioOut2LoPortSetAttributesEx(port, nullptr, 1) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2PortSetAttributes(port, nullptr, 1) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2PortSetAttributesEx(port, nullptr, 1) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2LoPortSetAttributesEx(port, nullptr, 4) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2PortSetAttributes(port, nullptr, 4) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2PortSetAttributesEx(port, nullptr, 4) == audioOut2ErrorInvalidParam);
 
-    Require(sceAudioOut2LoPortSetAttributesEx(port, nullptr, 0) == 0);
-    Require(sceAudioOut2PortSetAttributes(port, nullptr, 0) == 0);
-    Require(sceAudioOut2PortSetAttributesEx(port, nullptr, 0) == 0);
+    Require(sceAudioOut2LoPortSetAttributesEx(port, nullptr, 0) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2PortSetAttributes(port, nullptr, 0) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2PortSetAttributesEx(port, nullptr, 0) == audioOut2ErrorInvalidParam);
 
     float volume[2] = {1.0f, 0.5f};
     AudioOut2Attribute attrVol{};
@@ -92,6 +103,9 @@ void TestAudioOut2LoPortSetAttributesExAndPortAttributes() {
     attrVol.value = volume;
     attrVol.value_size = sizeof(volume);
 
+    Require(sceAudioOut2LoPortSetAttributesEx(port, &attrVol, 0) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2PortSetAttributes(port, &attrVol, 0) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2PortSetAttributesEx(port, &attrVol, 0) == audioOut2ErrorInvalidParam);
     Require(sceAudioOut2LoPortSetAttributesEx(port, &attrVol, 1) == 0);
 
     float queryVolume[2] = {0.0f, 0.0f};
@@ -122,12 +136,182 @@ void TestAudioOut2LoPortSetAttributesExAndPortAttributes() {
     attrData.value_size = sizeof(pcmPtr);
     Require(sceAudioOut2LoPortSetAttributesEx(port, &attrData, 1) == 0);
 
+    const std::uint32_t attributeValue = 1;
+    AudioOut2Attribute ignored{};
+    ignored.value = &attributeValue;
+    ignored.value_size = sizeof(attributeValue);
+    for (const std::uint32_t id : {0x0eu, 0x1fu, 0x37u, 0x38u, 0x39u, 0x3au}) {
+        ignored.attribute_id = id;
+        Require(sceAudioOut2PortSetAttributes(port, &ignored, 1) == 0);
+        Require(sceAudioOut2LoPortSetAttributes(port, &ignored, 1) == 0);
+        Require(sceAudioOut2PortSetAttributesEx(port, &ignored, 1) == 0);
+        Require(sceAudioOut2LoPortSetAttributesEx(port, &ignored, 1) == 0);
+    }
+    errno = 73;
+    Require(sceAudioOut2PortSetAttributes(port, reinterpret_cast<const AudioOut2Attribute*>(std::uintptr_t{0x10}), 1) == audioOut2ErrorInvalidArgument);
+    Require(errno == 73);
+    float orderingBefore[2] = {0.25f, 0.75f};
+    float orderingAfter[2] = {0.5f, 0.5f};
+    AudioOut2Attribute orderingVolume{};
+    orderingVolume.attribute_id = 1;
+    orderingVolume.value = orderingBefore;
+    orderingVolume.value_size = sizeof(orderingBefore);
+    Require(sceAudioOut2PortSetAttributes(port, &orderingVolume, 1) == 0);
+    AudioOut2Attribute nullValue{};
+    nullValue.attribute_id = 1;
+    nullValue.value = nullptr;
+    nullValue.value_size = sizeof(orderingBefore);
+    Require(sceAudioOut2PortSetAttributes(port, &nullValue, 1) == 0);
+    queryVolume[0] = 0.0f;
+    queryVolume[1] = 0.0f;
+    Require(sceAudioOut2LoPortGetAttributes(port, &getAttr, 1) == 0 && queryVolume[0] == 0.25f && queryVolume[1] == 0.75f);
+    nullValue.attribute_id = 6;
+    Require(sceAudioOut2PortSetAttributes(port, &nullValue, 1) == 0);
+    nullValue.attribute_id = 0x37;
+    Require(sceAudioOut2PortSetAttributesEx(port, &nullValue, 1) == 0);
+    AudioOut2Attribute orderingPair[2]{};
+    orderingPair[0].attribute_id = 1;
+    orderingPair[0].value = orderingAfter;
+    orderingPair[0].value_size = sizeof(orderingAfter);
+    orderingPair[1].attribute_id = 0x3a;
+    orderingPair[1].value = &attributeValue;
+    orderingPair[1].value_size = sizeof(attributeValue);
+    Require(sceAudioOut2PortSetAttributes(port, orderingPair, 2) == 0);
+    queryVolume[0] = 0.0f;
+    queryVolume[1] = 0.0f;
+    Require(sceAudioOut2LoPortGetAttributes(port, &getAttr, 1) == 0 && queryVolume[0] == 0.5f && queryVolume[1] == 0.5f);
+
     Require(sceAudioOut2PortDestroy(port) == 0);
     Require(sceAudioOut2ContextDestroy(ctx) == 0);
 
     Require(sceAudioOut2LoPortSetAttributesEx(port, &attrVol, 1) == audioOut2ErrorInvalidHandle);
     Require(sceAudioOut2PortSetAttributes(port, &attrVol, 1) == audioOut2ErrorInvalidHandle);
     Require(sceAudioOut2PortSetAttributesEx(port, &attrVol, 1) == audioOut2ErrorInvalidHandle);
+}
+
+void TestAudioOut2ContextGuestRecords() {
+    auto* const unmappedAttributes = reinterpret_cast<const AudioOut2Attribute*>(std::uintptr_t{0x10});
+    size_t memorySize = 0;
+    AudioOut2ContextParam ctxParams{};
+    Require(sceAudioOut2ContextResetParam(&ctxParams) == 0);
+    Require(sceAudioOut2ContextQueryMemory(&ctxParams, &memorySize) == 0 && memorySize > 0);
+    std::vector<std::uint8_t> contextBuffer(memorySize);
+    AudioOut2ContextHandle ctx = 0;
+    Require(sceAudioOut2ContextCreate(&ctxParams, contextBuffer.data(), memorySize, &ctx) == 0);
+    Require(sceAudioOut2ContextSetAttributes(ctx, unmappedAttributes, 1) == audioOut2ErrorInvalidParam);
+    AudioOut2Attribute attribute{};
+    attribute.attribute_id = 1;
+    Require(sceAudioOut2ContextSetAttributes(ctx, &attribute, 1) == 0);
+    attribute.attribute_id = 0x100;
+    Require(sceAudioOut2ContextSetAttributes(ctx, &attribute, 1) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2ContextDestroy(ctx) == 0);
+}
+
+std::size_t PageSize() {
+#ifdef _WIN32
+    return 4096;
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? static_cast<std::size_t>(page) : 4096;
+#endif
+}
+
+void* AllocatePage(bool readable, bool writable) {
+#ifdef _WIN32
+    DWORD protect = PAGE_NOACCESS;
+    if (writable) protect = PAGE_READWRITE;
+    else if (readable) protect = PAGE_READONLY;
+    return VirtualAlloc(nullptr, PageSize(), MEM_COMMIT | MEM_RESERVE, protect);
+#else
+    int protect = PROT_NONE;
+    if (writable) protect = PROT_READ | PROT_WRITE;
+    else if (readable) protect = PROT_READ;
+    void* page = mmap(nullptr, PageSize(), protect, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return page == MAP_FAILED ? nullptr : page;
+#endif
+}
+
+void FreePage(void* page) {
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, PageSize());
+#endif
+}
+
+void TestAudioOut2LoContextGuestPointers() {
+    constexpr std::size_t sizeSentinel = 0x5A5A5A5A;
+    constexpr AudioOut2ContextHandle handleSentinel = 0x6B6B6B6B6B6B6B6BULL;
+    Require(sceAudioOut2LoInit() == 0);
+
+    void* const unreadable = AllocatePage(false, false);
+    Require(unreadable != nullptr);
+    const auto* const badParams = static_cast<const AudioOut2ContextParam*>(unreadable);
+    std::size_t size = sizeSentinel;
+    errno = 73;
+    Require(sceAudioOut2LoContextQueryMemory(badParams, &size) == audioOut2ErrorInvalidParam);
+    Require(size == sizeSentinel && errno == 73);
+    errno = 73;
+    Require(sceAudioOut2LoContextQueryMemoryEx(badParams, nullptr, &size) == audioOut2ErrorInvalidParam);
+    Require(size == sizeSentinel && errno == 73);
+    AudioOut2ContextHandle context = handleSentinel;
+    std::vector<std::uint8_t> scratch(0x20000);
+    errno = 73;
+    Require(sceAudioOut2LoContextCreate(badParams, scratch.data(), scratch.size(), &context) == audioOut2ErrorInvalidParam);
+    Require(context == static_cast<AudioOut2ContextHandle>(-1) && errno == 73);
+    context = handleSentinel;
+    errno = 73;
+    Require(sceAudioOut2LoContextCreateEx(badParams, nullptr, scratch.data(), scratch.size(), &context) == audioOut2ErrorInvalidParam);
+    Require(context == static_cast<AudioOut2ContextHandle>(-1) && errno == 73);
+    FreePage(unreadable);
+
+    const auto* const unmapped = reinterpret_cast<const AudioOut2ContextParam*>(std::uintptr_t{0x10});
+    size = sizeSentinel;
+    errno = 61;
+    Require(sceAudioOut2LoContextQueryMemory(unmapped, &size) == audioOut2ErrorInvalidParam);
+    Require(size == sizeSentinel && errno == 61);
+
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0);
+    void* const unreadableExtension = AllocatePage(false, false);
+    Require(unreadableExtension != nullptr);
+    size = sizeSentinel;
+    errno = 73;
+    Require(sceAudioOut2LoContextQueryMemoryEx(&params, unreadableExtension, &size) == audioOut2ErrorInvalidParam);
+    Require(size == sizeSentinel && errno == 73);
+    context = handleSentinel;
+    errno = 73;
+    Require(sceAudioOut2LoContextCreateEx(&params, unreadableExtension, scratch.data(), scratch.size(), &context) == audioOut2ErrorInvalidParam);
+    Require(context == static_cast<AudioOut2ContextHandle>(-1) && errno == 73);
+    FreePage(unreadableExtension);
+
+    size = 0;
+    Require(sceAudioOut2LoContextQueryMemory(&params, &size) == 0 && size == 0x5b1c);
+    Require(sceAudioOut2LoContextQueryMemoryEx(&params, nullptr, &size) == 0 && size == 0x5b1c);
+    std::vector<std::uint8_t> buffer(size);
+    void* const readOnly = AllocatePage(true, false);
+    Require(readOnly != nullptr);
+    auto* const unwritable = static_cast<AudioOut2ContextHandle*>(readOnly);
+    errno = 73;
+    Require(sceAudioOut2LoContextCreate(&params, buffer.data(), buffer.size(), unwritable) == audioOut2ErrorInvalidParam);
+    Require(errno == 73);
+    errno = 73;
+    Require(sceAudioOut2LoContextCreateEx(&params, nullptr, buffer.data(), buffer.size(), unwritable) == audioOut2ErrorInvalidParam);
+    Require(errno == 73);
+    FreePage(readOnly);
+
+    context = 0;
+    Require(sceAudioOut2LoContextCreate(&params, buffer.data(), buffer.size(), &context) == 0);
+    Require(context != 0 && context != static_cast<AudioOut2ContextHandle>(-1));
+    Require(sceAudioOut2LoContextDestroy(context) == 0);
+    const std::uint32_t extension[2] = {0, 0};
+    std::size_t exSize = 0;
+    Require(sceAudioOut2LoContextQueryMemoryEx(&params, extension, &exSize) == 0 && exSize != 0);
+    std::vector<std::uint8_t> exBuffer(exSize);
+    context = 0;
+    Require(sceAudioOut2LoContextCreateEx(&params, extension, exBuffer.data(), exBuffer.size(), &context) == 0);
+    Require(context != 0 && context != static_cast<AudioOut2ContextHandle>(-1));
+    Require(sceAudioOut2LoContextDestroy(context) == 0);
 }
 
 } // namespace
@@ -137,6 +321,8 @@ int main() {
 
     TestAudioOut2Set3DLatencyValidation();
     TestAudioOut2LoPortSetAttributesExAndPortAttributes();
+    TestAudioOut2ContextGuestRecords();
+    TestAudioOut2LoContextGuestPointers();
 
     LibcRunShutdown_nid_postfix();
     return 0;

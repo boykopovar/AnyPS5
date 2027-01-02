@@ -5,6 +5,7 @@
 #include <csignal>
 #include <exception>
 #ifndef _WIN32
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -26,7 +27,9 @@ void RequireAbort(const char* message, const char* expected) {
     if (child == 0) {
         close(pipeEnds[0]);
         dup2(pipeEnds[1], 2);
-        libSceLibcInternalInventory_237_nid_no_patch(message);
+        const rlimit noCore{1, 1};
+        setrlimit(RLIMIT_CORE, &noCore);
+        _ZSt10_Rng_abortPKc_nid_no_patch(message);
     }
     close(pipeEnds[1]);
     char output[256] = {};
@@ -45,7 +48,7 @@ void RequireAbort(const char* message, const char* expected) {
 int main() {
     bool threw = false;
     try {
-        libSceLibcInternalInventory_237_nid_no_patch(nullptr);
+        _ZSt10_Rng_abortPKc_nid_no_patch(nullptr);
     } catch (const std::exception&) {
         threw = true;
     }

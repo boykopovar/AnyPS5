@@ -5,6 +5,14 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#ifdef __linux__
+#include <cerrno>
+#include <cstdarg>
+#include <dlfcn.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -13,6 +21,26 @@
 #include <shared_mutex>
 #include <thread>
 #include <vector>
+
+#ifdef __linux__
+static std::atomic<int> refusedWaits{0};
+
+extern "C" long syscall(long number, ...) noexcept {
+    long arguments[6];
+    va_list list;
+    va_start(list, number);
+    for (auto& argument : arguments) argument = va_arg(list, long);
+    va_end(list);
+    const int command = static_cast<int>(arguments[1]) & FUTEX_CMD_MASK;
+    if (number == SYS_futex && (command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET) &&
+        refusedWaits.load() > 0 && refusedWaits.fetch_sub(1) > 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    static const auto next = reinterpret_cast<long (*)(long, ...)>(::dlsym(RTLD_NEXT, "syscall"));
+    return next(number, arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]);
+}
+#endif
 
 namespace {
 
@@ -72,6 +100,48 @@ void MutexWakesSleeper() {
     mutex.unlock();
     waiter.join();
     Check(acquired, "the waiting thread took the mutex after the release");
+}
+
+void WordWaits() {
+    std::atomic<std::uint32_t> word{1};
+    AgcDriver::WaitWhile(word, 2);
+    Check(word.load() == 1, "WaitWhile returns at once when the word already differs");
+    std::atomic<int> woken{0};
+    std::vector<std::thread> waiters;
+    for (int t = 0; t < 4; ++t) {
+        waiters.emplace_back([&] {
+            AgcDriver::WaitWhile(word, 1);
+            woken.fetch_add(1);
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    AgcDriver::WakeOne(word);
+    AgcDriver::WakeAll(word);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Check(woken.load() == 0, "a wake without a change leaves WaitWhile waiting");
+    word.store(2);
+    AgcDriver::WakeAll(word);
+    for (auto& waiter : waiters) waiter.join();
+    Check(woken.load() == 4, "WakeAll after a change releases every waiter");
+}
+
+void RefusedWordWait() {
+#ifdef __linux__
+    std::atomic<std::uint32_t> word{1};
+    refusedWaits = 3;
+    std::uint32_t observed = 0;
+    std::thread waiter([&] {
+        AgcDriver::WaitWhile(word, 1);
+        observed = word.load();
+    });
+    while (refusedWaits.load() > 0) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    word.store(2);
+    AgcDriver::WakeAll(word);
+    waiter.join();
+    refusedWaits = 0;
+    Check(observed == 2, "a wait the kernel refuses returns only after the word changes");
+#endif
 }
 
 void DeviceGate() {
@@ -210,6 +280,8 @@ int main() {
     MutexCounts(4, 2000, 20000);
     MutexTryLock();
     MutexWakesSleeper();
+    WordWaits();
+    RefusedWordWait();
     DeviceGate();
     GpuMutexRecursion();
     ThreadSlots();

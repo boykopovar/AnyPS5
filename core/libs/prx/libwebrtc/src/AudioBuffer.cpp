@@ -45,10 +45,12 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Api.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +58,7 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -224,22 +227,46 @@ void Resample(WebRtcPushSincResampler* resampler, const float* source, std::size
     _ZN6webrtc17PushSincResampler8ResampleEPKfmPfm_nid_postfix(resampler, source, sourceFrames, destination, destinationFrames);
 }
 
-void RestoreNumChannels(WebRtcAudioBuffer* buffer) {
-    buffer->numChannels = buffer->bufferNumChannels;
-    buffer->data->numChannels = buffer->bufferNumChannels;
-    if (buffer->splitData)
-        buffer->splitData->numChannels = buffer->bufferNumChannels;
+void CopyGuestIn(void* destination, const void* source, std::size_t bytes, const char* message) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!copied)
+        throw std::invalid_argument(message);
 }
 
-void RequireConstructed(const WebRtcAudioBuffer* buffer, const char* function) {
-    if (!buffer || !buffer->data)
+void CopyGuestOut(void* destination, const void* source, std::size_t bytes, const char* message) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!copied)
+        throw std::invalid_argument(message);
+}
+
+void RestoreNumChannels(WebRtcAudioBuffer* guestBuffer, WebRtcAudioBuffer& buffer) {
+    CopyGuestOut(&guestBuffer->numChannels, &buffer.bufferNumChannels, sizeof(buffer.bufferNumChannels),
+        "AudioBuffer::CopyFrom requires a writable buffer");
+    buffer.numChannels = buffer.bufferNumChannels;
+    buffer.data->numChannels = buffer.bufferNumChannels;
+    if (buffer.splitData)
+        buffer.splitData->numChannels = buffer.bufferNumChannels;
+}
+
+void LoadConstructed(const WebRtcAudioBuffer* guestBuffer, WebRtcAudioBuffer& buffer, const char* function) {
+    if (!guestBuffer)
+        throw std::invalid_argument(std::string(function) + " requires a constructed AudioBuffer");
+    CopyGuestIn(&buffer, guestBuffer, sizeof(buffer), (std::string(function) + " requires a readable AudioBuffer").c_str());
+    if (!buffer.data)
         throw std::invalid_argument(std::string(function) + " requires a constructed AudioBuffer");
 }
 
 void APS5_VABI DestroyAudioBuffer_nid_no_patch(WebRtcAudioBuffer* buffer) {
     if (!buffer)
         throw std::invalid_argument("AudioBuffer destructor requires an object");
-    ReleaseParts(buffer);
+    WebRtcAudioBuffer snapshot{};
+    CopyGuestIn(&snapshot, buffer, sizeof(snapshot), "AudioBuffer destructor requires a readable object");
+    ReleaseParts(&snapshot);
+    CopyGuestOut(buffer, &snapshot, sizeof(snapshot), "AudioBuffer destructor requires a writable object");
 }
 
 void APS5_VABI DeleteAudioBuffer_nid_no_patch(WebRtcAudioBuffer* buffer) {
@@ -297,34 +324,46 @@ void APS5_VABI _ZN6webrtc11AudioBufferC1Emmmmmm_nid_postfix(WebRtcAudioBuffer* b
         ReleaseParts(&built);
         throw;
     }
-    *buffer = built;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(buffer, &built, sizeof(built));
+    errno = savedErrno;
+    if (!copied) {
+        ReleaseParts(&built);
+        throw std::invalid_argument("AudioBuffer constructor requires a writable object");
+    }
 }
 
 void APS5_VABI _ZN6webrtc11AudioBuffer8CopyFromEPKsRKNS_12StreamConfigE_nid_postfix(WebRtcAudioBuffer* buffer, const std::int16_t* interleaved,
                                                                                      const WebRtcStreamConfig* config) {
-    RequireConstructed(buffer, "AudioBuffer::CopyFrom");
+    WebRtcAudioBuffer snapshot{};
+    LoadConstructed(buffer, snapshot, "AudioBuffer::CopyFrom");
     if (!interleaved || !config)
         throw std::invalid_argument("AudioBuffer::CopyFrom requires interleaved data and a stream config");
-    if (config->numChannels != buffer->inputNumChannels || config->numFrames != buffer->inputNumFrames)
+    WebRtcStreamConfig stream;
+    CopyGuestIn(&stream, config, sizeof(stream), "AudioBuffer::CopyFrom requires a readable stream config");
+    if (stream.numChannels != snapshot.inputNumChannels || stream.numFrames != snapshot.inputNumFrames)
         throw std::invalid_argument("AudioBuffer::CopyFrom stream config does not match the input format");
-    RestoreNumChannels(buffer);
-    const std::size_t inputFrames = buffer->inputNumFrames;
-    const std::size_t inputChannels = buffer->inputNumChannels;
-    const std::size_t bufferFrames = buffer->bufferNumFrames;
+    std::vector<std::int16_t> samples(snapshot.inputNumFrames * snapshot.inputNumChannels);
+    CopyGuestIn(samples.data(), interleaved, samples.size() * sizeof(std::int16_t), "AudioBuffer::CopyFrom requires readable interleaved data");
+    interleaved = samples.data();
+    RestoreNumChannels(buffer, snapshot);
+    const std::size_t inputFrames = snapshot.inputNumFrames;
+    const std::size_t inputChannels = snapshot.inputNumChannels;
+    const std::size_t bufferFrames = snapshot.bufferNumFrames;
     const bool resampling = inputFrames != bufferFrames;
-    float* const* channels = buffer->data->channels;
+    float* const* channels = snapshot.data->channels;
     std::array<float, MaxSamplesPerChannel10ms> floats;
-    if (buffer->numChannels == 1) {
+    if (snapshot.numChannels == 1) {
         if (inputChannels == 1) {
             float* destination = resampling ? floats.data() : channels[0];
             for (std::size_t i = 0; i < inputFrames; ++i)
                 destination[i] = interleaved[i];
             if (resampling)
-                Resample(buffer->inputResamplers.begin[0], floats.data(), inputFrames, channels[0], bufferFrames);
+                Resample(snapshot.inputResamplers.begin[0], floats.data(), inputFrames, channels[0], bufferFrames);
             return;
         }
         float* downmixed = resampling ? floats.data() : channels[0];
-        if (buffer->downmixByAveraging) {
+        if (snapshot.downmixByAveraging) {
             for (std::size_t j = 0, k = 0; j < inputFrames; ++j) {
                 std::int32_t sum = 0;
                 for (std::size_t i = 0; i < inputChannels; ++i, ++k)
@@ -332,57 +371,66 @@ void APS5_VABI _ZN6webrtc11AudioBuffer8CopyFromEPKsRKNS_12StreamConfigE_nid_post
                 downmixed[j] = static_cast<float>(sum / static_cast<std::int16_t>(inputChannels));
             }
         } else {
-            for (std::size_t j = 0, k = buffer->channelForDownmixing; j < inputFrames; ++j, k += inputChannels)
+            for (std::size_t j = 0, k = snapshot.channelForDownmixing; j < inputFrames; ++j, k += inputChannels)
                 downmixed[j] = interleaved[k];
         }
         if (resampling)
-            Resample(buffer->inputResamplers.begin[0], downmixed, inputFrames, channels[0], bufferFrames);
+            Resample(snapshot.inputResamplers.begin[0], downmixed, inputFrames, channels[0], bufferFrames);
         return;
     }
-    const std::size_t numChannels = buffer->numChannels;
+    const std::size_t numChannels = snapshot.numChannels;
     for (std::size_t channel = 0; channel < numChannels; ++channel) {
         float* destination = resampling ? floats.data() : channels[channel];
         for (std::size_t j = 0, k = channel; j < inputFrames; ++j, k += numChannels)
             destination[j] = interleaved[k];
         if (resampling)
-            Resample(buffer->inputResamplers.begin[channel], floats.data(), inputFrames, channels[channel], bufferFrames);
+            Resample(snapshot.inputResamplers.begin[channel], floats.data(), inputFrames, channels[channel], bufferFrames);
     }
 }
 
 void APS5_VABI _ZN6webrtc11AudioBuffer6CopyToERKNS_12StreamConfigEPs_nid_postfix(WebRtcAudioBuffer* buffer, const WebRtcStreamConfig* config,
                                                                                   std::int16_t* interleaved) {
-    RequireConstructed(buffer, "AudioBuffer::CopyTo");
+    WebRtcAudioBuffer snapshot{};
+    LoadConstructed(buffer, snapshot, "AudioBuffer::CopyTo");
     if (!interleaved || !config)
         throw std::invalid_argument("AudioBuffer::CopyTo requires a stream config and interleaved data");
-    const std::size_t configChannels = config->numChannels;
-    const std::size_t numChannels = buffer->numChannels;
-    if ((configChannels != numChannels && numChannels != 1) || configChannels > MaxConcurrentChannels || config->numFrames != buffer->outputNumFrames)
+    WebRtcStreamConfig stream;
+    CopyGuestIn(&stream, config, sizeof(stream), "AudioBuffer::CopyTo requires a readable stream config");
+    const std::size_t configChannels = stream.numChannels;
+    const std::size_t numChannels = snapshot.numChannels;
+    if ((configChannels != numChannels && numChannels != 1) || configChannels > MaxConcurrentChannels || stream.numFrames != snapshot.outputNumFrames)
         throw std::invalid_argument("AudioBuffer::CopyTo stream config does not match the output format");
-    const std::size_t bufferFrames = buffer->bufferNumFrames;
-    const std::size_t outputFrames = buffer->outputNumFrames;
+    std::int16_t* const guestInterleaved = interleaved;
+    std::vector<std::int16_t> samples(snapshot.outputNumFrames * configChannels);
+    interleaved = samples.data();
+    const char* unwritable = "AudioBuffer::CopyTo requires writable interleaved data";
+    const std::size_t bufferFrames = snapshot.bufferNumFrames;
+    const std::size_t outputFrames = snapshot.outputNumFrames;
     const bool resampling = bufferFrames != outputFrames;
-    float* const* channels = buffer->data->channels;
+    float* const* channels = snapshot.data->channels;
     std::array<float, MaxSamplesPerChannel10ms> floats;
     if (numChannels == 1) {
         if (resampling)
-            Resample(buffer->outputResamplers.begin[0], channels[0], bufferFrames, floats.data(), outputFrames);
+            Resample(snapshot.outputResamplers.begin[0], channels[0], bufferFrames, floats.data(), outputFrames);
         const float* deinterleaved = resampling ? floats.data() : channels[0];
         for (std::size_t i = 0, k = 0; i < outputFrames; ++i) {
             const std::int16_t sample = FloatS16ToS16(deinterleaved[i]);
             for (std::size_t j = 0; j < configChannels; ++j, ++k)
                 interleaved[k] = sample;
         }
+        CopyGuestOut(guestInterleaved, samples.data(), samples.size() * sizeof(std::int16_t), unwritable);
         return;
     }
     for (std::size_t channel = 0; channel < numChannels; ++channel) {
         const float* source = channels[channel];
         if (resampling) {
-            Resample(buffer->outputResamplers.begin[channel], channels[channel], bufferFrames, floats.data(), outputFrames);
+            Resample(snapshot.outputResamplers.begin[channel], channels[channel], bufferFrames, floats.data(), outputFrames);
             source = floats.data();
         }
         for (std::size_t k = 0, j = channel; k < outputFrames; ++k, j += configChannels)
             interleaved[j] = FloatS16ToS16(source[k]);
     }
+    CopyGuestOut(guestInterleaved, samples.data(), samples.size() * sizeof(std::int16_t), unwritable);
 }
 
 }

@@ -1,5 +1,7 @@
 import argparse
+from contextlib import contextmanager, nullcontext
 import errno
+import hashlib
 import json
 import math
 import os
@@ -18,6 +20,8 @@ PLACEHOLDER = re.compile(r"\{(worktree|build_dir|result_dir|commit)\}")
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 RECIPE_FIELDS = {"title_id", "build_commands", "build_dir", "games", "seconds", "repetitions",
                  "regression_pct", "max_spread_pct", "titles", "content"}
+CHECKPOINT_FORMAT = "anyps5-performance-bisect-checkpoint"
+SAMPLE_IDENTITY_FIELDS = {"os", "gpu", "driver", "cpu", "title_id", "title", "content_version", "pad_timeline"}
 
 
 def unique_recipe_fields(pairs):
@@ -127,26 +131,58 @@ def sample_summary(path, title_id, commit):
     content_version = identity["content_version"]
     if not isinstance(content_version, str) or not content_version.strip():
         raise ValueError(f"{path}: measurement is missing a valid content version")
+    missing = title.get("missing_content", [])
+    if not isinstance(missing, list) or not all(isinstance(entry, str) and entry.strip() for entry in missing):
+        raise ValueError(f"{path}: title {title_id} missing_content must be a list of catalog entry names")
+    if missing:
+        raise ValueError(f"{path}: title {title_id} did not load its catalog content: {', '.join(missing)}")
+    queued = run.get("pad_queued_s")
+    if "pad_queued_s" not in run:
+        identity["pad_timeline"] = "none"
+    elif queued is None:
+        identity["pad_timeline"] = "missed"
+    elif type(queued) in (int, float) and 0 <= queued <= sys.float_info.max:
+        identity["pad_timeline"] = "queued"
+    else:
+        raise ValueError(f"{path}: invalid pad_queued_s in title run")
     return {"commit": commit, "fps": float(fps), "identity": identity, "outcome": run["outcome"]}
 
 
+def fps_fraction(value):
+    return value if isinstance(value, Fraction) else Fraction(str(value))
+
+
+def percent_text(value):
+    rounded = f"{value:.2f}"
+    return rounded if float(rounded) == value else str(value)
+
+
 def summarize(samples, max_spread_pct):
-    values = [sample["fps"] for sample in samples]
+    values = [fps_fraction(sample["fps"]) for sample in samples]
     if not values:
         raise ValueError("no FPS samples were collected")
     median = statistics.median(values)
-    spread_pct = (max(values) - min(values)) / median * 100 if median else math.inf
-    if spread_pct > max_spread_pct:
-        raise ValueError(f"measurement spread {spread_pct:.2f}% exceeds the {max_spread_pct:.2f}% limit")
+    spread_pct = (max(values) - min(values)) * 100 / median if median > 0 else math.inf
+    if spread_pct > Fraction(str(max_spread_pct)):
+        measured = float(spread_pct) if spread_pct <= sys.float_info.max else None
+        detail = f" {percent_text(measured)}%" if measured is not None and measured > max_spread_pct else ""
+        raise ValueError(f"measurement spread{detail} exceeds the {percent_text(max_spread_pct)}% limit")
     identity = samples[0]["identity"]
     if any(sample["identity"] != identity for sample in samples[1:]):
         raise ValueError("machine, title, or content identity changed between repeated measurements")
-    return {"median_fps": median, "spread_pct": spread_pct, "samples": samples, "identity": identity}
+    return {"median_fps": float(median), "spread_pct": float(spread_pct), "samples": samples, "identity": identity}
+
+
+def measurement_median(measurement):
+    samples = measurement.get("samples")
+    if not samples:
+        return fps_fraction(measurement["median_fps"])
+    return statistics.median(fps_fraction(sample["fps"]) for sample in samples)
 
 
 def is_regression(fps, baseline_fps, threshold_pct):
-    baseline = Fraction(str(baseline_fps))
-    return (baseline - Fraction(str(fps))) * 100 >= baseline * Fraction(str(threshold_pct))
+    baseline = fps_fraction(baseline_fps)
+    return (baseline - fps_fraction(fps)) * 100 >= baseline * Fraction(str(threshold_pct))
 
 
 def require_same_identity(baseline, measured):
@@ -182,12 +218,18 @@ def format_command(command, values):
 
 def reset_build_dir(worktree, build_dir):
     root = worktree.resolve()
-    if not build_dir.resolve().is_relative_to(root):
+    resolved = build_dir.resolve()
+    if not resolved.is_relative_to(root):
         raise ValueError("recipe.build_dir resolves outside the worktree")
     relative = build_dir.relative_to(worktree).as_posix()
-    if git(worktree, "ls-files", "--", relative):
+    is_link = build_dir.is_symlink()
+    paths = [relative]
+    resolved_relative = resolved.relative_to(root).as_posix()
+    if not is_link and resolved_relative != relative:
+        paths.append(resolved_relative)
+    if git(worktree, "--literal-pathspecs", "ls-files", "--", *paths):
         raise ValueError("recipe.build_dir contains tracked source files and cannot be cleared safely")
-    if build_dir.is_symlink():
+    if is_link:
         build_dir.unlink()
     elif build_dir.exists():
         shutil.rmtree(build_dir)
@@ -223,13 +265,14 @@ def run_sample(worktree, build_dir, result_dir, recipe, commit):
     return sample_summary(summaries[0], recipe["title_id"], commit)
 
 
-def measure_commit(repo, worktree, results_root, recipe, commit):
+def measure_commit(repo, worktree, results_root, recipe, commit, *, repetitions=None):
     git(worktree, "checkout", "--detach", "--force", commit)
     commit_results = results_root / commit
     commit_results.mkdir()
     build_dir = run_build_commands(worktree, recipe, commit, commit_results)
     samples = []
-    for sample_number in range(1, recipe["repetitions"] + 1):
+    sample_count = recipe["repetitions"] if repetitions is None else repetitions
+    for sample_number in range(1, sample_count + 1):
         sample = run_sample(worktree, build_dir, commit_results / f"sample-{sample_number}", recipe, commit)
         samples.append(sample)
         print(f"{commit[:12]} sample {sample_number}: {sample['fps']:.2f} FPS", file=sys.stderr, flush=True)
@@ -245,13 +288,11 @@ def _hardlinks_unavailable(error):
         getattr(errno, name, None)
         for name in ("EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK")
     } - {None}
-    return error.errno in unsupported or getattr(error, "winerror", None) in (1, 5)
+    return error.errno in unsupported or getattr(error, "winerror", None) in (1, 5, 50)
 
 
-def write_report(path, report):
-    output = Path(path)
-    if output.exists():
-        raise ValueError(f"report already exists: {output}")
+@contextmanager
+def prepared_json(output, report):
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -259,6 +300,17 @@ def write_report(path, report):
                                          prefix=output.name + ".", suffix=".tmp", delete=False) as file:
             temporary = Path(file.name)
             file.write(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+        yield temporary
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_report(path, report):
+    output = Path(path)
+    if output.exists():
+        raise ValueError(f"report already exists: {output}")
+    with prepared_json(output, report) as temporary:
         try:
             os.link(temporary, output)
         except (OSError, NotImplementedError) as error:
@@ -270,42 +322,139 @@ def write_report(path, report):
                 if output.exists():
                     raise ValueError(f"report already exists: {output}") from error
                 os.replace(temporary, output)
-            temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def checkpoint_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError(f"cannot acquire checkpoint lock: {path}: {error}") from error
+        yield
+
+
+def json_digest(value):
+    encoded = json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def checkpoint_context(good, bad, commits, recipe):
+    return {
+        "format": CHECKPOINT_FORMAT,
+        "version": 1,
+        "good": good,
+        "bad": bad,
+        "history_sha256": json_digest(commits),
+        "recipe_sha256": json_digest(recipe),
+        "titles_sha256": hashlib.sha256(Path(recipe["titles"]).read_bytes()).hexdigest(),
+        "runner_sha256": hashlib.sha256((TOOLS_DIR / "title_run.py").read_bytes()).hexdigest(),
+        "bisector_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    }
+
+
+def valid_checkpoint_sample(sample, commit, title_id):
+    if not isinstance(sample, dict) or sample.get("commit") != commit or sample.get("outcome") != "rendering":
+        return False
+    fps = sample.get("fps")
+    identity = sample.get("identity")
+    return (type(fps) in (int, float) and 0 < fps <= sys.float_info.max
+            and isinstance(identity, dict) and set(identity) == SAMPLE_IDENTITY_FIELDS
+            and all(isinstance(value, str) and value.strip() for value in identity.values())
+            and identity["pad_timeline"] in ("none", "missed", "queued")
+            and identity["title_id"] == title_id)
+
+
+def load_checkpoint(path, context, recipe, commits):
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_recipe_fields)
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise ValueError(f"invalid checkpoint JSON: {path}") from error
+    if (not isinstance(saved, dict) or saved.get("format") != CHECKPOINT_FORMAT
+            or type(saved.get("version")) is not int or saved["version"] != context["version"]):
+        raise ValueError("expected a version 1 AnyPS5 performance bisect checkpoint")
+    if any(saved.get(key) != context[key] for key in ("good", "bad", "history_sha256")):
+        raise ValueError("checkpoint endpoints or first-parent history changed")
+    if any(saved.get(key) != context[key] for key in ("recipe_sha256", "titles_sha256", "runner_sha256", "bisector_sha256")):
+        raise ValueError("checkpoint recipe or runner changed")
+    rows = saved.get("measurements")
+    if not isinstance(rows, dict) or (rows and context["good"] not in rows):
+        raise ValueError("checkpoint measurements need the original good endpoint")
+    allowed = {context["good"], *commits}
+    result = {}
+    for commit, samples in rows.items():
+        if (commit not in allowed or not isinstance(samples, list) or len(samples) != recipe["repetitions"]
+                or not all(valid_checkpoint_sample(sample, commit, recipe["title_id"]) for sample in samples)):
+            raise ValueError(f"invalid completed checkpoint measurement for {commit!r}")
+        result[commit] = summarize(samples, recipe["max_spread_pct"])
+    if result:
+        for measurement in result.values():
+            require_same_identity(result[context["good"]], measurement)
+    return result
+
+
+def save_checkpoint(path, context, measurements):
+    report = {**context, "measurements": {commit: row["samples"] for commit, row in measurements.items()}}
+    with prepared_json(path, report) as temporary:
+        os.replace(temporary, path)
 
 
 
 def validate_regression_endpoints(baseline, endpoint, threshold_pct):
     require_same_identity(baseline, endpoint)
-    if not is_regression(endpoint["median_fps"], baseline["median_fps"], threshold_pct):
-        raise ValueError(f"bad endpoint is not at least {threshold_pct:.2f}% slower than the good endpoint")
+    comparison = classify_against_good(measurement_median(endpoint), measurement_median(baseline), threshold_pct)
+    if comparison["verdict"] != "regression":
+        change = comparison["fps_change_pct_from_good"]
+        detail = ""
+        if change is not None and change > -threshold_pct:
+            detail = f" (FPS change {percent_text(change)}%)"
+        raise ValueError(f"bad endpoint is not at least {percent_text(threshold_pct)}% slower than the good endpoint{detail}")
 
 
-
-def find_first_bad_commit(repo, worktree, results, recipe, good_sha, baseline, bad_sha, endpoint, commits):
+def find_first_bad_commit(good_sha, baseline_fps, commits, threshold_pct, measure):
     low, high = 0, len(commits)
-    measurements = {good_sha: baseline, bad_sha: endpoint}
     while high - low > 1:
         middle = (low + high) // 2
         commit = commits[middle - 1]
-        measured = measure_commit(repo, worktree, results, recipe, commit)
-        require_same_identity(baseline, measured)
-        measurements[commit] = measured
-        if is_regression(measured["median_fps"], baseline["median_fps"], recipe["regression_pct"]):
+        measured = measure(commit)
+        if is_regression(measurement_median(measured), baseline_fps, threshold_pct):
             high = middle
         else:
             low = middle
     first_bad = commits[high - 1]
     previous_good = good_sha if high == 1 else commits[high - 2]
-    if previous_good not in measurements:
-        measurements[previous_good] = measure_commit(repo, worktree, results, recipe, previous_good)
-        require_same_identity(baseline, measurements[previous_good])
-    return first_bad, previous_good, measurements
+    measure(previous_good)
+    return first_bad, previous_good
+
+
+def classify_against_good(fps, good_fps, threshold_pct):
+    baseline = fps_fraction(good_fps)
+    change = (fps_fraction(fps) - baseline) * 100 / baseline
+    if change > 0:
+        verdict = "improvement"
+    elif change == 0:
+        verdict = "unchanged"
+    elif is_regression(fps, good_fps, threshold_pct):
+        verdict = "regression"
+    else:
+        verdict = "within_threshold"
+    try:
+        change_pct = float(change)
+    except OverflowError:
+        change_pct = None
+    return {"fps_change_pct_from_good": change_pct, "verdict": verdict}
 
 
 def make_report(good_sha, bad_sha, commits, first_bad, previous_good, measurements, recipe):
+    good_fps = measurement_median(measurements[good_sha])
+    threshold_pct = recipe["regression_pct"]
     return {
         "method": "binary search over first-parent commits",
         "assumption": "the regression is monotonic between the supplied good and bad commits",
@@ -318,28 +467,66 @@ def make_report(good_sha, bad_sha, commits, first_bad, previous_good, measuremen
         "bad": {"commit": bad_sha, **measurements[bad_sha]},
         "commits_between": len(commits),
         "tested_commits": len(measurements),
-        "measurements": [{"commit": commit, **measurements[commit]}
+        "measurements": [{"commit": commit, **measurements[commit],
+                          **classify_against_good(measurement_median(measurements[commit]), good_fps, threshold_pct)}
                          for commit in commits if commit in measurements],
     }
 
 
-def bisect(repo, good, bad, recipe, output_dir, temp_dir=None):
+def bisect(repo, good, bad, recipe, output_dir, temp_dir=None, *, checkpoint=None, resume=False):
     repo = Path(repo).resolve()
     if output_dir is not None and Path(output_dir).exists():
         raise ValueError(f"report already exists: {output_dir}")
+    if resume and checkpoint is None:
+        raise ValueError("--resume requires --checkpoint")
+    path = Path(checkpoint).resolve() if checkpoint is not None else None
+    if path is not None and output_dir is not None:
+        if Path(output_dir).resolve() in (path, path.with_name(path.name + ".lock")):
+            raise ValueError("--output must differ from the checkpoint and its lock file")
+    if resume and not path.is_file():
+        raise ValueError(f"checkpoint does not exist: {path}")
     good_sha, bad_sha, commits = first_parent_commits(repo, good, bad)
-    with tempfile.TemporaryDirectory(prefix="anyps5-performance-bisect-", dir=temp_dir) as temporary:
+    guard = checkpoint_lock(path) if path is not None else nullcontext()
+    with guard, tempfile.TemporaryDirectory(prefix="anyps5-performance-bisect-", dir=temp_dir) as temporary:
+        context, measurements = None, {}
+        if path is not None:
+            context = checkpoint_context(good_sha, bad_sha, commits, recipe)
+            if resume:
+                measurements = load_checkpoint(path, context, recipe, commits)
+            else:
+                if path.exists():
+                    raise ValueError(f"checkpoint already exists: {path}. Use --resume to continue")
+                write_report(path, {**context, "measurements": {}})
         root = Path(temporary).resolve()
         worktree = root / "source"
         results = root / "results"
         results.mkdir()
         git(repo, "worktree", "add", "--detach", str(worktree), good_sha)
         try:
-            baseline = measure_commit(repo, worktree, results, recipe, good_sha)
-            endpoint = measure_commit(repo, worktree, results, recipe, bad_sha)
+            if measurements:
+                witness = measure_commit(repo, worktree, results, recipe, good_sha, repetitions=1)
+                baseline_samples = measurements[good_sha]["samples"]
+                try:
+                    summarize([*baseline_samples, *witness["samples"]], recipe["max_spread_pct"])
+                except ValueError as error:
+                    raise ValueError(f"cannot resume checkpoint: {error}") from error
+
+            def measure(commit):
+                if commit in measurements:
+                    return measurements[commit]
+                measured = measure_commit(repo, worktree, results, recipe, commit)
+                if measurements:
+                    require_same_identity(measurements[good_sha], measured)
+                measurements[commit] = measured
+                if path is not None:
+                    save_checkpoint(path, context, measurements)
+                return measured
+
+            baseline = measure(good_sha)
+            endpoint = measure(bad_sha)
             validate_regression_endpoints(baseline, endpoint, recipe["regression_pct"])
-            first_bad, previous_good, measurements = find_first_bad_commit(
-                repo, worktree, results, recipe, good_sha, baseline, bad_sha, endpoint, commits)
+            first_bad, previous_good = find_first_bad_commit(
+                good_sha, measurement_median(baseline), commits, recipe["regression_pct"], measure)
             report = make_report(good_sha, bad_sha, commits, first_bad, previous_good, measurements, recipe)
             if output_dir is not None:
                 write_report(output_dir, report)
@@ -364,6 +551,8 @@ def build_parser():
     parser.add_argument("--bad", required=True, help="known-bad commit")
     parser.add_argument("--recipe", required=True, type=Path, help="JSON build and title-run recipe")
     parser.add_argument("--output", type=Path, help="write the measured bracket as JSON")
+    parser.add_argument("--checkpoint", type=Path, help="save completed measurements to this file")
+    parser.add_argument("--resume", action="store_true", help="resume an existing --checkpoint")
     parser.add_argument("--temp-dir", type=Path, help="existing directory with enough space for a build worktree")
     return parser
 
@@ -374,11 +563,14 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.resume and args.checkpoint is None:
+        parser.error("--resume requires --checkpoint")
     try:
         if args.temp_dir is not None and not args.temp_dir.is_dir():
             raise ValueError("--temp-dir must name an existing directory")
         recipe = load_recipe(args.recipe)
-        report = bisect(args.repo, args.good, args.bad, recipe, args.output, args.temp_dir)
+        report = bisect(args.repo, args.good, args.bad, recipe, args.output, args.temp_dir,
+                        checkpoint=args.checkpoint, resume=args.resume)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, json.JSONDecodeError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     print(f"first measured regression: {report['first_bad']['commit']} ({report['first_bad']['median_fps']:.2f} FPS)")

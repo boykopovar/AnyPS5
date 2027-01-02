@@ -1,0 +1,12 @@
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
+    add_test_executable(guest_signal_fp_state_tests ${LIBS_INCLUDE_DIR}/tests/GuestSignalFpState.cpp)
+    target_include_directories(guest_signal_fp_state_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_signal_fp_state_tests PRIVATE libkernel libSceLibcInternal libc)
+    configure_windows_unwind(guest_signal_fp_state_tests)
+    add_test(NAME guest_signal_fp_state COMMAND guest_signal_fp_state_tests)
+    set_tests_properties(guest_signal_fp_state PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "guest_signal_fp_state: ok")
+    if(WIN32)
+        set_tests_properties(guest_signal_fp_state PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()

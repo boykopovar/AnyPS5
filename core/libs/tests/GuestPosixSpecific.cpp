@@ -4,7 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
+#include <stdexcept>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -23,6 +25,17 @@ void Require(bool value, const char* message) {
         std::fprintf(stderr, "%s\n", message);
         std::abort();
     }
+}
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, "pthread_key_create_nid_postfix", std::strlen("pthread_key_create_nid_postfix")) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 void WaitFor(const std::atomic<bool>& flag, const char* message) {
@@ -75,12 +88,12 @@ void CheckKeyCreateFaults() {
     UnwritablePage page;
     PthreadKey* const bad[] = {reinterpret_cast<PthreadKey*>(0x10), page.Address()};
     for (PthreadKey* pointer : bad) {
-        Require(pthread_key_create_nid_postfix(pointer, nullptr) == Efault, "key create into an unusable pointer returns EFAULT");
+        Require(Faults([&] { return pthread_key_create_nid_postfix(pointer, nullptr); }), "key create into an unusable pointer faults");
         PthreadKey after = 0;
         Require(pthread_key_create_nid_postfix(&after, nullptr) == 0 && after == probe, "a failed key create does not keep the key");
         Require(pthread_key_delete_nid_postfix(after) == 0, "key delete after a failed create");
     }
-    Require(pthread_key_create_nid_postfix(nullptr, nullptr) == Einval, "key create into NULL returns EINVAL");
+    Require(Faults([] { return pthread_key_create_nid_postfix(nullptr, nullptr); }), "key create into NULL faults");
     Require(pthread_key_delete_nid_postfix(probe) == Einval, "key delete of a key that is already deleted returns EINVAL");
     Require(pthread_key_delete_nid_postfix(0) == Einval, "key delete of key 0 returns EINVAL");
     Require(pthread_key_delete_nid_postfix(0x7fffffff) == Einval, "key delete of a key past the table returns EINVAL");

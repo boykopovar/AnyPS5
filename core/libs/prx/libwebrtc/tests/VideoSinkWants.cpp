@@ -1,8 +1,23 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <array>
+#include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +35,64 @@ bool failAllocation = false;
 void Require(bool condition) {
     if (!condition) throw std::runtime_error("VideoSinkWants assertion failed");
 }
+
+template<typename TAction>
+void RequireFault(TAction action, const char* message) {
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        Require(std::strstr(error.what(), message) != nullptr && std::strstr(error.what(), "faults on") != nullptr);
+        return;
+    }
+    Require(false);
+}
+
+bool FilledWith(const void* bytes, std::size_t size, unsigned char value) {
+    const auto* data = static_cast<const unsigned char*>(bytes);
+    for (std::size_t i = 0; i < size; ++i)
+        if (data[i] != value) return false;
+    return true;
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        std::memset(base, 0xa5, pageSize * 2);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        std::memset(base, 0xa5, pageSize * 2);
+        Require(mprotect(base, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 2);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize; }
+};
 
 void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
     if (failAllocation) throw std::bad_alloc();
@@ -61,6 +134,16 @@ void TestDefault() {
     try { _ZN3rtc14VideoSinkWantsC1Ev_nid_postfix(nullptr); }
     catch (const std::invalid_argument&) { threw = true; }
     Require(threw);
+    GuardedPages pages;
+    errno = 71;
+    RequireFault([&] { _ZN3rtc14VideoSinkWantsC1Ev_nid_postfix(reinterpret_cast<WebRtcVideoSinkWants*>(pages.ReadOnly())); }, "libwebrtc: unwritable VideoSinkWants");
+    Require(errno == 71 && FilledWith(pages.ReadOnly(), sizeof(WebRtcVideoSinkWants), 0xa5));
+    errno = 71;
+    RequireFault([&] { _ZN3rtc14VideoSinkWantsC1Ev_nid_postfix(reinterpret_cast<WebRtcVideoSinkWants*>(0x10)); }, "libwebrtc: unwritable VideoSinkWants");
+    Require(errno == 71);
+    errno = 71;
+    RequireFault([&] { _ZN3rtc14VideoSinkWantsC1Ev_nid_postfix(reinterpret_cast<WebRtcVideoSinkWants*>(pages.Guard())); }, "libwebrtc: unwritable VideoSinkWants");
+    Require(errno == 71);
 }
 
 void TestCopy() {
@@ -121,6 +204,51 @@ void TestCopy() {
         catch (const std::invalid_argument&) { threw = true; }
         Require(threw);
     }
+    GuardedPages pages;
+    WebRtcVideoSinkWants copyGuard;
+    std::memset(&copyGuard, 0xa5, sizeof(copyGuard));
+    for (const WebRtcVideoSinkWants* unreadable : {reinterpret_cast<const WebRtcVideoSinkWants*>(0x10), reinterpret_cast<const WebRtcVideoSinkWants*>(pages.Guard())}) {
+        errno = 71;
+        RequireFault([&] { _ZN3rtc14VideoSinkWantsC1ERKS0__nid_postfix(&copyGuard, unreadable); }, "libwebrtc: unreadable VideoSinkWants");
+        Require(errno == 71 && allocations.empty() && allocated == freed);
+        Require(FilledWith(&copyGuard, sizeof(copyGuard), 0xa5));
+    }
+    WebRtcVideoSinkWants ownedSource{};
+    ownedSource.resolutionsBegin = static_cast<WebRtcVideoSinkFrameSize*>(_Znwm_nid_postfix(sizeof(WebRtcVideoSinkFrameSize)));
+    ownedSource.resolutionsEnd = ownedSource.resolutionsBegin + 1;
+    ownedSource.resolutionsCapacity = ownedSource.resolutionsEnd;
+    ownedSource.resolutionsBegin[0] = {1280, 720};
+    auto beforeAllocated = allocated;
+    auto beforeFreed = freed;
+    errno = 71;
+    RequireFault([&] { _ZN3rtc14VideoSinkWantsC1ERKS0__nid_postfix(reinterpret_cast<WebRtcVideoSinkWants*>(pages.ReadOnly()), &ownedSource); }, "libwebrtc: unwritable VideoSinkWants");
+    Require(errno == 71);
+    Require(allocated == beforeAllocated + 1 && freed == beforeFreed + 1 && allocations.size() == 1);
+    Require(FilledWith(pages.ReadOnly(), sizeof(WebRtcVideoSinkWants), 0xa5));
+    _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(&ownedSource);
+    Require(allocations.empty() && allocated == freed);
+
+    WebRtcVideoSinkWants guardedSource{};
+    guardedSource.resolutionsBegin = reinterpret_cast<WebRtcVideoSinkFrameSize*>(pages.Guard());
+    guardedSource.resolutionsEnd = guardedSource.resolutionsBegin + 1;
+    guardedSource.resolutionsCapacity = guardedSource.resolutionsEnd;
+    beforeAllocated = allocated;
+    beforeFreed = freed;
+    errno = 71;
+    RequireFault([&] { _ZN3rtc14VideoSinkWantsC1ERKS0__nid_postfix(&copyGuard, &guardedSource); }, "libwebrtc: unreadable VideoSinkWants resolutions");
+    Require(errno == 71);
+    Require(allocated == beforeAllocated + 1 && freed == beforeFreed + 1 && allocations.empty());
+    Require(FilledWith(&copyGuard, sizeof(copyGuard), 0xa5));
+    guardedSource.resolutionsBegin = reinterpret_cast<WebRtcVideoSinkFrameSize*>(0x1000);
+    guardedSource.resolutionsEnd = reinterpret_cast<WebRtcVideoSinkFrameSize*>(0x1008);
+    guardedSource.resolutionsCapacity = guardedSource.resolutionsEnd;
+    beforeAllocated = allocated;
+    beforeFreed = freed;
+    errno = 71;
+    RequireFault([&] { _ZN3rtc14VideoSinkWantsC1ERKS0__nid_postfix(&copyGuard, &guardedSource); }, "libwebrtc: unreadable VideoSinkWants resolutions");
+    Require(errno == 71);
+    Require(allocated == beforeAllocated + 1 && freed == beforeFreed + 1 && allocations.empty());
+    Require(FilledWith(&copyGuard, sizeof(copyGuard), 0xa5));
 }
 
 void TestDestructor() {
@@ -135,6 +263,18 @@ void TestDestructor() {
     try { _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(nullptr); }
     catch (const std::invalid_argument&) { threw = true; }
     Require(threw);
+    GuardedPages pages;
+    const auto beforeFreed = freed;
+    errno = 71;
+    RequireFault([&] { _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(reinterpret_cast<WebRtcVideoSinkWants*>(0x10)); }, "libwebrtc: unreadable VideoSinkWants");
+    Require(errno == 71 && freed == beforeFreed);
+    errno = 71;
+    RequireFault([&] { _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(reinterpret_cast<WebRtcVideoSinkWants*>(pages.Guard())); }, "libwebrtc: unreadable VideoSinkWants");
+    Require(errno == 71 && freed == beforeFreed);
+    auto* const unreadableField = reinterpret_cast<WebRtcVideoSinkWants*>(pages.Guard() - offsetof(WebRtcVideoSinkWants, resolutionsBegin));
+    errno = 71;
+    RequireFault([&] { _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(unreadableField); }, "libwebrtc: unreadable VideoSinkWants");
+    Require(errno == 71 && freed == beforeFreed);
 }
 
 }

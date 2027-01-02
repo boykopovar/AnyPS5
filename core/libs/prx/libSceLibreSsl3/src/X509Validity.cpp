@@ -23,12 +23,12 @@ const void* ReadCertificatePointer(const LibreSsl3ValidityX509* certificate, con
 bool ReadValidity(const LibreSsl3ValidityX509* certificate, LibreSsl3X509Validity& outValidity, const char* caller) {
     if (!certificate) return false;
     const LibreSsl3ValidityCertInfo* certInfo = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&certInfo, &certificate->certInfo, sizeof(certInfo))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&certInfo, &certificate->certInfo, sizeof(certInfo))) GuestFault_nid_no_patch(caller);
     if (!certInfo) return false;
     const LibreSsl3X509Validity* validity = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&validity, &certInfo->validity, sizeof(validity))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&validity, &certInfo->validity, sizeof(validity))) GuestFault_nid_no_patch(caller);
     if (!validity) return false;
-    if (!GuestCopyIn_nid_no_patch(&outValidity, validity, sizeof(outValidity))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&outValidity, validity, sizeof(outValidity))) GuestFault_nid_no_patch(caller);
     return true;
 }
 

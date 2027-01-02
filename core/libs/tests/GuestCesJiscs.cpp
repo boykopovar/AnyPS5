@@ -3,9 +3,12 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 namespace {
 
+constexpr int invalidParameter = static_cast<int>(0x805C0001);
 constexpr int invalidProfile = static_cast<int>(0x805C0004);
 constexpr int invalidEncode = static_cast<int>(0x805C0014);
 constexpr int illegalCode = static_cast<int>(0x805C0015);
@@ -157,9 +160,25 @@ int main() {
     RequireEncode(profiles[2], 0xFF61, unassignedCode, 0);
     RequireEncode(profiles[0], 0xD800, illegalCode, 0);
     RequireEncode(profiles[0], 0x110000, illegalCode, 0);
+    for (const void* profile : profiles) {
+        RequireDecode(profile, 0x10000, illegalCode, 0);
+        RequireDecode(profile, 0x30000, illegalCode, 0);
+        RequireDecode(profile, 0x1002422, illegalCode, 0);
+    }
+    RequireDecode(nullptr, 0x10000, invalidProfile, 0);
+    RequireDecode(nullptr, 0x30000, invalidProfile, 0);
+    RequireDecode(nullptr, 0x1002422, invalidProfile, 0);
 
     RequireDecode(nullptr, 0x2422, invalidProfile, 0);
     RequireDecode(nullptr, 0x12121, invalidProfile, 0);
+    bool nullProfileFaulted = false;
+    try {
+        sceCesJiscsToUcs(nullptr, 0x8FA2AF, nullptr);
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        nullProfileFaulted = std::strncmp(message, "sceCesJiscsToUcs", 16) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    Require(nullProfileFaulted);
     RequireEncode(nullptr, 0x3042, invalidProfile, 0);
     RequireEncode(nullptr, 0x20B9F, invalidProfile, 0);
     RequireEncode(nullptr, 0xFFFFFFFF, illegalCode, 0);
@@ -172,5 +191,12 @@ int main() {
     Require(sceCesUcsToJiscs(0x3042, profiles[0], reinterpret_cast<uint32_t*>(0x10)) == invalidDstBuffer);
     Require(errno == 71);
     Require(sceCesJiscsToUcs(nullptr, 0x2422, nullptr) == invalidProfile);
+    const void* const unreadableProfile = reinterpret_cast<const void*>(0x10);
+    std::uint32_t unreadableOut = poison;
+    errno = 71;
+    Require(sceCesJiscsToUcs(unreadableProfile, 0x41, &unreadableOut) == invalidParameter && unreadableOut == 0 && errno == 71);
+    unreadableOut = poison;
+    errno = 71;
+    Require(sceCesUcsToJiscs(0x41, unreadableProfile, &unreadableOut) == invalidParameter && unreadableOut == 0 && errno == 71);
     return 0;
 }

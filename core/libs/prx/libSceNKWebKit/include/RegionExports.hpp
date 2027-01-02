@@ -461,16 +461,12 @@ static_assert(sizeof(InvertLightnessFilterOperation) == 16);
 
 struct BasicColorMatrixFilterOperation : public FilterOperation {
     double m_amount{0.0};
-
-    double amount() const { return m_amount; }
 };
 
 static_assert(sizeof(BasicColorMatrixFilterOperation) == 24);
 
 struct BasicComponentTransferFilterOperation : public FilterOperation {
     double m_amount{0.0};
-
-    double amount() const { return m_amount; }
 };
 
 static_assert(sizeof(BasicComponentTransferFilterOperation) == 24);
@@ -535,7 +531,7 @@ static_assert(sizeof(TranslateTransformOperation) == 40);
 static_assert(sizeof(TransformOperationRef) == 8);
 static_assert(std::is_trivially_copyable_v<TransformOperationRef>);
 
-class Region {
+class RegionStorage {
 public:
     struct Span {
         int y{0};
@@ -609,6 +605,8 @@ public:
     IntRect m_bounds;
     std::unique_ptr<Shape> m_shape;
 };
+
+using Region = RegionStorage;
 
 static_assert(sizeof(Region) == 24);
 static_assert(offsetof(Region, m_bounds) == 0);

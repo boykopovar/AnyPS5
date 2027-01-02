@@ -1,7 +1,9 @@
 #if defined(__linux__) && defined(__x86_64__)
 #include "prx/libc/include/specifics/linux/GuestFaultCopy.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <sys/syscall.h>
@@ -113,8 +115,18 @@ void Chain(int signal, siginfo_t* info, void* context) {
 }
 
 void OnCopyFault(int signal, siginfo_t* info, void* context) {
+    if (signal == SIGSEGV && info != nullptr && info->si_code > 0 && context != nullptr) {
+        const int savedErrno = errno;
+        const auto* state = static_cast<const ucontext_t*>(context);
+        if ((state->uc_mcontext.gregs[REG_ERR] & 2) != 0 && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(info->si_addr), true)) {
+            errno = savedErrno;
+            return;
+        }
+    }
     if (GuestFaultCopy::Resume(info, context)) return;
+    const int savedErrno = errno;
     Chain(signal, info, context);
+    errno = savedErrno;
 }
 
 bool InstallOwned(unsigned slots) {
@@ -145,19 +157,23 @@ bool InstallOwned(unsigned slots) {
 
 bool Install(unsigned slots) {
     const auto self = static_cast<pid_t>(syscall(SYS_gettid));
-    for (pid_t expected = 0; !g_installer.compare_exchange_weak(expected, self, std::memory_order_acquire); expected = 0) {
-        if (expected == self) {
-            g_pending.fetch_or(slots, std::memory_order_release);
-            return true;
-        }
-    }
     bool installed = false;
-    do {
-        installed = InstallOwned(slots);
+    for (;;) {
+        for (pid_t expected = 0; !g_installer.compare_exchange_weak(expected, self, std::memory_order_acquire); expected = 0) {
+            if (expected == self) {
+                g_pending.fetch_or(slots, std::memory_order_release);
+                return true;
+            }
+        }
+        do {
+            installed = InstallOwned(slots);
+            slots = g_pending.exchange(0, std::memory_order_acquire);
+        } while (installed && slots != 0);
+        g_installer.store(0, std::memory_order_release);
+        if (!installed) return false;
         slots = g_pending.exchange(0, std::memory_order_acquire);
-    } while (installed && slots != 0);
-    g_installer.store(0, std::memory_order_release);
-    return installed;
+        if (slots == 0) return true;
+    }
 }
 
 bool Enabled() {

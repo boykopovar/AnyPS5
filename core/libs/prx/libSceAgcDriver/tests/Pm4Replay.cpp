@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "SceTypes.hpp"
 #include "tests/TemporaryFile.hpp"
 #include <algorithm>
@@ -27,6 +28,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -51,6 +53,7 @@ constexpr std::uint32_t WrittenValue = 0x11;
 constexpr std::uint64_t ReleasedValue = 0x0000123400000007ull;
 constexpr std::uint32_t FillValue = 0x5a5a5a5au;
 constexpr std::uint32_t HeldValue = 9;
+constexpr std::uint64_t WideHeldValue = 0x0000002a00000015ull;
 constexpr std::uint32_t CpuValue = 5;
 constexpr std::uint32_t One = 1;
 constexpr std::uint32_t Zero = 0;
@@ -62,6 +65,7 @@ alignas(8) std::uint32_t writtenLabel = 0;
 alignas(8) Label releasedLabel{};
 alignas(16) std::array<std::uint32_t, 4> filled{};
 alignas(8) std::uint32_t heldLabel = 0;
+alignas(8) std::array<std::uint32_t, 2> wideHeldLabel{};
 alignas(8) std::uint32_t cpuLabel = 0;
 alignas(8) std::uint32_t reusedLabel = 0;
 alignas(8) std::uint32_t conditionLabel = 0;
@@ -179,6 +183,7 @@ void writeCapture(const std::filesystem::path& directory, const std::vector<Plan
 
 void testDriverCapture(const std::filesystem::path& directory) {
     heldLabel = HeldValue;
+    std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(wideHeldLabel.data())).store(WideHeldValue);
     conditionLabel = One;
 
     Commands graphicsWrites;
@@ -197,6 +202,9 @@ void testDriverCapture(const std::filesystem::path& directory) {
     sceAgcDcbWaitRegMem(graphicsWaits.Buffer(), Bits64, Equal, 0, 0, &releasedLabel, ReleasedValue, ~0ull, 0);
     sceAgcDcbWaitRegMem(graphicsWaits.Buffer(), Bits32, Equal, 0, 0, &filled[2], FillValue, 0xffffffffu, 0);
     const auto heldWait = waitAt(graphicsWaits, sceAgcDcbWaitRegMem(graphicsWaits.Buffer(), Bits32, Equal, 0, 0, &heldLabel, HeldValue, 0xffffffffu, 0));
+    auto* wideHeldTag = sceAgcDcbWaitRegMem(graphicsWaits.Buffer(), Bits64, Equal, 0, 0, wideHeldLabel.data(), WideHeldValue, ~0ull, 0);
+    wideHeldTag[6] |= 4u;
+    const auto wideHeldWait = waitAt(graphicsWaits, wideHeldTag);
     const auto cpuWait = waitAt(graphicsWaits, sceAgcDcbWaitRegMem(graphicsWaits.Buffer(), Bits32, Equal, 0, 0, &cpuLabel, CpuValue, 0xffffffffu, 0));
     sceAgcDcbWriteData(graphicsWaits.Buffer(), GraphicsMemory, 0, at(&reusedLabel), &One, 1, 0, 1);
     sceAgcDcbWriteData(graphicsWaits.Buffer(), GraphicsMemory, 0, at(&reusedLabel), &Zero, 1, 0, 1);
@@ -222,10 +230,11 @@ void testDriverCapture(const std::filesystem::path& directory) {
     const auto index = lines(directory / SubmissionCapture::IndexName);
     check(index.size() == 8 && index[0] == SubmissionCapture::Magic && index[1] == SubmissionCapture::Columns, "the index does not hold its two header lines and one line per submission");
     const auto computeLine = fields(index[3]);
-    check(computeLine.size() == 10 && computeLine[0] == "1" && computeLine[1] == "0x20" && computeLine[2] == "compute" && computeLine[6] == "submit" && computeLine[7] == "submission_000001.bin" && computeLine[9] == "-", "the index line of the compute submission is " + index[3]);
-    check(index[4].starts_with("2 0x0 graphics ") && index[4].ends_with(" 0 suspend - - -"), "the index line of the suspend point is " + index[4]);
+    check(computeLine.size() == 11 && computeLine[0] == "1" && computeLine[1] == "0x20" && computeLine[2] == "compute" && computeLine[6] == "submit" && computeLine[7] == "submission_000001.bin" && computeLine[9] == "-" && computeLine[10] == "ps5",
+          "the index line of the compute submission is " + index[3]);
+    check(index[4].starts_with("2 0x0 graphics ") && index[4].ends_with(" 0 suspend - - - ps5"), "the index line of the suspend point is " + index[4]);
     const auto waitsLine = fields(index[5]);
-    check(waitsLine.size() == 10 && waitsLine[0] == "3", "the index line of the graphics waits is " + index[5]);
+    check(waitsLine.size() == 11 && waitsLine[0] == "3", "the index line of the graphics waits is " + index[5]);
     const auto conditionalEnd = condition + 5 + WriteDataWords;
     check(waitsLine[9] == std::to_string(condition) + ":" + std::to_string(conditionalEnd), "the index does not list the COND_EXEC range: " + index[5]);
 
@@ -240,6 +249,7 @@ void testDriverCapture(const std::filesystem::path& directory) {
     }
     const auto& held = captured[3].heldAtSubmit;
     check(std::find(held.begin(), held.end(), heldWait) != held.end(), "the wait on a label that held its value at submit is not marked held: " + index[5]);
+    check(std::find(held.begin(), held.end(), wideHeldWait) != held.end(), "the 8-byte wait whose packet address is only 4-byte aligned is not marked held, though the 8-byte-aligned label it polls held its value at submit: " + index[5]);
     check(std::find(held.begin(), held.end(), cpuWait) == held.end(), "the wait on a label the CPU stores after the submit is marked held: " + index[5]);
     check(captured[5].serial == captured[4].serial, "the rewind tail does not carry the serial of its submission");
     check(captured[0].commands == graphicsWrites.Words() && captured[1].commands == computeRelease.Words() && captured[2].commands.empty() && captured[3].commands == graphicsWaits.Words(), "captured dwords differ from the submitted ones");
@@ -259,7 +269,7 @@ void testDriverCapture(const std::filesystem::path& directory) {
     check(guarded != waits.end() && guarded->conditional && guarded->stores[0].conditional, "the WRITE_DATA inside the COND_EXEC range is not conditional");
 
     const auto analysis = AgcDriver::Pm4Analysis::Analyze(directory);
-    check(analysis.waits.size() == 8, "expected eight waits, got " + std::to_string(analysis.waits.size()));
+    check(analysis.waits.size() == 9, "expected nine waits, got " + std::to_string(analysis.waits.size()));
     for (const auto* label : {static_cast<const volatile void*>(&writtenLabel), static_cast<const volatile void*>(&releasedLabel)}) {
         const auto& crossQueue = waitOn(analysis, label);
         check((crossQueue.verdict == WaitReport::Verdict::Released && crossQueue.route == WaitReport::Route::HeldAtSubmit) || (crossQueue.verdict == WaitReport::Verdict::Unknown && crossQueue.crossQueue),
@@ -271,6 +281,8 @@ void testDriverCapture(const std::filesystem::path& directory) {
           "the wait inside the fill is not released by the earlier DMA_DATA on its queue: " + verdict(filledWait));
     const auto& heldReport = waitOn(analysis, &heldLabel);
     check(heldReport.verdict == WaitReport::Verdict::Released && heldReport.route == WaitReport::Route::HeldAtSubmit, "the wait whose value held at submit is not released by it: " + verdict(heldReport));
+    const auto& wideHeld = waitOn(analysis, wideHeldLabel.data());
+    check(wideHeld.verdict == WaitReport::Verdict::Released && wideHeld.route == WaitReport::Route::HeldAtSubmit && wideHeld.wait.fields.bytes == 8, "the 8-byte wait at a 4-byte-aligned packet address is not released by the value its 8-byte-aligned label held at submit: " + verdict(wideHeld));
     const auto& cpu = waitOn(analysis, &cpuLabel);
     check(cpu.verdict == WaitReport::Verdict::Unreleased && cpu.writerCount == 0 && cpu.reason.starts_with("unreleased by the GPU; a CPU store could release it"), "the wait on a label the CPU stores after the submit is not unreleased: " + verdict(cpu));
     const auto& reused = waitOn(analysis, &reusedLabel);
@@ -281,7 +293,7 @@ void testDriverCapture(const std::filesystem::path& directory) {
           "the wait on a store inside a COND_EXEC range is not unknown: " + verdict(conditional));
     const auto rewindWait = std::find_if(analysis.waits.begin(), analysis.waits.end(), [](const auto& report) { return report.wait.kind == AgcDriver::Pm4Analysis::MemoryWait::Kind::Rewind; });
     check(rewindWait != analysis.waits.end() && rewindWait->verdict == WaitReport::Verdict::Released && rewindWait->route == WaitReport::Route::RewindTail && rewindWait->at.ordinal == 4, "the REWIND is not released by its captured tail");
-    check(analysis.Count(WaitReport::Verdict::Unreleased) == 1 && analysis.Count(WaitReport::Verdict::Released) + analysis.Count(WaitReport::Verdict::Unknown) == 7, "expected one unreleased wait and seven released or unknown");
+    check(analysis.Count(WaitReport::Verdict::Unreleased) == 1 && analysis.Count(WaitReport::Verdict::Released) + analysis.Count(WaitReport::Verdict::Unknown) == 8, "expected one unreleased wait and eight released or unknown");
     check(report(directory).first == 1, "the report does not fail on an unreleased wait");
 }
 
@@ -296,7 +308,7 @@ void testWriterPresent(const std::filesystem::path& source, const std::filesyste
     submissions.push_back(planned(0x22, submissions.back().serial + 1, cpuWriter));
     writeCapture(directory, submissions);
     const auto analysis = AgcDriver::Pm4Analysis::Analyze(directory);
-    check(analysis.submissions.size() == submissions.size() && analysis.waits.size() == 8, "the rewritten capture does not hold the submissions and their waits");
+    check(analysis.submissions.size() == submissions.size() && analysis.waits.size() == 9, "the rewritten capture does not hold the submissions and their waits");
     check(analysis.Count(WaitReport::Verdict::Unreleased) == 0, "a wait is unreleased although a store in the capture may release it");
     const auto& cpu = waitOn(analysis, &cpuLabel);
     check(cpu.verdict == WaitReport::Verdict::Unknown && cpu.crossQueue && cpu.reason.starts_with("unknown: depends on cross-queue timing (stores on queue 0x22 at #6)") && cpu.writers.front().at.queue == 0x22 && cpu.writers.front().order == WriterMatch::Order::OtherQueue,
@@ -624,17 +636,17 @@ void replaceField(const std::filesystem::path& directory, std::size_t field, con
     check(output.good(), "cannot rewrite the index to corrupt");
 }
 
-void dropHeldColumns(const std::filesystem::path& directory) {
+void dropColumns(const std::filesystem::path& directory, std::string_view columns, std::size_t kept) {
     const auto index = lines(directory / SubmissionCapture::IndexName);
     std::ofstream output(directory / SubmissionCapture::IndexName, std::ios::binary | std::ios::trunc);
-    output << index.at(0) << '\n' << SubmissionCapture::ColumnsWithoutHeld << '\n';
+    output << index.at(0) << '\n' << columns << '\n';
     for (std::size_t line = 2; line < index.size(); ++line) {
         const auto values = fields(index[line]);
-        check(values.size() == 10, "the index line to rewrite does not have 10 fields: " + index[line]);
-        for (std::size_t i = 0; i < 8; ++i) output << (i == 0 ? "" : " ") << values[i];
+        check(values.size() == 11, "the index line to rewrite does not have 11 fields: " + index[line]);
+        for (std::size_t i = 0; i < kept; ++i) output << (i == 0 ? "" : " ") << values[i];
         output << '\n';
     }
-    check(output.good(), "cannot rewrite the index without its held and conditional columns");
+    check(output.good(), "cannot rewrite the index without its last columns");
 }
 
 void testIndexWithoutHeld(const std::filesystem::path& directory) {
@@ -646,7 +658,7 @@ void testIndexWithoutHeld(const std::filesystem::path& directory) {
     sceAgcDcbWaitRegMem(graphics.Buffer(), Bits32, Equal, 0, 0, &guardedLabel, One, 0xffffffffu, 0);
     sceAgcAcbWaitRegMem(compute.Buffer(), Bits32, Equal, 0, &otherLabel, One, 0xffffffffu, 0);
     writeCapture(directory, {planned(0, 1, graphics), planned(0x20, 2, compute)});
-    dropHeldColumns(directory);
+    dropColumns(directory, SubmissionCapture::ColumnsWithoutHeld, 8);
     const auto captured = SubmissionCapture::ReadIndex(directory);
     check(captured.size() == 2 && !captured[0].heldKnown && !captured[0].conditionalKnown, "an index without the held and conditional columns is read as if it had them");
     const auto analysis = AgcDriver::Pm4Analysis::Analyze(directory);
@@ -662,9 +674,77 @@ void testIndexWithoutHeld(const std::filesystem::path& directory) {
           "the report does not show the waits of unknown outcome:\n" + text);
 }
 
+struct GcnPacketForms {
+    GcnPacketForms() { ShaderRecompiler::SetGcnGuestShaders(true); }
+    ~GcnPacketForms() { ShaderRecompiler::SetGcnGuestShaders(false); }
+    GcnPacketForms(const GcnPacketForms&) = delete;
+    GcnPacketForms& operator=(const GcnPacketForms&) = delete;
+};
+
+void testPacketForms(const std::filesystem::path& directory) {
+    constexpr std::size_t FormsField = 10;
+    alignas(8) static std::uint32_t label = 0;
+    alignas(8) static std::uint64_t counter = 0;
+    constexpr std::uint32_t Value = 0x150;
+    std::vector<std::uint32_t> commands{0xc0054900u, 0x0000062fu, (1u << 29u) | (3u << 24u), static_cast<std::uint32_t>(at(&label)), static_cast<std::uint32_t>(at(&label) >> 32u), Value, 0,
+                                        0xc0054900u, 0x0000062fu, (4u << 29u) | (3u << 24u), static_cast<std::uint32_t>(at(&counter)), static_cast<std::uint32_t>(at(&counter) >> 32u), 0, 0};
+    Commands wait;
+    sceAgcDcbWaitRegMem(wait.Buffer(), Bits32, Equal, 0, 0, &label, Value, 0xffffffffu, 0);
+    const auto waitWords = wait.Words();
+    commands.insert(commands.end(), waitWords.begin(), waitWords.end());
+    Commands store;
+    sceAgcDcbWriteData(store.Buffer(), GraphicsMemory, 0, at(&otherLabel), &One, 1, 0, 1);
+    const auto storeWords = store.Words();
+    const auto mixed = directory / "mixed";
+    {
+        SubmissionCapture capture(mixed);
+        auto before = SubmissionCapture::Prepare(0, SubmissionKind::Submit, storeWords, {});
+        capture.Take(before, 1, 1000, {});
+        capture.Write(before);
+        const GcnPacketForms forms;
+        auto after = SubmissionCapture::Prepare(0, SubmissionKind::Submit, commands, {});
+        capture.Take(after, 2, 2000, {});
+        capture.Write(after);
+    }
+    const auto index = lines(mixed / SubmissionCapture::IndexName);
+    check(index.size() == 4 && fields(index[2]).at(FormsField) == "ps5" && fields(index[3]).at(FormsField) == "ps4", "the index does not record the packet forms of each submission:\n" + index.at(2) + "\n" + index.at(3));
+    const auto captured = SubmissionCapture::ReadIndex(mixed);
+    check(captured.size() == 2 && !captured[0].gcn && captured[1].gcn, "the packet forms read from the index differ from the written ones");
+    check(names(SubmissionCapture::Read(mixed)[1]) == std::vector<std::string>{"RELEASE_MEM", "RELEASE_MEM", "SET_UCONFIG_REG", "WAIT_REG_MEM", "SET_UCONFIG_REG"}, "decoded packets of the submission with PS4 packet forms");
+    const auto analysis = AgcDriver::Pm4Analysis::Analyze(mixed);
+    check(!ShaderRecompiler::GcnGuestShaders(), "the analysis of a submission with PS4 packet forms left them on");
+    const auto& released = waitOn(analysis, &label);
+    check(released.verdict == WaitReport::Verdict::Released, "a wait for the value of a PS4 RELEASE_MEM is not released: " + verdict(released));
+    const auto [code, text] = report(mixed);
+    check(code == 0, "the report of a capture with PS4 packet forms fails:\n" + text);
+
+    const auto ps5 = directory / "ps5";
+    writeCapture(ps5, {{0, 1, SubmissionKind::Submit, commands, {}, {}}});
+    const auto withoutForms = directory / "without-forms";
+    {
+        const GcnPacketForms forms;
+        writeCapture(withoutForms, {{0, 1, SubmissionKind::Submit, commands, {}, {}}});
+    }
+    dropColumns(withoutForms, SubmissionCapture::ColumnsWithoutForms, 10);
+    const auto old = SubmissionCapture::ReadIndex(withoutForms);
+    check(old.size() == 1 && old[0].heldKnown && old[0].conditionalKnown && !old[0].gcn, "an index without the forms column is not read with the PS5 packet forms");
+    const GcnPacketForms forms;
+    for (const auto& path : {ps5, withoutForms}) {
+        bool rejected = false;
+        try {
+            AgcDriver::Pm4Analysis::Analyze(path);
+        } catch (const std::exception& error) {
+            rejected = std::string(error.what()).find("invalid packet size") != std::string::npos;
+        }
+        check(rejected, "the analysis accepts a 7-dword RELEASE_MEM in a submission with PS5 packet forms: " + path.string());
+        check(ShaderRecompiler::GcnGuestShaders(), "the analysis of a submission with PS5 packet forms did not restore the PS4 packet forms");
+    }
+}
+
 void testCorrupt(const std::filesystem::path& directory) {
     constexpr std::size_t HeldField = 8;
     constexpr std::size_t ConditionalField = 9;
+    constexpr std::size_t FormsField = 10;
     Commands waitOnly;
     sceAgcDcbWaitRegMem(waitOnly.Buffer(), Bits32, Equal, 0, 0, &syntheticLabel, One, 0xffffffffu, 0);
     const auto expectThrow = [&](const std::vector<Planned>& submissions, std::size_t field, const std::string& value, const std::string& what) {
@@ -682,6 +762,7 @@ void testCorrupt(const std::filesystem::path& directory) {
     expectThrow({{0, 1, SubmissionKind::Submit, {0xc0044700u, 0x00000528u, static_cast<std::uint32_t>(at(&syntheticLabel)), 0x40000000u, 1, 0}, {}, {}}}, 0, {}, "an EVENT_WRITE_EOP the driver rejects");
     expectThrow({planned(0, 1, waitOnly)}, HeldField, "0", "a wait held at submit that marks no wait packet");
     expectThrow({planned(0, 1, waitOnly)}, ConditionalField, "4:11", "a conditional range that starts at no COND_EXEC");
+    expectThrow({planned(0, 1, waitOnly)}, FormsField, "gcn", "packet forms other than ps4 and ps5");
 }
 
 }
@@ -710,6 +791,7 @@ int main() {
         testHeldAtSubmit(scratch / "held");
         testRewindValidWithoutTail(scratch / "rewind-valid");
         testIndexWithoutHeld(scratch / "without-held");
+        testPacketForms(scratch / "forms");
         testCorrupt(scratch / "corrupt");
         std::filesystem::remove_all(scratch);
         testFailedWrite(directory);

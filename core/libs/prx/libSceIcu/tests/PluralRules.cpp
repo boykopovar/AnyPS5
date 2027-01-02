@@ -94,10 +94,15 @@ void Run() {
     }
 
     for (const auto incoming : passing) {
-        for (const auto type : usable) {
+        for (const auto type : std::array<std::int32_t, 2>{0, 1}) {
             std::int32_t status = incoming;
-            RequireThrows([&] { uplrules_openForType_nid_postfix("en", type, &status); });
-            Require(status == incoming);
+            UPluralRules* rules = uplrules_openForType_nid_postfix("en", type, &status);
+            if (rules != nullptr) {
+                Require(status <= 0 || status == 2);
+                uplrules_close_nid_postfix(rules);
+            } else {
+                Require(status == 2);
+            }
         }
 
         for (const auto type : beyond) {
@@ -224,13 +229,58 @@ void Run() {
     RequireThrows([&] { uplrules_selectWithFormat_nid_postfix(rules, 1.0, format, buffer, 8, nullptr); });
     for (const auto unit : buffer) Require(unit == 0);
     Require(Unchanged(storage));
+
+    std::int32_t status = 0;
+    UPluralRules* realRules = uplrules_openForType_nid_postfix("en", 0, &status);
+    if (realRules != nullptr && status <= 0) {
+        UEnumeration* keywords = uplrules_getKeywords_nid_postfix(realRules, &status);
+        Require(keywords != nullptr && status <= 0);
+        const std::int32_t count = uenum_count_nid_postfix(keywords, &status);
+        Require(count == 2 && status <= 0);
+        std::int32_t len = 0;
+        const char* first = uenum_next_nid_postfix(keywords, &len, &status);
+        Require(first != nullptr && std::string_view(first, static_cast<std::size_t>(len)) == "one" && status <= 0);
+        const char* second = uenum_next_nid_postfix(keywords, &len, &status);
+        Require(second != nullptr && std::string_view(second, static_cast<std::size_t>(len)) == "other" && status <= 0);
+        Require(uenum_next_nid_postfix(keywords, &len, &status) == nullptr && status <= 0);
+        uenum_close_nid_postfix(keywords);
+        uplrules_close_nid_postfix(realRules);
+        RequireThrows([&] { uplrules_close_nid_postfix(realRules); });
+    } else if (realRules != nullptr) {
+        Require(status == 2);
+        uplrules_close_nid_postfix(realRules);
+    } else {
+        Require(status == 2);
+    }
 }
 
 } // namespace UplrulesKeywordsAndSelect
 
+namespace PluralRulesHeap {
+
+void* APS5_VABI Allocate(const void*, std::size_t size) {
+    return std::malloc(size);
+}
+
+void* APS5_VABI Reallocate(const void*, void* memory, std::size_t size) {
+    return std::realloc(memory, size);
+}
+
+void APS5_VABI Release(const void*, void* memory) {
+    std::free(memory);
+}
+
+} // namespace PluralRulesHeap
+
 void CheckIcuPluralRules() {
+    std::int32_t status = 0;
+    u_cleanup_nid_postfix();
+    u_setMemoryFunctions_nid_postfix(nullptr, PluralRulesHeap::Allocate, PluralRulesHeap::Reallocate,
+                                     PluralRulesHeap::Release, &status);
+    IcuRecoveredTest::Require(status == 0, "install a guest allocator for keyword enumerations");
     UplrulesClose::Run();
     UplrulesKeywordsAndSelect::Run();
     UplrulesOpenForType::Run();
     PluralRulesGuestPointers::Run();
+    u_cleanup_nid_postfix();
 }

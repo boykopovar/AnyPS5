@@ -43,6 +43,10 @@ void* APS5_VABI GuestAllocateTexture_nid_no_patch(void*, std::uint32_t alignment
     return GuestHeap::GuestHeapAlignForGpu_nid_postfix(std::max<std::uint32_t>(alignment, 16), size);
 }
 
+void SpanPitch(AvPlayerVideoEx& video) {
+    video.width = video.pitch;
+}
+
 AvPlayerMemAllocator WithGuestHeapFallback(AvPlayerMemAllocator memory) {
     if (!memory.allocate || !memory.deallocate) {
         memory.allocate = GuestAllocate_nid_no_patch;
@@ -131,7 +135,7 @@ bool Player::WarningDelivered(std::uint64_t ticket) {
 }
 
 void Player::OnError() {
-    queue({0, 0, false, true});
+    queue({0, 0, false, true, 0, playback});
 }
 
 void Player::controllerLoop(const bool& closed) {
@@ -160,7 +164,7 @@ void Player::controllerLoop(const bool& closed) {
 void Player::deliver(const Event& event) {
     if (event.error) {
         std::lock_guard lock(mutex);
-        if (source && state != State::Stop) {
+        if (source && event.playback == playback && state != State::Stop) {
             previous = state;
             state = State::Error;
         }
@@ -213,8 +217,17 @@ void Player::checkEndOfFile() {
     {
         std::lock_guard lock(mutex);
         if (!source || state != State::Play || !source->Finished()) return;
+        std::lock_guard eventLock(eventMutex);
+        if (!events.empty()) return;
         previous = state;
         state = State::EndOfFile;
+    }
+    const auto closed = controllerClosed;
+    deliver({EventWarningId, SCE_AVPLAYER_ERROR_WAR_LOOPING_BACK, false, false});
+    if (*closed) return;
+    {
+        std::lock_guard lock(mutex);
+        if (!source || state != State::EndOfFile) return;
     }
     deliver({EventStateStop, 0, false, false});
 }
@@ -232,7 +245,7 @@ int Player::AddSource(std::string_view path, std::uint32_t sourceType) {
     if (sourceType == SourceTypeHls) NotImplemented_nid_no_patch("sceAvPlayerAddSource (HLS)");
     std::lock_guard lock(mutex);
     if (source) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
-    auto opened = OpenSource({memory, file, videoBuffers}, std::string(path), *this);
+    auto opened = OpenSource({memory, file, videoBuffers, ps4Process}, std::string(path), *this);
     if (!opened) {
         previous = state;
         state = State::Error;
@@ -274,6 +287,7 @@ int Player::GetStreamInfoEx(std::uint32_t index, AvPlayerStreamInfoEx& info) {
     std::lock_guard lock(mutex);
     AvPlayerStreamInfoEx described{};
     if (!source || !source->GetStreamInfoEx(index, described)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    if (described.type == StreamTypeVideo) SpanPitch(described.details.video);
     described.type = guestStreamType(described.type);
     described.this_size = info.this_size;
     info = described;
@@ -309,8 +323,9 @@ int Player::Start(std::uint64_t startTime) {
 }
 
 int Player::startLocked(std::uint64_t startTime) {
-    if (!source) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    if (!source || !source->StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
     if (state != State::Ready && state != State::Stop && stopLocked() != SCE_OK) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    ++playback;
     const int result = source->Start(startTime);
     if (result != SCE_OK) {
         previous = state;
@@ -395,15 +410,21 @@ int Player::SetAvSyncMode(std::uint32_t mode) {
     return SCE_OK;
 }
 
-bool Player::GetVideoData(AvPlayerFrameInfoEx& info) {
+bool Player::takePicture(AvPlayerFrameInfoEx& info) {
     std::lock_guard lock(mutex);
     if (!source || (state != State::Play && state != State::Pause)) return false;
     return source->GetVideoData(info);
 }
 
+bool Player::GetVideoData(AvPlayerFrameInfoEx& info) {
+    if (!takePicture(info)) return false;
+    SpanPitch(info.details.video);
+    return true;
+}
+
 bool Player::GetVideoData(AvPlayerFrameInfo& info) {
     AvPlayerFrameInfoEx extended{};
-    if (!GetVideoData(extended)) return false;
+    if (!takePicture(extended)) return false;
     info = {};
     info.p_data = static_cast<std::uint8_t*>(extended.p_data);
     info.timestamp = extended.timestamp;
@@ -454,6 +475,11 @@ bool Player::AudioEofHeldForTest() {
 bool Player::AudioEndedForTest() {
     std::lock_guard lock(mutex);
     return source && source->AudioEndedForTest();
+}
+
+bool Player::HasDeferredLoopErrorForTest() {
+    std::lock_guard lock(mutex);
+    return source && source->HasDeferredLoopErrorForTest();
 }
 
 int Player::QueuedAudioForTest() {

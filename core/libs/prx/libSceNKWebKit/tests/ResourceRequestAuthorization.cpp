@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/HttpHeaderMapAbi.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <array>
 #include <cstdio>
@@ -14,11 +15,11 @@ static void Check(bool value, int line) {
 }
 #define Require(value) Check((value), __LINE__)
 
-int main() {
+template<typename Request>
+static void TestClearHTTPAuthorization() {
     using NKWebKit::HttpAbi::CommonHeader;
     using NKWebKit::HttpAbi::HTTPHeaderName;
     using NKWebKit::HttpAbi::HTTPHeaderMap;
-    using NKWebKit::WebCoreAbi::ResourceRequestBase;
     using NKWebKit::WtfAbi::String;
     using NKWebKit::WtfAbi::StringImpl;
 
@@ -31,7 +32,7 @@ int main() {
         {HTTPHeaderName::Authorization, String{&authorizationValue}},
         {HTTPHeaderName::Accept, String{&acceptValue}},
     }};
-    ResourceRequestBase request{};
+    Request request{};
     request.resourceRequestUpdated = true;
     request.platformRequestUpdated = true;
     auto* headers = reinterpret_cast<HTTPHeaderMap*>(&request.httpHeaderFields);
@@ -60,5 +61,9 @@ int main() {
     Require(headers->common.buffer[0].value.impl == &acceptValue);
 
     entries[0].value.impl = nullptr;
+}
+
+int main() {
+    ResourceRequestPrograms::ForEachRequestLayout([]<typename Request>() { TestClearHTTPAuthorization<Request>(); });
     return 0;
 }

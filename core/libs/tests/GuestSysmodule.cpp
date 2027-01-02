@@ -2,6 +2,7 @@
 #include "prx/libSceSysmodule/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceSysmodule/ModuleTable.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -10,8 +11,13 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 #ifdef _WIN32
 #include <cstdio>
 #include <filesystem>
@@ -58,6 +64,17 @@ bool ThrowsRuntimeError(TFunction function) {
     return false;
 }
 
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 constexpr std::uint16_t kFiberModuleId = 0x0006;
 constexpr std::uint16_t kUltModuleId = 0x0007;
 constexpr int kInvalidValue = static_cast<int>(0x805A1000);
@@ -67,6 +84,7 @@ constexpr std::uint16_t kAcmModuleId = 0x010b;
 constexpr std::uint16_t kTrophy2ModuleId = 0x0110;
 constexpr std::uint16_t kVoiceChatModuleId = 0x0114;
 constexpr std::uint16_t kPerfModuleId = 0x0005;
+constexpr std::uint16_t kNpPartyModuleId = 0x0097;
 constexpr std::uint16_t kVrSetupDialogModuleId = 0x0130;
 constexpr std::uint16_t kProprietaryVoiceChatHelperModuleId = 0x0132;
 constexpr std::uint16_t kPsmlModuleId = 0x0137;
@@ -75,6 +93,82 @@ constexpr std::uint32_t kNgs2InternalModuleId = 0x80000090;
 constexpr std::uint32_t kAgcModuleId = 0x80000094;
 constexpr std::uint32_t kHdrScopesInternalModuleId = 0x800000bd;
 constexpr std::uint32_t kMeasuredInternalUnloadedModuleId = 0x800000c4u;
+
+std::vector<std::string> gLibcPaths;
+KernelModule gAppLibcResult = -1;
+KernelModule gSandboxLibcResult = -1;
+KernelModule gSystemLibcResult = -1;
+const char* gLibcSandbox = "sysmodule-test";
+int gLibcPs4 = 0;
+bool gTrapLibcHandle = false;
+int* gTrapLibcHandlePointer = nullptr;
+std::size_t gTrapLibcHandlePageSize = 0;
+
+void ProtectTrapLibcHandle() {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(gTrapLibcHandlePointer, gTrapLibcHandlePageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(gTrapLibcHandlePointer, gTrapLibcHandlePageSize, PROT_NONE) == 0);
+#endif
+}
+
+KernelModule LoadLibcForLibkernel(const char* path) {
+    gLibcPaths.emplace_back(path);
+    if (gTrapLibcHandle && gLibcPaths.back() == "/app0/sce_module/libc.prx") {
+        ProtectTrapLibcHandle();
+        return gAppLibcResult;
+    }
+    if (gLibcPaths.back() == "/app0/sce_module/libc.prx") return gAppLibcResult;
+    if (gLibcPaths.back() == "/sysmodule-test/common/lib/libc.sprx") return gSandboxLibcResult;
+    if (gLibcPaths.back() == "/system/common/lib/libc.sprx") return gSystemLibcResult;
+    std::abort();
+}
+
+const char* LibcForLibkernelSandbox() { return gLibcSandbox; }
+
+int LibcForLibkernelPs4() { return gLibcPs4; }
+
+void RequireLibcPaths(std::initializer_list<const char*> expected) {
+    Require(gLibcPaths.size() == expected.size());
+    Require(std::equal(gLibcPaths.begin(), gLibcPaths.end(), expected.begin()));
+    gLibcPaths.clear();
+}
+
+int* AllocateTrapLibcHandle() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    gTrapLibcHandlePageSize = info.dwPageSize;
+    auto* base = static_cast<int*>(VirtualAlloc(nullptr, gTrapLibcHandlePageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(base != nullptr);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    gTrapLibcHandlePageSize = static_cast<std::size_t>(size);
+    auto* base = static_cast<int*>(mmap(nullptr, gTrapLibcHandlePageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(base != MAP_FAILED);
+#endif
+    *base = 0x5a5a5a5a;
+    return base;
+}
+
+void RestoreTrapLibcHandle(int* handle) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(handle, gTrapLibcHandlePageSize, PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(handle, gTrapLibcHandlePageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+void FreeTrapLibcHandle(int* handle) {
+#ifdef _WIN32
+    Require(VirtualFree(handle, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(handle, gTrapLibcHandlePageSize) == 0);
+#endif
+}
 
 #ifdef __linux__
 struct Mapping {
@@ -159,10 +253,6 @@ void CheckUnknownIds() {
         Require(sceSysmoduleIsLoaded(rejected) == kInvalidValue);
         Require(sceSysmoduleUnloadModule(rejected) == kInvalidValue);
     }
-    Require(kModuleTable.find(0x0111) == kModuleTable.end());
-    Require(sceSysmoduleIsLoaded(0x0111) == 0);
-    Require(sceSysmoduleLoadModule(0x0111) == 0);
-    Require(sceSysmoduleUnloadModule(0x0111) == 0);
     Require(ThrowsRuntimeError([internalId] { sceSysmoduleLoadModuleInternal(internalId); }));
     Require(ThrowsRuntimeError([internalId] { sceSysmoduleUnloadModuleInternal(internalId); }));
     int result = 0x5a5a5a5a;
@@ -352,7 +442,7 @@ void CheckUnwindInfo() {
 
 }
 
-void CheckAcceptedIdSet() {
+void CheckAcceptedIdSet(bool ps4) {
     constexpr std::uint16_t kAccepted[] = {
         0x0005, 0x0006, 0x0007, 0x000b, 0x0017, 0x0019, 0x001a, 0x001b, 0x001c, 0x001e, 0x0021, 0x002c,
         0x0038, 0x0081, 0x0083, 0x0084, 0x0085, 0x0088, 0x008a, 0x008b, 0x008c, 0x008d, 0x0095, 0x0096,
@@ -368,16 +458,18 @@ void CheckAcceptedIdSet() {
         0x0135, 0x0136, 0x0137, 0x0138, 0x0139, 0x013a, 0x013b, 0x013c, 0x013d,
     };
     static_assert(sizeof(kAccepted) / sizeof(kAccepted[0]) == 141);
+    constexpr std::uint16_t kPs4Accepted[] = {0x0097, 0x00a2, 0x00b2, 0x00d7, 0x0102};
     constexpr std::uint16_t kAcceptedWithoutName[] = {
         0x0111, 0x0117, 0x011c, 0x011d, 0x011e, 0x011f, 0x0121, 0x0122, 0x0123, 0x0124, 0x0129,
         0x012c, 0x012d, 0x012e, 0x0133, 0x0134, 0x0136, 0x013a, 0x013b, 0x013c, 0x013d,
     };
-    const auto accepted = [&kAccepted](std::uint16_t id) {
-        return std::binary_search(std::begin(kAccepted), std::end(kAccepted), id);
+    const auto accepted = [ps4, &kAccepted, &kPs4Accepted](std::uint16_t id) {
+        if (std::binary_search(std::begin(kAccepted), std::end(kAccepted), id)) return true;
+        return ps4 && std::binary_search(std::begin(kPs4Accepted), std::end(kPs4Accepted), id);
     };
     for (std::uint32_t id = 0; id <= 0xffff; ++id) {
         const std::uint16_t value = static_cast<std::uint16_t>(id);
-        Require((sceSysmoduleIsLoaded(value) != kInvalidValue) == accepted(value));
+        Require(sceSysmoduleIsLoaded(value) == (accepted(value) ? kModuleUnloaded : kInvalidValue));
         if (!accepted(value)) {
             Require(sceSysmoduleLoadModule(value) == kInvalidValue);
             Require(sceSysmoduleUnloadModule(value) == kInvalidValue);
@@ -386,15 +478,65 @@ void CheckAcceptedIdSet() {
     for (const std::uint16_t id : kAcceptedWithoutName) {
         Require(accepted(id));
         Require(kModuleTable.find(id) == kModuleTable.end());
+        Require(sceSysmoduleIsLoaded(id) == kModuleUnloaded);
+        Require(sceSysmoduleUnloadModule(id) == kModuleUnloaded);
+        Require(sceSysmoduleLoadModule(id) == 0);
         Require(sceSysmoduleIsLoaded(id) == 0);
         Require(sceSysmoduleLoadModule(id) == 0);
+    }
+    for (const std::uint16_t id : kAcceptedWithoutName) {
         Require(sceSysmoduleUnloadModule(id) == 0);
+        Require(sceSysmoduleIsLoaded(id) == 0);
+        Require(sceSysmoduleUnloadModule(id) == 0);
+        Require(sceSysmoduleIsLoaded(id) == kModuleUnloaded);
+        Require(sceSysmoduleUnloadModule(id) == kModuleUnloaded);
+    }
+    if (ps4) {
+        for (const std::uint16_t id : kPs4Accepted) {
+            Require(accepted(id));
+            Require(kModuleTable.find(id) != kModuleTable.end());
+            Require(sceSysmoduleIsLoaded(id) == kModuleUnloaded);
+            Require(sceSysmoduleLoadModule(id) == 0);
+            Require(sceSysmoduleIsLoaded(id) == 0);
+            Require(sceSysmoduleUnloadModule(id) == 0);
+            Require(sceSysmoduleIsLoaded(id) == kModuleUnloaded);
+        }
     }
 }
 
-int main() {
+void CheckPs4Process(const char* self) {
+    const auto directory = std::filesystem::temp_directory_path() / ("ps4-sysmodule-test-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(directory / "app0" / "sce_sys");
+    struct Entry { std::uint16_t key, format; std::uint32_t length, maximum, offset; };
+    const std::uint32_t header[5] = {0x46535000, 0x0101, 52, 72, 2};
+    const Entry entries[2] = {{0, 0x0204, 8, 8, 0}, {6, 0x0204, 10, 12, 8}};
+    {
+        std::ofstream file(directory / "app0/sce_sys/param.sfo", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(header), sizeof(header));
+        file.write(reinterpret_cast<const char*>(entries), sizeof(entries));
+        file << std::string("TITLE\0TITLE_ID\0\0\0\0\0\0", 20) << std::string("Example\0", 8) << "CUSA00000" << std::string("\0\0\0", 3);
+    }
+#ifdef _WIN32
+    std::wstring executable(32768, L'\0');
+    executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
+    const std::wstring command = L"\"cd /d \"" + directory.wstring() + L"\" && \"" + executable + L"\" ps4-child\"";
+    const int status = _wsystem(command.c_str());
+#else
+    const auto executable = std::filesystem::absolute(self);
+    const std::string command = "cd \"" + directory.string() + "\" && \"" + executable.string() + "\" ps4-child";
+    const int status = std::system(command.c_str());
+#endif
+    std::filesystem::remove_all(directory);
+    Require(status == 0);
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "ps4-child") {
+        CheckAcceptedIdSet(true);
+        return 0;
+    }
     CheckUnknownIds();
-    CheckAcceptedIdSet();
+    CheckAcceptedIdSet(false);
     Require(sceSysmoduleIsLoaded(0) == kInvalidValue);
     Require(sceSysmoduleLoadModule(0) == kInvalidValue);
     Require(sceSysmoduleUnloadModule(0) == kInvalidValue);
@@ -458,6 +600,10 @@ int main() {
     Require(sceSysmoduleIsLoaded(kVoiceChatModuleId) == 0);
     Require(sceSysmoduleUnloadModule(kVoiceChatModuleId) == 0);
     Require(sceSysmoduleIsLoaded(kVoiceChatModuleId) == kModuleUnloaded);
+
+    Require(sceSysmoduleIsLoaded(kNpPartyModuleId) == kInvalidValue);
+    Require(sceSysmoduleUnloadModule(kNpPartyModuleId) == kInvalidValue);
+    Require(sceSysmoduleLoadModule(kNpPartyModuleId) == kInvalidValue);
 
     Require(sceSysmoduleIsLoaded(kPsmlModuleId) == kModuleUnloaded);
     Require(sceSysmoduleUnloadModule(kPsmlModuleId) == kModuleUnloaded);
@@ -598,6 +744,104 @@ int main() {
     moduleResult = -1;
     Require(sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 0, &moduleResult) > 0);
     moduleResult = -1;
+    KernelModule byNameFlagged = sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 0x10000, &moduleResult);
+    Require(byNameFlagged > 0);
+    Require(moduleResult == 0);
+    moduleResult = -1;
+    Require(sceSysmoduleLoadModuleByNameInternal("libSceFiber", 0, nullptr, 1, &moduleResult) == kKernelEinval && moduleResult == -1);
+    moduleResult = -1;
     Require(sceSysmoduleLoadModuleByNameInternal("libSceNoSuchModule", 0, nullptr, 0, &moduleResult) < 0);
+    moduleResult = -1;
+    Require(sceSysmoduleLoadModuleByNameInternal("libSceNoSuchModule", 0, nullptr, 0x10000, &moduleResult) < 0);
+    int invalidResult = 0x5a5a5a5a;
+    int kernelResult = 0x5a5a5a5a;
+    Require(sceSysmoduleUnloadModuleByNameInternal(0x7fffffff, 0, nullptr, 0, &invalidResult) == sceKernelStopUnloadModule(0x7fffffff, 0, nullptr, 0, nullptr, &kernelResult));
+    Require(invalidResult == kernelResult);
+    Require(sceSysmoduleIsCameraPreloaded() == 0);
     Require(sceKernelStopUnloadModule(byName, 0, nullptr, 0, nullptr, nullptr) == 0);
+    Require(sceKernelStopUnloadModule(byNameFlagged, 0, nullptr, 0, nullptr, nullptr) == 0);
+    CheckPs4Process(argv[0]);
+
+    int libcHandle = 0x5a5a5a5a;
+    Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == 0x5d);
+    Require(libcHandle == -1);
+    errno = 71;
+    Require(Faults([] { static_cast<void>(sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10))); }, "sceSysmoduleMapLibcForLibkernel"));
+    Require(errno == 71);
+    {
+        static int hostWriteCalls = 0;
+        hostWriteCalls = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+            ++hostWriteCalls;
+            errno = 99;
+        });
+        errno = 71;
+        Require(Faults([] { static_cast<void>(sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10))); }, "sceSysmoduleMapLibcForLibkernel"));
+        Require(hostWriteCalls > 0);
+        Require(errno == 71);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+    Require(sceSysmodulePreloadModuleForLibkernel() == 0);
+    Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == 0);
+    Require(libcHandle > 0);
+    Require(sceKernelStopUnloadModule(libcHandle, 0, nullptr, 0, nullptr, nullptr) == 0);
+
+    SetSysmoduleLibcForLibkernelSources_nid_no_patch(LoadLibcForLibkernel, LibcForLibkernelSandbox, LibcForLibkernelPs4);
+    gAppLibcResult = 101;
+    libcHandle = -1;
+    Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == 0);
+    Require(libcHandle == 101);
+    RequireLibcPaths({"/app0/sce_module/libc.prx"});
+    errno = 71;
+    Require(Faults([] { static_cast<void>(sceSysmoduleMapLibcForLibkernel(reinterpret_cast<int*>(0x10))); }, "sceSysmoduleMapLibcForLibkernel"));
+    Require(errno == 71);
+    RequireLibcPaths({});
+
+    gAppLibcResult = 201;
+    int* trapHandle = AllocateTrapLibcHandle();
+    gTrapLibcHandlePointer = trapHandle;
+    gTrapLibcHandle = true;
+    errno = 71;
+    Require(Faults([&] { static_cast<void>(sceSysmoduleMapLibcForLibkernel(trapHandle)); }, "sceSysmoduleMapLibcForLibkernel"));
+    Require(errno == 71);
+    RequireLibcPaths({"/app0/sce_module/libc.prx"});
+    gTrapLibcHandle = false;
+    gTrapLibcHandlePointer = nullptr;
+    RestoreTrapLibcHandle(trapHandle);
+    Require(*trapHandle == 0x5a5a5a5a);
+    FreeTrapLibcHandle(trapHandle);
+
+    gAppLibcResult = -2;
+    gSandboxLibcResult = 102;
+    libcHandle = -1;
+    Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == 0);
+    Require(libcHandle == 102);
+    RequireLibcPaths({"/app0/sce_module/libc.prx", "/sysmodule-test/common/lib/libc.sprx"});
+
+    gSandboxLibcResult = -3;
+    gSystemLibcResult = 103;
+    libcHandle = -1;
+    Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == 0);
+    Require(libcHandle == 103);
+    RequireLibcPaths({"/app0/sce_module/libc.prx", "/sysmodule-test/common/lib/libc.sprx", "/system/common/lib/libc.sprx"});
+
+    gSystemLibcResult = -4;
+    libcHandle = 0x5a5a5a5a;
+    Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == -4);
+    Require(libcHandle == -1);
+    RequireLibcPaths({"/app0/sce_module/libc.prx", "/sysmodule-test/common/lib/libc.sprx", "/system/common/lib/libc.sprx"});
+
+    gLibcSandbox = nullptr;
+    libcHandle = 0x5a5a5a5a;
+    Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == -4);
+    Require(libcHandle == -1);
+    RequireLibcPaths({"/app0/sce_module/libc.prx", "/system/common/lib/libc.sprx"});
+
+    gLibcPs4 = 1;
+    Require(ThrowsRuntimeError([] { sceSysmodulePreloadModuleForLibkernel(); }));
+    libcHandle = 0x5a5a5a5a;
+    Require(sceSysmoduleMapLibcForLibkernel(&libcHandle) == -4);
+    Require(libcHandle == 0x5a5a5a5a);
+    RequireLibcPaths({"/app0/sce_module/libc.prx", "/system/common/lib/libc.sprx"});
+    SetSysmoduleLibcForLibkernelSources_nid_no_patch(nullptr, nullptr, nullptr);
 }

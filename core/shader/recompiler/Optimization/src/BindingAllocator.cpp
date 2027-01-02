@@ -1,5 +1,8 @@
 #include "Optimization/BindingAllocator.hpp"
+#include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "PipelineSpecialization.hpp"
+#include "SplitStateAbi.hpp"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -68,7 +71,7 @@ bool usesGds(const IrProgram& program) {
 
 }
 
-BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay) const {
+BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps, bool quadPixelMask, bool runtimeGraphicsImageState, bool bindlessTables) const {
     IrProgramMetadata& metadata = program.Metadata();
     if (!metadata.shaderInfoComplete || metadata.bindingLayoutComplete) {
         fail(metadata.shaderInfoComplete ? "shader binding layout failed: binding layout already allocated"
@@ -100,10 +103,25 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     next.memoryOffsetDword = static_cast<std::uint32_t>(next.userDataRegisters.size());
     next.memoryOffsetCount = static_cast<std::uint32_t>(info.buffers.size());
     next.dispatchThreadLimit = info.dispatchThreadLimit;
-    if (info.buffers.size() > RuntimeAbi::BufferCapacity || info.images.size() > RuntimeAbi::ImageCapacity || info.samplers.size() > RuntimeAbi::SamplerHeapCapacity) fail("shader binding layout exceeds runtime metadata capacity");
+    if (info.buffers.size() > RuntimeAbi::BufferCapacity || info.images.size() > RuntimeAbi::ImageCapacity) fail("shader binding layout exceeds runtime metadata capacity");
     if (std::ranges::any_of(next.userDataRegisters, [](auto reg) { return reg >= RuntimeAbi::UserDataCapacity; })) fail("shader user data exceeds runtime ABI capacity");
+    const bool compute = program.Resources().stage == IrShaderStage::Compute;
+    if (compute || (runtimeGraphicsImageState && PipelineSpecialization::RuntimeGraphicsFields(compute))) {
+        for (const auto& pair : info.sampledPairs) {
+            if (info.images.at(pair.image).table == NoTable) next.sampledImageStateCount = std::max(next.sampledImageStateCount, compute ? static_cast<std::uint32_t>(info.images.size()) : pair.image + 1u);
+        }
+    }
     if (registrationModules) next.runtimeImageCount = static_cast<std::uint32_t>(info.images.size());
+    else if (runtimeDescriptorHeaps && PipelineSpecialization::RuntimeDescriptorFields(program.Resources().stage == IrShaderStage::Compute)) {
+        for (std::uint32_t i = 0; i < info.images.size(); ++i) {
+            if (info.images[i].table == NoTable) next.runtimeImageCount = i + 1u;
+        }
+    }
     if (registrationModules && program.Resources().stage == IrShaderStage::Pixel) next.runtimeStateDwords = RuntimeAbi::StateDwords;
+    if (quadPixelMask) {
+        if (program.Resources().stage != IrShaderStage::Pixel) fail("shader binding layout failed: only a pixel shader takes a quad pixel mask");
+        next.runtimeStateDwords += RuntimeAbi::StateQuadPixelMaskDwords;
+    }
     if (registrationModules && program.Resources().stage != IrShaderStage::Pixel) {
         std::uint32_t attributes = 0u;
         for (const auto& block : program.Blocks()) {
@@ -115,7 +133,12 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     }
     const auto pushSize = layout.pushConstantSizeBytes / 4u;
     const auto dataSize = stencilReplay && pushSize != 0u ? pushSize - 1u : pushSize;
-    next.pushDataStartDword = next.runtimeImageCount == 0u && next.ShaderDataDwords() != 0u && next.ShaderDataDwords() <= dataSize ? layout.pushConstantOffsetBytes / 4u : PushData::NoStart;
+    next.liftedOffsetCount = static_cast<std::uint32_t>(program.Metadata().liftedOffsets.size());
+    if (next.liftedOffsetCount != 0u && next.ShaderDataDwords() > dataSize && next.ShaderDataDwords() - next.liftedOffsetCount <= dataSize) {
+        throw LiftedOffsetError("lifted load offsets do not fit the push constant block");
+    }
+    if (!compute && next.ShaderDataDwords() > dataSize) next.sampledImageStateCount = 0u;
+    next.pushDataStartDword = next.ShaderDataDwords() != 0u && next.ShaderDataDwords() <= dataSize ? layout.pushConstantOffsetBytes / 4u : PushData::NoStart;
     if (stencilReplay) {
         const auto offset = next.UsesPushData() ? next.ShaderDataDwords() : 0u;
         if (offset >= pushSize) fail("stencil replay requires an unused push constant dword");
@@ -136,6 +159,7 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
         const std::uint32_t count = dynamic ? RuntimeAbi::StorageMipSlots : 1u;
         std::array<bool, ImageBindingCount> placed{};
         for (const auto& mode : ResourceMaterializer::RuntimeImageModes(info.images[i])) {
+            if (ResourceMaterializer::DescriptorOnlyQuery(mode)) continue;
             const auto group = ImageBindingIndex(DescriptorBindingForImage(mode));
             if (placed.at(group)) continue;
             placed[group] = true;
@@ -177,8 +201,8 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     if (!program.Resources().srtReads.empty()) {
         addBinding(next, DescriptorBindingKind::FlattenedSrt);
     }
-    const bool imageTables = std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable; });
-    const bool samplerTables = std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return sampler.table != NoTable; });
+    const bool imageTables = !bindlessTables && std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable; });
+    const bool samplerTables = !bindlessTables && std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return sampler.table != NoTable; });
     if (samplerTables) {
         addBinding(next, DescriptorBindingKind::SamplerTable);
     }
@@ -188,7 +212,7 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     if (imageTables) {
         addBinding(next, DescriptorBindingKind::ImageTable);
     }
-    if (std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable && image.resourceClass == ImageResourceClass::Storage && image.tableOperation == TableOperation::Supported; })) {
+    if (!bindlessTables && std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable && image.resourceClass == ImageResourceClass::Storage && image.tableOperation == TableOperation::Supported; })) {
         addBinding(next, DescriptorBindingKind::ImageStorageTable);
     }
 
@@ -210,6 +234,48 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
         result.pushConstantSizeBytes += sizeof(std::uint32_t);
     }
     return result;
+}
+
+std::uint32_t DriverStorageBufferCount(bool workgroupMemory, bool scratchPool, bool splitState, bool bindlessHeap) {
+    const std::uint32_t sets = splitState ? SplitStateAbi::DescriptorSet : scratchPool ? ScratchPoolDescriptorSet : workgroupMemory ? WorkgroupMemoryDescriptorSet : 0u;
+    return sets + (bindlessHeap ? 1u : 0u);
+}
+
+bool FitsDescriptorLimits(const IrBindingLayout& layout, const DescriptorTargetLimits& limits, std::uint32_t driverStorageBuffers, bool bindlessHeap) {
+    std::uint64_t resources = driverStorageBuffers;
+    std::uint64_t storageBuffers = driverStorageBuffers;
+    std::uint64_t sampledImages = 0;
+    std::uint64_t storageImages = 0;
+    std::uint64_t samplers = 0;
+    for (const auto& binding : layout.descriptors) {
+        const std::uint32_t table = binding.kind == DescriptorBindingKind::ImageTable ? limits.imageTable : binding.kind == DescriptorBindingKind::ImageStorageTable ? limits.storageTable : binding.kind == DescriptorBindingKind::SamplerTable ? limits.samplerTable : 0u;
+        const std::uint64_t count = std::max<std::size_t>({binding.resources.size(), table, 1u});
+        switch (DescriptorKindForBinding(binding.kind)) {
+        case DescriptorKind::Sampler: samplers += count; continue;
+        case DescriptorKind::SampledImage: sampledImages += count; break;
+        case DescriptorKind::StorageImage: storageImages += count; break;
+        default: storageBuffers += count; break;
+        }
+        resources += count;
+    }
+    const bool direct = resources <= limits.stageResources && storageBuffers <= std::min(limits.stageStorageBuffers, limits.setStorageBuffers) && sampledImages <= std::min(limits.stageSampledImages, limits.setSampledImages)
+        && storageImages <= std::min(limits.stageStorageImages, limits.setStorageImages) && samplers <= std::min(limits.stageSamplers, limits.setSamplers);
+    if (!direct || !bindlessHeap) return direct;
+    sampledImages += limits.heapSampledImages;
+    storageImages += limits.heapStorageImages;
+    samplers += limits.heapSamplers;
+    resources += static_cast<std::uint64_t>(limits.heapSampledImages) + limits.heapStorageImages;
+    return resources <= limits.afterBindStageResources && storageBuffers <= std::min(limits.afterBindStageStorageBuffers, limits.afterBindSetStorageBuffers) && sampledImages <= std::min(limits.afterBindStageSampledImages, limits.afterBindSetSampledImages)
+        && storageImages <= std::min(limits.afterBindStageStorageImages, limits.afterBindSetStorageImages) && samplers <= std::min(limits.afterBindStageSamplers, limits.afterBindSetSamplers);
+}
+
+bool ProvidesInactiveImages(const IrBindingLayout& layout, const DescriptorTargetLimits& limits) {
+    for (const auto& binding : layout.descriptors) {
+        const auto heap = static_cast<std::uint32_t>(binding.kind);
+        if (ImageBindingResourceClass(binding.kind) == ImageResourceClass::None) continue;
+        if (((limits.missingPlaceholderHeaps >> (heap - FirstImageBinding)) & 1u) != 0u) return false;
+    }
+    return true;
 }
 
 const IrDescriptorBinding& BindingAllocator::FindBinding(const IrBindingLayout& layout, DescriptorBindingKind kind) const {

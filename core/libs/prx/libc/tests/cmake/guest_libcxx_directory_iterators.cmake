@@ -1,0 +1,10 @@
+add_test_executable(guest_libcxx_directory_iterators_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxDirectoryIterators.cpp)
+target_include_directories(guest_libcxx_directory_iterators_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(guest_libcxx_directory_iterators_tests PRIVATE libc libkernel)
+configure_windows_unwind(guest_libcxx_directory_iterators_tests)
+add_test(NAME guest_libcxx_directory_iterators COMMAND guest_libcxx_directory_iterators_tests)
+set_tests_properties(guest_libcxx_directory_iterators PROPERTIES TIMEOUT 20)
+if(WIN32)
+    set_tests_properties(guest_libcxx_directory_iterators PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+endif()

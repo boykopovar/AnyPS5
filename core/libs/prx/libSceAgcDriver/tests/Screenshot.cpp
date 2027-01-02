@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -15,6 +16,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -64,6 +69,22 @@ void triggerRequests(const std::filesystem::path& trigger) {
     require(rejected && std::filesystem::is_directory(trigger), "a directory trigger is rejected without removal");
     std::filesystem::remove(trigger);
     require(!AgcDriver::Screenshot::Take(), "removing an invalid trigger restores normal requests");
+#ifdef _WIN32
+    create();
+    const HANDLE held = ::CreateFileW(trigger.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(held != INVALID_HANDLE_VALUE, "hold the trigger open");
+    bool aborted = false;
+    bool taken = false;
+    try {
+        taken = AgcDriver::Screenshot::Take();
+    } catch (const std::runtime_error&) {
+        aborted = true;
+    }
+    require(::CloseHandle(held) != 0, "release the trigger");
+    require(!aborted, "a trigger held open by another process does not abort");
+    require(!taken && std::filesystem::exists(trigger), "a trigger that cannot be consumed requests nothing yet");
+    require(AgcDriver::Screenshot::Take() && !std::filesystem::exists(trigger), "a released trigger is consumed at the next frame");
+#endif
 }
 
 std::vector<std::uint8_t> readFile(const std::filesystem::path& path) {
@@ -91,6 +112,30 @@ void writesRgbPng(const std::filesystem::path& directory) {
     require(image.has_value() && image->width == 2 && image->height == 1, "the screenshot decodes at the frame extent");
     const std::vector<std::uint8_t> expected{0x30, 0x20, 0x10, 0xFF, 0xC0, 0xB0, 0xA0, 0xFF};
     require(image->pixels == expected, "the screenshot holds the frame's colors as opaque RGB");
+}
+
+void writesHdrPng(const std::filesystem::path& directory) {
+    using AgcDriver::Screenshot::PixelFormat;
+    const std::vector<std::uint16_t> expected{0, 32800, 65535, 65535, 60218, 4100, 64, 65535};
+    for (const auto format : {PixelFormat::Rgb10Pq, PixelFormat::Bgr10Pq}) {
+        const auto pack = [format](std::uint32_t red, std::uint32_t green, std::uint32_t blue) {
+            if (format == PixelFormat::Bgr10Pq) std::swap(red, blue);
+            return red | (green << 10u) | (blue << 20u);
+        };
+        const std::array words{pack(0, 512, 1023), pack(940, 64, 1) | 0x80000000u};
+        const auto path = AgcDriver::Screenshot::Write("HDRTEST01", 2, 1, std::as_bytes(std::span(words)), format);
+        require(path.parent_path() == directory, "the HDR screenshot is written to ANYPS5_SCREENSHOTS");
+        const auto png = readFile(path);
+        const auto header = Decoder::Png::ParseHeader(png);
+        require(header && header->width == 2 && header->height == 1 && header->bitDepth == 16 &&
+                header->colorType == Decoder::Png::ColorType::Rgb && !header->hasTransparency, "the HDR screenshot is a 16-bit RGB PNG");
+        constexpr std::array<std::uint8_t, 12> cicp{0, 0, 0, 4, 'c', 'I', 'C', 'P', 9, 16, 0, 1};
+        require(png.size() >= 49 && std::equal(cicp.begin(), cicp.end(), png.begin() + 33), "the HDR screenshot declares full-range BT.2100 PQ before IDAT");
+        const auto crc = (std::uint32_t{png[45]} << 24u) | (std::uint32_t{png[46]} << 16u) | (std::uint32_t{png[47]} << 8u) | png[48];
+        require(Decoder::Png::CheckChunkCrc(std::span(png).subspan(37, 8), crc), "the HDR metadata CRC is valid");
+        require(Decoder::Png::DecodeRgba16(png) == expected, "the HDR screenshot preserves all 10-bit RGB sample values");
+    }
+    std::puts("HDR_PNG_WRITER both packed formats, BT.2100 PQ metadata and 16-bit samples passed");
 }
 
 void concurrentWritesClaimUniquePaths() {
@@ -143,10 +188,15 @@ int main(int argc, char** argv) try {
     const auto trigger = root / std::filesystem::path(u8"capture-a\u00e7\u00e3o-\u65e5\u672c.request");
     setScreenshotTrigger(argc == 2 ? trigger : std::filesystem::path{});
     requestsMerge();
-    writesRgbPng(directory);
-    concurrentWritesClaimUniquePaths();
-    rejectsInvalidFrames();
-    if (argc == 2) triggerRequests(trigger);
+    if (argc == 2) {
+        std::filesystem::create_directories(root);
+        triggerRequests(trigger);
+    } else {
+        writesRgbPng(directory);
+        writesHdrPng(directory);
+        concurrentWritesClaimUniquePaths();
+        rejectsInvalidFrames();
+    }
     std::filesystem::remove_all(root);
     std::cout << "agc screenshot tests passed\n";
     return 0;

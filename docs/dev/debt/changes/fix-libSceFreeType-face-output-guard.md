@@ -1,0 +1,5 @@
+# libSceFreeType
+
+## add Functional
+
+- [FT_New_Face, FT_New_Memory_Face, FT_Open_Face](../../../core/libs/prx/libSceFreeType/Export.cpp) (libSceFreeType) - a non-null `FT_Face*` output the module cannot write faults the module and publishes no face: the fault is inferred from FreeType's unvalidated `*aface = face` store (`3rdparty/freetype/src/base/ftobjs.c:2846`), not measured on a console. The three exports probe the output pointer before registering the face and copy the handle out through the guest-write guard; a refused copy rolls the registration back and faults, and the unwind releases the native face through `FT_Done_Face`, which closes the guest stream bridge through. A null output reaches FreeType as a null `FT_Face*`, so the index `OpenFaceIndex` produces decides: a negative normalized index succeeds without publishing when the other inputs are valid, a non-negative one returns `FT_Err_Invalid_Argument` (`ftobjs.c:2614`); `OpenFaceIndex` maps `-2147483648` to `0`, so that negative input fails.

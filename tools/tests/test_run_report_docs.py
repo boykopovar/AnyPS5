@@ -1,10 +1,23 @@
 """The run report docs must describe the switch, where the file goes and what the system fields and the privacy filter do."""
+import json
 from pathlib import Path
+import sys
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from run_report_summary import render
 
 ROOT = Path(__file__).resolve().parents[2]
 RUN_REPORT = ROOT / "docs/user/run-report.md"
 USAGE = ROOT / "docs/user/USAGE.md"
+
+
+def report(name):
+    return json.loads((ROOT / "docs/run-report-fixtures" / name).read_text(encoding="utf-8"))
+
+
+def summary_line(data, label):
+    return next(line for line in render(data).splitlines() if line.startswith(label + ":"))
 
 
 def rows(text):
@@ -17,28 +30,46 @@ def rows(text):
 
 
 class DocsTests(unittest.TestCase):
+    def test_documented_summary_lines(self):
+        text = RUN_REPORT.read_text(encoding="utf-8")
+        for name, label in (("stop-none.json", "Progress"),
+                            ("stop-none.json", "Rendering"),
+                            ("zero-present.json", "Rendering"),
+                            ("missing-metadata-gpu.json", "Rendering"),
+                            ("missing-metadata-gpu.json", "Shaders"),
+                            ("killed-recovered.json", "Result")):
+            with self.subTest(name=name, label=label):
+                line = summary_line(report(name), label)
+                self.assertIn(f"`{line}`", text)
+
+        data = report("missing-metadata-gpu.json")
+        data["coverage"]["shaders"] = False
+        self.assertIn(f"`{summary_line(data, 'Shaders')}`", text)
+
+    def test_missing_summary_lines(self):
+        self.assertNotIn("Build:", render(report("missing-metadata-gpu.json")))
+        self.assertNotIn("Frame times:", render(report("stop-none.json")))
+
     def test_every_system_has_a_row_in_both_docs(self):
         for path in (RUN_REPORT, USAGE):
             self.assertEqual(sorted(rows(path.read_text(encoding="utf-8"))), ["Linux", "Windows", "macOS"], path.name)
 
-    def test_loaded_and_started_are_macos_only(self):
+    def test_loaded_and_started_depend_on_startup_bridge(self):
         for path in (RUN_REPORT, USAGE):
             table = rows(path.read_text(encoding="utf-8"))
             self.assertTrue(table["Linux"][0].startswith(("not", "never")), path.name)
-            self.assertTrue(table["Windows"][0].startswith(("not", "never")), path.name)
+            self.assertEqual(table["Windows"][0], "recorded with a recent relinker and a runtime that supports the report hook", path.name)
             self.assertEqual(table["macOS"][0], "recorded", path.name)
             for system in table:
                 self.assertEqual(table[system][1], "recorded", f"{path.name}: {system} firstDraw/firstPresent")
                 self.assertEqual(table[system][2], "recorded", f"{path.name}: {system} stage and frames")
 
-    def test_a_missing_milestone_is_not_presented_as_not_reached(self):
-        text = RUN_REPORT.read_text(encoding="utf-8")
-        self.assertRegex(text, r"never as .not reached.")
-        self.assertIn("coverage.milestones", text)
-
-    def test_usage_says_the_same(self):
-        text = USAGE.read_text(encoding="utf-8")
-        self.assertRegex(text, r"either one the run did not reach or one this system does not record")
+    def test_missing_milestones_can_reflect_limited_support(self):
+        for path in (RUN_REPORT, USAGE):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("the run ended earlier or that the system or conversion lacks support for it", text, path.name)
+            self.assertIn("Linux and older Windows conversions", text, path.name)
+        self.assertIn("coverage.milestones", RUN_REPORT.read_text(encoding="utf-8"))
 
     def test_the_switch_is_documented_in_both_docs(self):
         for path in (RUN_REPORT, USAGE):

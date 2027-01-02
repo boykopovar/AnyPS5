@@ -1,0 +1,5 @@
+# libcairo
+
+## change FreeType font faces from patterns
+
+- [FreeType font faces from patterns](../../../core/libs/prx/libcairo/src/FtFontFace.cpp) follow Cairo 1.18.0 [cairo-ft-font.c](https://gitlab.freedesktop.org/cairo/cairo/-/blob/1.18.0/src/cairo-ft-font.c) through the guest Fontconfig and `access` exports. A pattern's `ftface`, else a readable `file` and its `index`, together with the load flags and options Cairo derives from the pattern, look up the face cache `cairo_ft_font_face_create_for_ft_face` also uses; an unreadable file gives the file-not-found nil face. A pattern with neither keeps a copy and gets a new face on each call; Cairo matches that copy through Fontconfig only when a scaled font is created, which throws here. A null pattern gives the no-memory nil face, because Fontconfig 2.15.0 finds nothing in it and its copy is null. No guest export can store an `FT_Face` in a pattern yet, so the `ftface` branch is untested; a null `ftface` throws because Cairo copies its null file name. Console behaviour is unmeasured.

@@ -27,42 +27,84 @@
  */
 
 #include "prx/libSceNKWebKit/include/AuthenticationChallengeExports.hpp"
-#include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/NetworkLayout.hpp"
+#include "prx/libSceNKWebKit/src/NetworkValueAbi.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+
+#include <cerrno>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 
-using NKWebKit::WebCoreAbi::AuthenticationChallenge;
+using NKWebKit::NetworkAbi::AuthenticationChallenge;
+using NKWebKit::NetworkAbi::AuthenticationChallenge616;
+using NKWebKit::NetworkAbi::AuthenticationChallengeSdk400;
+using NKWebKit::NetworkAbi::LegacyAuthenticationChallenge;
 
-const AuthenticationChallenge& Checked(const AuthenticationChallenge* self) {
+template<typename Challenge>
+Challenge* RequireNonNull(Challenge* self) {
     if (!self) throw std::invalid_argument("null WebCore::AuthenticationChallenge");
-    return *self;
+    return self;
 }
 
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(caller);
+    return value;
 }
+
+template<typename Operation>
+decltype(auto) WithProgramChallenge(Operation operation) {
+    return NKWebKit::NetworkAbi::WithNetworkLayout<LegacyAuthenticationChallenge, AuthenticationChallengeSdk400, AuthenticationChallenge, AuthenticationChallenge616>(operation);
+}
+
+}  // namespace
 
 extern "C" {
 
-bool APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase6isNullEv(const AuthenticationChallenge* self) {
-    return Checked(self).isNull != 0;
+bool APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase6isNullEv(const void* self) {
+    return ReadGuest(RequireNonNull(static_cast<const unsigned char*>(self)), __func__) != 0;
 }
 
-void APS5_VABI _ZN7WebCore27AuthenticationChallengeBase7nullifyEv(AuthenticationChallenge* self) {
-    if (!self) throw std::invalid_argument("null WebCore::AuthenticationChallenge");
-    self->isNull = 1;
+void APS5_VABI _ZN7WebCore27AuthenticationChallengeBase7nullifyEv(void* self) {
+    constexpr unsigned char isNull = 1;
+    RequireNonNull(static_cast<unsigned char*>(self));
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(self, sizeof(isNull));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(isNull));
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument("unwritable WebCore::AuthenticationChallenge");
+    if (!GuestCopyOut_nid_no_patch(self, &isNull, sizeof(isNull)))
+        throw std::invalid_argument("unwritable WebCore::AuthenticationChallenge");
 }
 
-void* APS5_VABI _ZNK7WebCore23AuthenticationChallenge20authenticationClientEv(const AuthenticationChallenge*) {
-    return nullptr;
+void* APS5_VABI _ZNK7WebCore23AuthenticationChallenge20authenticationClientEv(const void* self) {
+    if (!self) return nullptr;
+    const char* const caller = __func__;
+    return WithProgramChallenge([self, caller]<typename Challenge>(std::type_identity<Challenge>) -> void* {
+        const auto* const challenge = static_cast<const Challenge*>(self);
+        if constexpr (requires { challenge->authenticationClient; }) return ReadGuest(&challenge->authenticationClient.ptr, caller);
+        return nullptr;
+    });
 }
 
-bool APS5_VABI _ZN7WebCore23AuthenticationChallenge15platformCompareERKS0_S2_(const AuthenticationChallenge* a, const AuthenticationChallenge* b) {
-    const auto& left = Checked(a);
-    const auto& right = Checked(b);
-    if (left.isForMainResource != right.isForMainResource) return false;
-    if (left.isInMainFrame != right.isInMainFrame) return false;
-    return _ZN3WTF5equalEPKNS_10StringImplES2_(left.requestURL.impl, right.requestURL.impl);
+bool APS5_VABI _ZN7WebCore23AuthenticationChallenge15platformCompareERKS0_S2_(const void* a, const void* b) {
+    const char* const caller = __func__;
+    return WithProgramChallenge([a, b, caller]<typename Challenge>(std::type_identity<Challenge>) {
+        const auto* const left = RequireNonNull(static_cast<const Challenge*>(a));
+        const auto* const right = RequireNonNull(static_cast<const Challenge*>(b));
+        if (ReadGuest(&left->isForMainResource, caller) != ReadGuest(&right->isForMainResource, caller)) return false;
+        if (ReadGuest(&left->isInMainFrame, caller) != ReadGuest(&right->isInMainFrame, caller)) return false;
+        return _ZN3WTF5equalEPKNS_10StringImplES2_(ReadGuest(&left->requestURL.value.impl, caller), ReadGuest(&right->requestURL.value.impl, caller));
+    });
 }
 
 }

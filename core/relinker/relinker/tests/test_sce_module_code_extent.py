@@ -169,11 +169,23 @@ def run_module(relinker, work, name, module, flags, expected_error=None):
     result = subprocess.run([str(relinker), *flags, str(case / "input.elf"), str(case / "output.exe")],
                             capture_output=True, text=True, timeout=30)
     if expected_error is None:
-        assert result.returncode == 0 and (case / "app0" / "sce_module" / "libExample.prx.guest.prx").exists(), (
-            name, result.stdout, result.stderr)
-    else:
-        assert result.returncode == 2 and expected_error in result.stderr, (
-            name, result.returncode, result.stdout, result.stderr)
+        guest = case / "app0" / "sce_module" / "libExample.prx.guest.prx"
+        assert result.returncode == 0 and guest.exists(), (name, result.stdout, result.stderr)
+        return guest
+    assert result.returncode == 2 and expected_error in result.stderr, (
+        name, result.returncode, result.stdout, result.stderr)
+
+
+def check_plain_module_cache_flushes(relinker, work):
+    flushes = bytes.fromhex("0f ae 3f 66 0f ae 3f 66 0f ae 37 0f ae f8 c3")
+    lowered = bytes.fromhex("0f 1f 00 0f 1f 40 00 0f 1f 40 00 0f ae f8 c3")
+    module = sce_module()
+    module[0x400:0x400 + len(flushes)] = flushes
+    for system, flags in (("linux", []), ("windows", ["--windows"]), ("macos", ["--macos"])):
+        guest = run_module(relinker, work, "sce-module-cache-flushes-" + system, module, flags)
+        data = guest.read_bytes()
+        assert lowered in data and flushes not in data, (system, "plain relink did not lower bundled module cache flushes while retaining SFENCE")
+
 
 
 def run(relinker, work, name, image, flags, expected_error=None):
@@ -193,6 +205,7 @@ def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-sce-module-code-extent-") as directory:
         work = Path(directory)
+        check_plain_module_cache_flushes(relinker, work)
         for system, flags in (("linux", []), ("windows", ["--windows"]), ("macos", ["--macos"])):
             run(relinker, work, "sce-loader-path-without-interp-header-" + system, fixture(rodata_address=False, interp_header=False), flags)
             run_module(relinker, work, "sce-module-data-after-code-" + system, sce_module(), flags)
@@ -201,6 +214,13 @@ def main():
             run_module(relinker, work, "sce-module-gap-callback-syscall-" + system, sce_module(gap_callback_syscall_undecodable=True), flags, "Forbidden syscall instruction")
             run_module(relinker, work, "sce-module-gap-decoded-padding-syscall-" + system, sce_module(gap_decoded_padding_syscall=True), flags, "Forbidden syscall instruction")
             run_module(relinker, work, "sce-module-gap-stub-then-data-" + system, sce_module(gap_stub_then_data=True), flags, "Forbidden syscall instruction")
+        for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel"]),
+                              ("macos-to-rosetta", ["--macos", "--to-rosetta"])):
+            run_module(relinker, work, "sce-module-gap-embedded-data-" + system, sce_module(gap_embedded_data=True), flags)
+            guest = work / ("sce-module-gap-embedded-data-" + system) / "app0" / "sce_module" / "libExample.prx.guest.prx"
+            assert bytes.fromhex("0f 78 33 1e") * 8 in guest.read_bytes(), system
+            run_module(relinker, work, "sce-module-gap-data-then-syscall-" + system, sce_module(gap_data_then_syscall=True), flags, "Forbidden syscall instruction")
+            run_module(relinker, work, "sce-module-gap-decoded-padding-syscall-" + system, sce_module(gap_decoded_padding_syscall=True), flags, "Forbidden syscall instruction")
     print("SCE module code extent tests passed")
 
 

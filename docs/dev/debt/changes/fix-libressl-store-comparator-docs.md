@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## change [X509_STORE_new, X509_STORE_free and X509_STORE_set_flags]
+
+- [X509_STORE_new, X509_STORE_free and X509_STORE_set_flags](../../../core/libs/prx/libSceLibreSsl/src/X509Store.cpp) are unverified on PS5. The 136-byte store, 64-byte verify parameters, 56-byte identity, 32-byte stacks and results follow [LibreSSL 2.5.4](https://github.com/libressl/openbsd/tree/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/x509) `x509_lu.c` and `x509_vpm.c` ([firmware 13.40 measurements](https://github.com/boykopovar/AnyPS5/discussions/8981#discussioncomment-19111214)). The store comparator orders unlike types by type, compares canonical encodings of certificate subjects and CRL issuers, and throws on other equal types. `X509_STORE_free` ignores null. On final release it throws for CRLs or other types before releasing cached certificates via `X509_free`, and then throws if non-null parameters hold policy objects or lack an identity. `X509_STORE_set_flags` throws without a store or parameters. A null element array with a positive count throws on read.

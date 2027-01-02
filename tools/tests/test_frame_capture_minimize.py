@@ -1,9 +1,12 @@
 from pathlib import Path
 from types import SimpleNamespace
 import contextlib
+import errno
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +14,39 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import frame_capture_minimize
+
+FRAME_CAPTURE_MINIMIZE_TEST_SHARDS = 3
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def frame_capture_minimize_test_shard(shard, shard_count=FRAME_CAPTURE_MINIMIZE_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(FRAME_CAPTURE_MINIMIZE_TEST_SHARDS)
+                   for test in iter_test_cases(frame_capture_minimize_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(frame_capture_minimize_test_shard(shard)))) > 0
+                            for shard in range(FRAME_CAPTURE_MINIMIZE_TEST_SHARDS)))
 
 
 class PredicateMinimizer(frame_capture_minimize.Minimizer):
@@ -68,9 +104,13 @@ else:
         self.assertTrue(complete)
 
     def test_requires_repeated_confirmation_and_positive_trial_limit(self):
-        for arguments in (("--confirm-runs", "1"), ("--max-trials", "0"), ("--replay-timeout", "0")):
+        for arguments in (("--confirm-runs", "1"), ("--max-trials", "0"), ("--replay-timeout", "0"), ("--replay-timeout", "nan"), ("--replay-timeout", "inf")):
             with self.subTest(arguments=arguments), self.assertRaises(SystemExit):
                 frame_capture_minimize.parse_args(["--capture", "in", "--replay", "run", "--filter", "filter", "--output", "out", "--match-regex", "failure", "--expect-exit-code", "1", *arguments])
+
+    def test_accepts_a_finite_positive_replay_timeout(self):
+        args = frame_capture_minimize.parse_args(["--capture", "in", "--replay", "run", "--filter", "filter", "--output", "out", "--match-regex", "failure", "--expect-exit-code", "1", "--replay-timeout", "45.5"])
+        self.assertEqual(args.replay_timeout, 45.5)
 
     def test_cli_keeps_only_units_needed_for_a_repeated_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -124,6 +164,50 @@ raise SystemExit(7 if failed else 0)
             self.assertEqual([call["kind"] for call in minimized["calls"]], ["frame-start", "submit", "end"])
             self.assertEqual([chunk.get("name", chunk["kind"]) for chunk in minimized["chunks"]], ["range", "trigger"])
             self.assertIn("final predicate confirmed 2 times", stdout.getvalue())
+
+    def test_cli_reduces_capture_while_preserving_both_original_display_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            filter_source = """import json, pathlib, sys
+operation, source, *rest = sys.argv[1:]
+calls = json.loads((pathlib.Path(source) / 'calls.json').read_text())
+if operation == 'inspect':
+    print(json.dumps({'calls': calls, 'chunks': []}))
+else:
+    plan, output = map(pathlib.Path, rest)
+    removed = {int(line.split()[1]) for line in plan.read_text().splitlines()[1:]}
+    output.mkdir()
+    (output / 'calls.json').write_text(json.dumps([call for call in calls if call['index'] not in removed]))
+"""
+            replay_source = """import json, pathlib, struct, sys
+calls = json.loads((pathlib.Path(sys.argv[1]) / 'calls.json').read_text())
+assert '--strict' in sys.argv and '--no-synthesize' in sys.argv
+if not any(call['kind'] == 'display-buffer' for call in calls):
+    raise SystemExit(0)
+frames = pathlib.Path(sys.argv[sys.argv.index('--frames') + 1])
+frames.mkdir()
+reference = pathlib.Path(__file__).stem == 'baseline'
+has_submit = any(call['kind'] == 'submit' for call in calls)
+pixel = bytes((0 if reference else 255 if has_submit else 128, 0, 0, 255))
+header = struct.pack('<2sIHHIIiiHHIIiiII', b'BM', 58, 0, 0, 54, 40, 1, 1, 1, 32, 0, 4, 0, 0, 0, 0)
+(frames / 'replay-0.bmp').write_bytes(header + pixel)
+"""
+            arguments, _, replay, output = self.empty_cli(root, filter_source, replay_source)
+            reference = root / "baseline.py"
+            reference.write_bytes(replay.read_bytes())
+            (root / "capture" / "calls.json").write_text(json.dumps([
+                {"index": 0, "kind": "submit", "memory_group": None},
+                {"index": 1, "kind": "flip", "memory_group": None},
+                {"index": 2, "kind": "display-buffer", "memory_group": None},
+            ]), encoding="utf-8")
+            arguments = [*arguments[:-4], "--reference-replay", str(reference), "--match-display", "0"]
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                self.assertEqual(frame_capture_minimize.main(arguments), 0, stderr.getvalue())
+            minimized = json.loads((output / "calls.json").read_text(encoding="utf-8"))
+            self.assertEqual([call["kind"] for call in minimized], ["submit", "display-buffer"])
+            self.assertIn("differs from the original output pair", stderr.getvalue())
+            self.assertIn("did not produce display 0", stderr.getvalue())
 
     def test_cli_reports_a_non_ascii_output_path_as_utf8(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -186,6 +270,16 @@ if command == 'inspect':
             self.assertIn("invalid --match-regex", stderr.getvalue())
             self.assertFalse(output.exists())
 
+    def test_overly_nested_match_regex_fails_before_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            arguments, _, _, output = self.empty_cli(Path(directory))
+            arguments[arguments.index("failure")] = "(" * 4000 + "failure" + ")" * 4000
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(frame_capture_minimize.main(arguments), 2)
+            self.assertIn("invalid --match-regex", stderr.getvalue())
+            self.assertFalse(output.exists())
+
     def test_inspection_rejects_invalid_json(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -197,6 +291,17 @@ if command == 'inspect':
             self.assertEqual(result, 2)
             self.assertIn("invalid inspection JSON", stderr.getvalue())
             self.assertFalse(output.exists())
+
+    def test_inspection_rejects_duplicate_metadata_fields(self):
+        for field, inspection in (
+            ("calls", '{"calls": [], "calls": [], "chunks": []}'),
+            ("kind", '{"calls": [{"index": 0, "kind": "end", "kind": "submit", "memory_group": null}], "chunks": []}'),
+        ):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                arguments, _, _, _ = self.empty_cli(Path(directory), filter_source=f"print({inspection!r})\n")
+                minimizer = frame_capture_minimize.Minimizer(frame_capture_minimize.parse_args(arguments), re.compile("failure"))
+                with self.assertRaisesRegex(RuntimeError, f"duplicate JSON field: '{field}'"):
+                    minimizer.inspect()
 
     def test_inspection_requires_json_object(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -489,6 +594,21 @@ if command == 'inspect':
             self.assertEqual(result, 0)
             self.assertEqual(counter.read_text(encoding="utf-8"), "4")
 
+    def test_summary_error_preserves_confirmed_capture(self):
+        cases = ((OSError(errno.ENOSPC, "stdout full"), 2, "stdout full"),
+                 (KeyboardInterrupt(), 130, "minimization interrupted"))
+        for error, status, diagnostic in cases:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                arguments, capture_filter, _, output = self.empty_cli(Path(directory))
+                with capture_filter.open("a", encoding="utf-8") as script:
+                    script.write("    (target / 'capture.bin').write_bytes(b'confirmed')\n")
+                stderr = io.StringIO()
+                with patch.object(frame_capture_minimize, "write_stdout", side_effect=error), contextlib.redirect_stderr(stderr):
+                    result = frame_capture_minimize.main(arguments)
+                self.assertEqual(result, status)
+                self.assertIn(diagnostic, stderr.getvalue())
+                self.assertEqual((output / "capture.bin").read_bytes(), b"confirmed")
+
     def test_failed_final_confirmation_removes_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -566,5 +686,79 @@ if command == 'inspect':
         self.assertEqual(units, [1, 3])
         self.assertEqual(removed_groups, {2})
 
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            arguments, _, _, _ = FrameCaptureMinimizeTests().empty_cli(Path(directory))
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(frame_capture_minimize.__file__)), *arguments],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=60)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertNotIn(b"Exception ignored", result.stderr)
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = frame_capture_minimize.sys.stdout
+        try:
+            frame_capture_minimize.sys.stdout = None
+            frame_capture_minimize.write_stdout("output")
+        finally:
+            frame_capture_minimize.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = frame_capture_minimize.sys.stdout
+        try:
+            broken = BrokenPipe()
+            frame_capture_minimize.sys.stdout = broken
+            with patch.object(frame_capture_minimize.os, "open", side_effect=OSError(24, "too many open files")):
+                frame_capture_minimize.write_stdout("output")
+            self.assertIsNot(frame_capture_minimize.sys.stdout, broken)
+            frame_capture_minimize.sys.stdout.flush()
+        finally:
+            frame_capture_minimize.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = frame_capture_minimize.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            frame_capture_minimize.sys.stdout = broken
+            with patch.object(frame_capture_minimize.os, "open", return_value=devnull), \
+                    patch.object(frame_capture_minimize.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                frame_capture_minimize.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(frame_capture_minimize.sys.stdout, broken)
+            frame_capture_minimize.sys.stdout.flush()
+        finally:
+            frame_capture_minimize.sys.stdout = original
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_frame_capture_minimize.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = frame_capture_minimize_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

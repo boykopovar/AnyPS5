@@ -2,6 +2,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -10,6 +11,7 @@
 #include <utility>
 #include <vector>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -21,6 +23,7 @@ static_assert(offsetof(Bignum, neg) == 16);
 static_assert(offsetof(Bignum, flags) == 20);
 
 constexpr int FlagMalloced = 1;
+constexpr std::uintptr_t GuestChunkBytes = 4096;
 constexpr int FlagStaticData = 2;
 
 using Mag = std::vector<std::uint64_t>;
@@ -191,34 +194,71 @@ const Bignum* Checked(const Bignum* value, const char* function) {
     return value;
 }
 
-Int Load(const Bignum* bn) {
+bool CopyInFaulting(void* dst, const void* src, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(dst, src, bytes);
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(caller);
+    return ok;
+}
+
+bool CopyOutFaulting(void* dst, const void* src, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(dst, src, bytes);
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(caller);
+    return ok;
+}
+
+Int Load(const Bignum* bn, const char* caller) {
+    Bignum local{};
+    CopyInFaulting(&local, bn, sizeof(local), caller);
     Int r;
-    if (bn->top > 0) r.mag.assign(bn->d, bn->d + bn->top);
+    if (local.top > 0) {
+        if (!local.d) GuestFault_nid_no_patch(caller);
+        const std::size_t count = static_cast<std::size_t>(local.top);
+        r.mag.resize(count);
+        CopyInFaulting(r.mag.data(), local.d, count * sizeof(std::uint64_t), caller);
+    }
     Trim(r.mag);
-    r.neg = bn->neg && !r.mag.empty();
+    r.neg = local.neg && !r.mag.empty();
     return r;
 }
 
 bool Store(Bignum* bn, const Mag& m, bool neg) {
+    Bignum local{};
+    if (!GuestCopyIn_nid_no_patch(&local, bn, sizeof(local))) GuestFault_nid_no_patch(__func__);
     if (m.empty()) {
-        bn->top = 0;
-        bn->neg = 0;
+        local.top = 0;
+        local.neg = 0;
+        if (!GuestCopyOut_nid_no_patch(bn, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
         return true;
     }
     const std::size_t count = m.size();
-    if (!bn->d || static_cast<std::size_t>(bn->dmax) < count) {
-        if (bn->flags & FlagStaticData) return false;
+    std::uint64_t* previous = nullptr;
+    std::uint64_t* allocated = nullptr;
+    if (!local.d || static_cast<std::size_t>(local.dmax) < count) {
+        if (local.flags & FlagStaticData) return false;
         if (count > 0x7FFFFFFF) return false;
-        auto* grown = static_cast<std::uint64_t*>(calloc_nid_postfix(count, sizeof(std::uint64_t)));
-        if (!grown) return false;
-        if (bn->d) free_nid_postfix(bn->d);
-        bn->d = grown;
-        bn->dmax = static_cast<int>(count);
+        allocated = static_cast<std::uint64_t*>(calloc_nid_postfix(count, sizeof(std::uint64_t)));
+        if (!allocated) return false;
+        previous = local.d;
+        local.d = allocated;
+        local.dmax = static_cast<int>(count);
     }
-    for (std::size_t i = 0; i < count; i++) bn->d[i] = m[i];
-    for (std::size_t i = count; i < static_cast<std::size_t>(bn->dmax); i++) bn->d[i] = 0;
-    bn->top = static_cast<int>(count);
-    bn->neg = neg ? 1 : 0;
+    std::vector<std::uint64_t> limbs(static_cast<std::size_t>(local.dmax), 0);
+    for (std::size_t i = 0; i < count; i++) limbs[i] = m[i];
+    if (!limbs.empty() && !GuestCopyOut_nid_no_patch(local.d, limbs.data(), limbs.size() * sizeof(std::uint64_t))) {
+        if (allocated) free_nid_postfix(allocated);
+        GuestFault_nid_no_patch(__func__);
+    }
+    local.top = static_cast<int>(count);
+    local.neg = neg ? 1 : 0;
+    if (!GuestCopyOut_nid_no_patch(bn, &local, sizeof(local))) {
+        if (allocated) free_nid_postfix(allocated);
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (previous) free_nid_postfix(previous);
     return true;
 }
 
@@ -230,11 +270,14 @@ Bignum* NewBignum() {
 
 void FreeBignum(Bignum* bn) {
     if (!bn) return;
-    if (bn->d && !(bn->flags & FlagStaticData)) free_nid_postfix(bn->d);
-    if (bn->flags & FlagMalloced) {
+    Bignum local{};
+    CopyInFaulting(&local, bn, sizeof(local), "BN_free_nid_postfix");
+    if (local.d && !(local.flags & FlagStaticData)) free_nid_postfix(local.d);
+    if (local.flags & FlagMalloced) {
         free_nid_postfix(bn);
     } else {
-        bn->d = nullptr;
+        std::uint64_t* const nullLimbs = nullptr;
+        CopyOutFaulting(&bn->d, &nullLimbs, sizeof(nullLimbs), "BN_free_nid_postfix");
     }
 }
 
@@ -257,11 +300,70 @@ int HexValue(char c) {
     return -1;
 }
 
-bool ApplyWord(Bignum* a, std::uint64_t w, bool subtract) {
+void CopyGuestInPreservingErrno(void* hostValue, const void* guestAddress, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(hostValue, guestAddress, bytes);
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+}
+
+void CopyGuestOutPreservingErrno(void* guestAddress, const void* hostValue, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(guestAddress, hostValue, bytes);
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+}
+
+void RequireGuestWritablePreservingErrno(void* guestAddress, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite write(guestAddress, bytes);
+        ok = write.Open() && GuestWritable_nid_no_patch(guestAddress, bytes);
+    }
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+}
+
+std::string CopyGuestHexDigits(const char* guestAddress, std::size_t limit, const char* caller) {
+    std::string digits;
+    char chunk[GuestChunkBytes];
+    auto address = reinterpret_cast<std::uintptr_t>(guestAddress);
+    for (;;) {
+        const std::size_t count = GuestChunkBytes - address % GuestChunkBytes;
+        CopyGuestInPreservingErrno(chunk, reinterpret_cast<const void*>(address), count, caller);
+        for (std::size_t i = 0; i < count; i++) {
+            if (HexValue(chunk[i]) < 0 || digits.size() > limit) return digits;
+            digits.push_back(chunk[i]);
+        }
+        if (count > UINTPTR_MAX - address) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+        address += count;
+    }
+}
+
+template <typename TVisit>
+bool VisitGuestLimbsFromTop(const std::uint64_t* guestLimbs, std::size_t count, const char* caller, TVisit visit) {
+    constexpr std::size_t chunkLimbs = GuestChunkBytes / sizeof(std::uint64_t);
+    const auto base = reinterpret_cast<std::uintptr_t>(guestLimbs);
+    if (count > (UINTPTR_MAX - base) / sizeof(std::uint64_t)) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    std::uint64_t chunk[chunkLimbs];
+    for (std::size_t end = count; end > 0;) {
+        const std::size_t n = end < chunkLimbs ? end : chunkLimbs;
+        end -= n;
+        CopyGuestInPreservingErrno(chunk, reinterpret_cast<const void*>(base + end * sizeof(std::uint64_t)), n * sizeof(std::uint64_t), caller);
+        for (std::size_t i = n; i-- > 0;) {
+            if (!visit(chunk[i])) return false;
+        }
+    }
+    return true;
+}
+
+bool ApplyWord(Bignum* a, std::uint64_t w, bool subtract, const char* caller) {
+    if (!w) return true;
     Int word;
     if (w) word.mag = {w};
     word.neg = subtract && w;
-    const Int sum = AddSigned(Load(a), word);
+    const Int sum = AddSigned(Load(a, caller), word);
     return Store(a, sum.mag, sum.neg);
 }
 }
@@ -284,25 +386,32 @@ void APS5_VABI BN_CTX_free_nid_postfix(BignumContext* ctx) {
 }
 
 void APS5_VABI BN_CTX_start_nid_postfix(BignumContext* ctx) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     ctx->marks.push_back(0);
 }
 
 void APS5_VABI BN_CTX_end_nid_postfix(BignumContext* ctx) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     if (!ctx->marks.empty()) ctx->marks.pop_back();
 }
 
-Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum* ret) {
+Bignum* LibreSslBinToBignum_nid_no_patch(const unsigned char* s, int len, Bignum* ret) {
     if (len < 0) return nullptr;
-    if (len > 0 && !s) throw std::invalid_argument(std::string(__func__) + ": null input");
+    if (len > 0 && !s) throw std::invalid_argument("BN_bin2bn_nid_postfix: null input");
     Bignum* target = ret ? ret : NewBignum();
     if (!target) return nullptr;
+    if (len == 0) {
+        const int zero = 0;
+        CopyOutFaulting(&target->top, &zero, sizeof(zero), "BN_bin2bn_nid_postfix");
+        return target;
+    }
     const bool stored = FillBignum(target, ret == nullptr, [&] {
+        std::vector<unsigned char> bytes(static_cast<std::size_t>(len));
+        CopyGuestInPreservingErrno(bytes.data(), s, bytes.size(), "BN_bin2bn_nid_postfix");
         Mag m((static_cast<std::size_t>(len) + 7) / 8, 0);
         for (int i = 0; i < len; i++) {
             const std::size_t bit = static_cast<std::size_t>(len - 1 - i);
-            m[bit / 8] |= static_cast<std::uint64_t>(s[i]) << (bit % 8 * 8);
+            m[bit / 8] |= static_cast<std::uint64_t>(bytes[i]) << (bit % 8 * 8);
         }
         Trim(m);
         return Store(target, m, false);
@@ -314,46 +423,67 @@ Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum*
     return target;
 }
 
+Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum* ret) {
+    return LibreSslBinToBignum_nid_no_patch(s, len, ret);
+}
+
 int APS5_VABI BN_num_bits_nid_postfix(const Bignum* a) {
-    return static_cast<int>(BitLength(Load(Checked(a, __func__)).mag));
+    return static_cast<int>(BitLength(Load(Checked(a, __func__), __func__).mag));
 }
 
 int APS5_VABI BN_bn2bin_nid_postfix(const Bignum* a, unsigned char* to) {
-    const Mag m = Load(Checked(a, __func__)).mag;
+    const Mag m = Load(Checked(a, __func__), __func__).mag;
     const std::size_t length = (BitLength(m) + 7) / 8;
     if (length && !to) throw std::invalid_argument(std::string(__func__) + ": null output");
+    std::vector<unsigned char> bytes(length);
     for (std::size_t i = 0; i < length; i++) {
         const std::size_t bit = length - 1 - i;
-        to[i] = static_cast<unsigned char>(m[bit / 8] >> (bit % 8 * 8));
+        bytes[i] = static_cast<unsigned char>(m[bit / 8] >> (bit % 8 * 8));
     }
+    CopyGuestOutPreservingErrno(to, bytes.data(), length, __func__);
     return static_cast<int>(length);
 }
 
-int APS5_VABI BN_hex2bn_nid_postfix(Bignum** a, const char* str) {
-    if (!str || !*str) return 0;
-    const bool negative = *str == '-';
-    const char* digits = str + negative;
-    std::size_t count = 0;
-    while (HexValue(digits[count]) >= 0) count++;
+int LibreSslHexToBignum_nid_no_patch(Bignum** a, const char* str) {
+    if (!str) return 0;
+    char first = 0;
+    CopyGuestInPreservingErrno(&first, str, sizeof(first), "BN_hex2bn_nid_postfix");
+    if (!first) return 0;
+    const bool negative = first == '-';
+    const std::string digits = CopyGuestHexDigits(str + negative, 0x7FFFFFFF / 4, "BN_hex2bn_nid_postfix");
+    const std::size_t count = digits.size();
     if (count > 0x7FFFFFFF / 4) return 0;
     const int consumed = static_cast<int>(count + negative);
     if (!a) return consumed;
+    Bignum* existing = nullptr;
+    CopyGuestInPreservingErrno(&existing, a, sizeof(existing), "BN_hex2bn_nid_postfix");
+    RequireGuestWritablePreservingErrno(a, sizeof(existing), "BN_hex2bn_nid_postfix");
     Mag m((count + 15) / 16, 0);
     for (std::size_t i = 0; i < count; i++) {
         const std::size_t nibble = count - 1 - i;
         m[nibble / 16] |= static_cast<std::uint64_t>(HexValue(digits[i])) << (nibble % 16 * 4);
     }
     Trim(m);
-    const bool owned = *a == nullptr;
-    Bignum* target = owned ? NewBignum() : *a;
+    const bool owned = existing == nullptr;
+    Bignum* target = owned ? NewBignum() : existing;
     if (!target) return 0;
     if (!FillBignum(target, owned, [&] { return Store(target, m, negative); })) {
         if (owned) FreeBignum(target);
         return 0;
     }
-    target->neg = negative ? 1 : 0;
-    *a = target;
+    try {
+        const int negValue = negative ? 1 : 0;
+        CopyOutFaulting(&target->neg, &negValue, sizeof(negValue), "BN_hex2bn_nid_postfix");
+        CopyGuestOutPreservingErrno(a, &target, sizeof(target), "BN_hex2bn_nid_postfix");
+    } catch (...) {
+        if (owned) FreeBignum(target);
+        throw;
+    }
     return consumed;
+}
+
+int APS5_VABI BN_hex2bn_nid_postfix(Bignum** a, const char* str) {
+    return LibreSslHexToBignum_nid_no_patch(a, str);
 }
 
 int APS5_VABI BN_set_word_nid_postfix(Bignum* a, std::uint64_t w) {
@@ -364,17 +494,17 @@ int APS5_VABI BN_set_word_nid_postfix(Bignum* a, std::uint64_t w) {
 }
 
 int APS5_VABI BN_add_word_nid_postfix(Bignum* a, std::uint64_t w) {
-    return ApplyWord(Checked(a, __func__), w, false);
+    return ApplyWord(Checked(a, __func__), w, false, __func__);
 }
 
 int APS5_VABI BN_sub_word_nid_postfix(Bignum* a, std::uint64_t w) {
-    return ApplyWord(Checked(a, __func__), w, true);
+    return ApplyWord(Checked(a, __func__), w, true, __func__);
 }
 
 int APS5_VABI BN_mul_nid_postfix(Bignum* r, const Bignum* a, const Bignum* b, BignumContext*) {
     Checked(r, __func__);
-    const Int x = Load(Checked(a, __func__));
-    const Int y = Load(Checked(b, __func__));
+    const Int x = Load(Checked(a, __func__), __func__);
+    const Int y = Load(Checked(b, __func__), __func__);
     const Mag product = MulMag(x.mag, y.mag);
     return Store(r, product, x.neg != y.neg);
 }
@@ -382,23 +512,27 @@ int APS5_VABI BN_mul_nid_postfix(Bignum* r, const Bignum* a, const Bignum* b, Bi
 int APS5_VABI BN_print_nid_postfix(LibreSsl::Bio* bio, const Bignum* a) {
     static constexpr char digits[] = "0123456789ABCDEF";
     Checked(a, __func__);
-    if (a->neg && LibreSslBioWrite_nid_no_patch(bio, "-", 1) != 1) return 0;
-    if (a->top == 0 && LibreSslBioWrite_nid_no_patch(bio, "0", 1) != 1) return 0;
+    Bignum value{};
+    CopyGuestInPreservingErrno(&value, a, sizeof(value), __func__);
+    const std::size_t count = value.top > 0 ? static_cast<std::size_t>(value.top) : 0;
+    VisitGuestLimbsFromTop(value.d, count, __func__, [](std::uint64_t) { return true; });
+    if (value.neg && LibreSslBioWrite_nid_no_patch(bio, "-", 1) != 1) return 0;
+    if (value.top == 0 && LibreSslBioWrite_nid_no_patch(bio, "0", 1) != 1) return 0;
     bool started = false;
-    for (int i = a->top - 1; i >= 0; i--) {
+    return VisitGuestLimbsFromTop(value.d, count, __func__, [&](std::uint64_t limb) {
         for (int shift = 60; shift >= 0; shift -= 4) {
-            const int digit = static_cast<int>(a->d[i] >> shift) & 15;
+            const int digit = static_cast<int>(limb >> shift) & 15;
             if (!started && digit == 0) continue;
-            if (LibreSslBioWrite_nid_no_patch(bio, &digits[digit], 1) != 1) return 0;
+            if (LibreSslBioWrite_nid_no_patch(bio, &digits[digit], 1) != 1) return false;
             started = true;
         }
-    }
-    return 1;
+        return true;
+    }) ? 1 : 0;
 }
 
 Bignum* APS5_VABI BN_mod_inverse_nid_postfix(Bignum* r, const Bignum* a, const Bignum* n, BignumContext*) {
-    const Int value = Load(Checked(a, __func__));
-    const Int modulus = Load(Checked(n, __func__));
+    const Int value = Load(Checked(a, __func__), __func__);
+    const Int modulus = Load(Checked(n, __func__), __func__);
     if (modulus.mag.empty()) {
         LibreSslPutError_nid_no_patch(3, 0xfff, 103);
         return nullptr;

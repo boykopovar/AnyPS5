@@ -75,8 +75,14 @@ void CheckFlushSize(const std::string& name, const std::vector<std::uint32_t>& w
     const std::unordered_set<const IrValue*> instructions(block.Instructions().begin(), block.Instructions().end());
     for (const auto* value : block.Instructions()) {
         if (value->Opcode() != IrOpcode::SelectF32) continue;
-        const IrOpcode product = value->Argument(2)->Opcode();
-        if (product != IrOpcode::FPMul32 && product != IrOpcode::FPFma32) continue;
+        const IrValue* arm = value->Argument(2);
+        const IrOpcode product = arm->Opcode();
+        bool directed = product == IrOpcode::FPInterpolateF32;
+        if (!directed && product == IrOpcode::BitCastF32U32) {
+            const auto repair = Cone(arm, instructions);
+            directed = std::any_of(repair.begin(), repair.end(), [](const IrValue* kept) { return kept->Opcode() == IrOpcode::FPInterpolateF32; });
+        }
+        if (!directed && product != IrOpcode::FPMul32 && product != IrOpcode::FPFma32) continue;
         const auto flush = Cone(value, instructions);
         const auto kept = Cone(value->Argument(2), instructions);
         const auto size = static_cast<std::size_t>(std::count_if(flush.begin(), flush.end(), [&](const IrValue* instruction) { return !kept.contains(instruction); }));
@@ -122,7 +128,9 @@ int main() {
         Check("v_mul_f32 v5, v6, v7 rounding toward +infinity", {0x100a0f06u}, RdnaOpcode::VMulF32, Tininess::Full, 0xc1u);
         Check("v_mul_f32 v5, 0.5, v7 rounding toward zero", {0x100a0ef0u}, RdnaOpcode::VMulF32, Tininess::ExponentsOnly, 0xc3u);
         Check("v_fma_f32 v5, v6, -|0.5|, v7 rounding toward -infinity", {0xd54b0205u, 0x441de106u}, RdnaOpcode::VFmaF32, Tininess::ExponentsOnly, 0xc2u);
-        Check("v_mad_legacy_f32 v5, v6, v7, v8", {0xd5400005u, 0x04220f06u}, RdnaOpcode::VMadLegacyF32, Tininess::Full);
+        Check("v_mad_legacy_f32 v5, v6, v7, v8", {0xd5400005u, 0x04220f06u}, RdnaOpcode::VMadLegacyF32, Tininess::Rounded);
+        Check("v_mac_legacy_f32 v5, v6, v7", {0x0c0a0f06u}, RdnaOpcode::VMacLegacyF32, Tininess::Rounded);
+        Check("v_mad_legacy_f32 v5, v6, v7, v8 rounding toward +infinity", {0xd5400005u, 0x04220f06u}, RdnaOpcode::VMadLegacyF32, Tininess::Full, 0xc1u);
         Check("v_mul_f32 v5, 2.0, v7 with f32 denormals kept", {0x100a0ef4u}, RdnaOpcode::VMulF32, Tininess::None, 0xf0u);
         Check("v_mul_f32 v5, v6, v7 with f32 denormals kept", {0x100a0f06u}, RdnaOpcode::VMulF32, Tininess::None, 0xf0u);
         CheckFlushSize("v_mul_f32 v5, v6, v7", {0x100a0f06u}, RdnaOpcode::VMulF32, 0xc0u, 12u);

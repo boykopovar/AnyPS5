@@ -1,9 +1,13 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <libpsl.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <chrono>
 #include <cstdio>
@@ -11,9 +15,34 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+#ifndef _WIN32
+#include <arpa/inet.h>
+#endif
 
 namespace {
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(FileStream)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
 
 void AssertTrue(bool condition, const char* message) {
     if (!condition) {
@@ -96,6 +125,244 @@ void TestSuffixAndRegistrableDomain() {
             "psl_is_cookie_domain_acceptable should answer as libpsl for host names");
     }
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "WWW.Example.COM", "example.com") == 0, "libpsl compares names case-sensitively, as it expects lowercase input");
+    errno = 37;
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, reinterpret_cast<const char*>(0x10), "example.com") == 0, "an unreadable host should be rejected");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", reinterpret_cast<const char*>(0x10)) == 0, "an unreadable cookie domain should be rejected");
+    AssertTrue(errno == 37, "cookie domain checks should preserve errno");
+}
+
+void TestCookieDomainDifferential() {
+    const auto* psl = psl_builtin_nid_postfix();
+    const auto* nativePsl = psl_builtin();
+    AssertTrue(psl != nullptr && nativePsl != nullptr, "psl_builtin returned null");
+
+    const std::string label63(63, 'a');
+    const std::string long255 = std::string(243, 'b') + ".example.com";
+    const std::string long256 = std::string(244, 'b') + ".example.com";
+    const std::string long512 = std::string(500, 'c') + ".example.com";
+    const std::string long1023 = std::string(1011, 'd') + ".example.com";
+    const std::string long1024 = std::string(1012, 'e') + ".example.com";
+
+    const std::vector<std::pair<std::string, std::string>> pairs{
+        {"", ""},
+        {"", "."},
+        {"", "..."},
+        {"a.", ""},
+        {"a.", "."},
+        {"example.com", "example.com"},
+        {"example.com", ".example.com"},
+        {"example.com", "...example.com"},
+        {"www.example.com", "example.com"},
+        {"www.example.com", ".example.com"},
+        {"www.example.com", "com"},
+        {"a.b.c.example.co.uk", "example.co.uk"},
+        {"a.b.c.example.co.uk", "co.uk"},
+        {"foo.ck", "ck"},
+        {"bar.foo.ck", "foo.ck"},
+        {"www.ck", "www.ck"},
+        {"sub.www.ck", "www.ck"},
+        {"9.example.com", "example.com"},
+        {"1234567890123456.com", "com"},
+        {"1234567890123456.example.com", "example.com"},
+        {"a:b.example.com", "example.com"},
+        {label63 + ".example.com", "example.com"},
+        {long255, "example.com"},
+        {long255, long255},
+        {long256, "example.com"},
+        {long256, long256},
+        {long512, "example.com"},
+        {long1023, "example.com"},
+        {long1023, long1023},
+        {"sub." + long255, long255},
+        {"sub." + long256, long256},
+    };
+    for (const auto& [host, cookie] : pairs) {
+        const int expected = psl_is_cookie_domain_acceptable(nativePsl, host.c_str(), cookie.c_str());
+        const int observed = psl_is_cookie_domain_acceptable_nid_postfix(psl, host.c_str(), cookie.c_str());
+        AssertTrue(observed == expected, "differential cookie domain mismatch");
+    }
+    struct IpCookieCase {
+        const char* host;
+        const char* cookie;
+        int expected;
+        bool address;
+    };
+    const IpCookieCase ipCases[]{
+        {"127.0.0.1", "127.0.0.1", 1, true},
+        {"127.0.0.1", ".127.0.0.1", 1, true},
+        {"127.0.0.1", "0.0.1", 0, true},
+        {"255.255.255.255", "255.255", 0, true},
+        {"256.0.0.1", "0.0.1", 1, false},
+        {"01.2.3.4", "2.3.4", 1, false},
+        {"::1", "::1", 1, true},
+        {"::1", ".::1", 1, true},
+        {"::ffff:192.168.0.1", "::ffff:192.168.0.1", 1, true},
+        {"::ffff:192.168.0.1", "0.1", 0, true},
+        {"::ffff:192.168.0.1", "168.0.1", 0, true},
+        {"::ffff:1.2.3", "2.3", 1, false},
+        {"ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "255.255", 0, true},
+        {"ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", 1, true},
+        {"0ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "255.255", 1, false},
+    };
+    for (const auto& ipCase : ipCases) {
+        const int observed = psl_is_cookie_domain_acceptable_nid_postfix(psl, ipCase.host, ipCase.cookie);
+        AssertTrue(observed == ipCase.expected, "IP cookie domain check mismatch");
+#ifndef _WIN32
+        in6_addr parsed{};
+        const bool hostAddress = ::inet_pton(AF_INET, ipCase.host, &parsed) == 1 || ::inet_pton(AF_INET6, ipCase.host, &parsed) == 1;
+        if (hostAddress == ipCase.address) {
+            const int nativeExpected = psl_is_cookie_domain_acceptable(nativePsl, ipCase.host, ipCase.cookie);
+            AssertTrue(nativeExpected == ipCase.expected, "native libpsl IP cookie domain check mismatch");
+        }
+#endif
+    }
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, long1024.c_str(), "example.com") == 0,
+               "hostnames of 1024 bytes without terminator in window should be rejected");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", long1024.c_str()) == 0,
+               "cookie domains of 1024 bytes without terminator in window should be rejected");
+
+    alignas(4096) char pages[8192]{};
+    const std::string crossHost = "www.example.com";
+    const std::string crossCookie = "example.com";
+    for (std::size_t remain : {std::size_t{1}, std::size_t{5}, std::size_t{15}, std::size_t{16}, std::size_t{32}}) {
+        char* hostPtr = pages + 4096 - remain;
+        std::memcpy(hostPtr, crossHost.c_str(), crossHost.size() + 1);
+        char* cookiePtr = pages + 4096 + 64;
+        std::memcpy(cookiePtr, crossCookie.c_str(), crossCookie.size() + 1);
+        AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, hostPtr, cookiePtr) == 1,
+                   "page-crossing host string should match");
+        std::memcpy(pages + 4096 - remain, crossCookie.c_str(), crossCookie.size() + 1);
+        AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, crossHost.c_str(), pages + 4096 - remain) == 1,
+                   "page-crossing cookie string should match");
+    }
+
+#if defined(__linux__)
+    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    AssertTrue(mapped != MAP_FAILED, "mmap failed for guard page test");
+    AssertTrue(mprotect(static_cast<char*>(mapped) + 4096, 4096, PROT_NONE) == 0, "mprotect failed for guard page");
+    char* endHost = static_cast<char*>(mapped) + 4096 - (crossHost.size() + 1);
+    std::memcpy(endHost, crossHost.c_str(), crossHost.size() + 1);
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, endHost, crossCookie.c_str()) == 1,
+               "host ending right before unmapped page should succeed");
+    char* unterminated = static_cast<char*>(mapped) + 4096 - 4;
+    std::memcpy(unterminated, "abcd", 4);
+    errno = 41;
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, unterminated, crossCookie.c_str()) == 0,
+               "unterminated host hitting guard page should fail cleanly");
+    AssertTrue(errno == 41, "guard page rejection should preserve errno");
+    munmap(mapped, 8192);
+#endif
+}
+
+template<typename TAction>
+void RequireGuestFault(TAction action, const char* exportName) {
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        AssertTrue(std::string(error.what()).find(exportName) != std::string::npos, "guest fault should name the export");
+        return;
+    }
+    AssertTrue(false, "expected GuestFaultError");
+}
+
+void TestGuestStringFaults() {
+    const auto* psl = psl_builtin_nid_postfix();
+    AssertTrue(psl != nullptr, "psl_builtin returned null");
+    auto* unmapped = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+
+    AssertTrue(psl_is_public_suffix_nid_postfix(psl, nullptr) == 1, "null domain is a public suffix");
+    AssertTrue(psl_is_public_suffix2_nid_postfix(psl, nullptr, 1) == 1, "null domain is a public suffix for type 1");
+    AssertTrue(psl_registrable_domain_nid_postfix(psl, nullptr) == nullptr, "null domain has no registrable domain");
+    AssertTrue(psl_unregistrable_domain_nid_postfix(psl, nullptr) == nullptr, "null domain has no unregistrable domain");
+    char* lower = reinterpret_cast<char*>(std::uintptr_t{0x51});
+    AssertTrue(psl_str_to_utf8lower_nid_postfix(nullptr, nullptr, nullptr, &lower) != 0, "null utf8lower input is rejected");
+    AssertTrue(lower == reinterpret_cast<char*>(std::uintptr_t{0x51}), "null utf8lower input leaves the output unchanged");
+
+    struct DomainCase {
+        const char* domain;
+        int publicSuffix;
+        const char* registrable;
+        const char* unregistrable;
+    };
+    const DomainCase valid[]{
+        {"com", 1, nullptr, "com"},
+        {"example.com", 0, "example.com", "com"},
+        {"www.example.com", 0, "example.com", "com"},
+    };
+    for (const auto& entry : valid) {
+        AssertTrue(psl_is_public_suffix_nid_postfix(psl, entry.domain) == entry.publicSuffix, "valid public suffix check");
+        AssertTrue(psl_is_public_suffix2_nid_postfix(psl, entry.domain, 1) == entry.publicSuffix, "valid public suffix2 check");
+        const char* registrable = psl_registrable_domain_nid_postfix(psl, entry.domain);
+        if (entry.registrable == nullptr) AssertTrue(registrable == nullptr, "valid registrable domain is null");
+        else AssertTrue(registrable != nullptr && std::strcmp(registrable, entry.registrable) == 0, "valid registrable domain");
+        const char* unregistrable = psl_unregistrable_domain_nid_postfix(psl, entry.domain);
+        AssertTrue(unregistrable != nullptr && std::strcmp(unregistrable, entry.unregistrable) == 0, "valid unregistrable domain");
+        char* converted = nullptr;
+        AssertTrue(psl_str_to_utf8lower_nid_postfix(entry.domain, nullptr, nullptr, &converted) == 0, "valid utf8lower");
+        AssertTrue(converted != nullptr && std::strcmp(converted, entry.domain) == 0, "valid utf8lower result");
+        psl_free_string_nid_postfix(converted);
+    }
+
+    errno = 37;
+    RequireGuestFault([&] { psl_is_public_suffix_nid_postfix(psl, unmapped); }, "psl_is_public_suffix");
+    RequireGuestFault([&] { psl_is_public_suffix2_nid_postfix(psl, unmapped, 1); }, "psl_is_public_suffix2");
+    RequireGuestFault([&] { psl_registrable_domain_nid_postfix(psl, unmapped); }, "psl_registrable_domain");
+    RequireGuestFault([&] { psl_unregistrable_domain_nid_postfix(psl, unmapped); }, "psl_unregistrable_domain");
+    char* untouched = reinterpret_cast<char*>(std::uintptr_t{0x62});
+    RequireGuestFault([&] { psl_str_to_utf8lower_nid_postfix(unmapped, nullptr, nullptr, &untouched); }, "psl_str_to_utf8lower");
+    AssertTrue(untouched == reinterpret_cast<char*>(std::uintptr_t{0x62}), "unmapped utf8lower input leaves the output unchanged");
+    RequireGuestFault([&] { psl_str_to_utf8lower_nid_postfix("EXAMPLE.COM", nullptr, nullptr, reinterpret_cast<char**>(std::uintptr_t{0x10})); },
+        "psl_str_to_utf8lower");
+    AssertTrue(errno == 37, "guest string faults preserve errno");
+
+    {
+        GuardedBuffer readOnly;
+        std::memcpy(readOnly.Front<char>(), "www.example.com", 16);
+        readOnly.ReadOnly();
+        AssertTrue(psl_is_public_suffix_nid_postfix(psl, readOnly.Front<char>()) == 0, "read-only domain is readable");
+        AssertTrue(std::strcmp(psl_registrable_domain_nid_postfix(psl, readOnly.Front<char>()), "example.com") == 0,
+            "read-only registrable domain");
+        char* converted = nullptr;
+        AssertTrue(psl_str_to_utf8lower_nid_postfix(readOnly.Front<char>(), nullptr, nullptr, &converted) == 0, "read-only utf8lower input");
+        psl_free_string_nid_postfix(converted);
+    }
+    {
+        GuardedBuffer readOnlyOut;
+        char* sentinel = reinterpret_cast<char*>(std::uintptr_t{0x73});
+        std::memcpy(readOnlyOut.Front<char*>(), &sentinel, sizeof(sentinel));
+        readOnlyOut.ReadOnly();
+        RequireGuestFault([&] { psl_str_to_utf8lower_nid_postfix("EXAMPLE.COM", nullptr, nullptr, readOnlyOut.Front<char*>()); },
+            "psl_str_to_utf8lower");
+        char* observed = nullptr;
+        std::memcpy(&observed, readOnlyOut.Front<char*>(), sizeof(observed));
+        AssertTrue(observed == sentinel, "rejected utf8lower write leaves guest bytes intact");
+    }
+
+    const char straddled[] = "www.example.com";
+    {
+        GuardedBuffer crossing;
+        crossing.ReadableAfter();
+        char* place = crossing.At<char>(sizeof(straddled));
+        std::memcpy(place, straddled, sizeof(straddled));
+        AssertTrue(psl_is_public_suffix_nid_postfix(psl, place) == 0, "page-straddling public suffix");
+        AssertTrue(std::strcmp(psl_registrable_domain_nid_postfix(psl, place), "example.com") == 0, "page-straddling registrable domain");
+        AssertTrue(std::strcmp(psl_unregistrable_domain_nid_postfix(psl, place), "com") == 0, "page-straddling unregistrable domain");
+        AssertTrue(psl_is_public_suffix2_nid_postfix(psl, place, 1) == 0, "page-straddling public suffix2");
+        char* converted = nullptr;
+        AssertTrue(psl_str_to_utf8lower_nid_postfix(place, nullptr, nullptr, &converted) == 0, "page-straddling utf8lower");
+        AssertTrue(converted != nullptr && std::strcmp(converted, straddled) == 0, "page-straddling utf8lower result");
+        psl_free_string_nid_postfix(converted);
+    }
+    {
+        GuardedBuffer truncated;
+        char* place = truncated.At<char>(4);
+        std::memcpy(place, "abcd", 4);
+        RequireGuestFault([&] { psl_is_public_suffix_nid_postfix(psl, place); }, "psl_is_public_suffix");
+        RequireGuestFault([&] { psl_is_public_suffix2_nid_postfix(psl, place, 1); }, "psl_is_public_suffix2");
+        RequireGuestFault([&] { psl_registrable_domain_nid_postfix(psl, place); }, "psl_registrable_domain");
+        RequireGuestFault([&] { psl_unregistrable_domain_nid_postfix(psl, place); }, "psl_unregistrable_domain");
+        RequireGuestFault([&] { psl_str_to_utf8lower_nid_postfix(place, nullptr, nullptr, &lower); }, "psl_str_to_utf8lower");
+    }
 }
 
 void TestStringConversionAndFileLoading() {
@@ -122,15 +389,31 @@ void TestStringConversionAndFileLoading() {
     AssertTrue(psl_suffix_wildcard_count_nid_postfix(loadedPsl) == 1, "loaded psl wildcard count mismatch");
     psl_free_nid_postfix(loadedPsl);
 
-    FileStream* fp = fopen_nid_postfix(datPath, "r");
-    AssertTrue(fp != nullptr, "cannot reopen the test list through the guest stdio");
-    NKWebKit::GuestPslCtx* fpPsl = psl_load_fp_nid_postfix(fp);
-    AssertTrue(feof_nid_postfix(fp) != 0, "psl_load_fp should read the guest stream to its end");
-    AssertTrue(fclose_nid_postfix(fp) == 0, "guest fclose failed");
-    AssertTrue(psl_load_fp_nid_postfix(nullptr) == nullptr, "psl_load_fp of a null stream should fail");
-    AssertTrue(fpPsl != nullptr, "psl_load_fp failed");
-    AssertTrue(psl_is_public_suffix_nid_postfix(fpPsl, "org") == 1, "fp psl 'org' failed");
-    psl_free_nid_postfix(fpPsl);
+    {
+        const ScopedHostWriteHook hostWriteHook;
+        auto* unmapped = reinterpret_cast<FileStream*>(std::uintptr_t{0x10});
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmapped);
+        g_expectedHostWriteHits = 0;
+        errno = 37;
+        AssertTrue(psl_load_fp_nid_postfix(unmapped) == nullptr, "psl_load_fp of an unmapped stream should fail");
+        AssertTrue(g_expectedHostWriteHits == 1, "unmapped psl_load_fp check should open HostWrite");
+        AssertTrue(errno == 37, "rejected psl_load_fp should preserve errno");
+
+        FileStream* fp = fopen_nid_postfix(datPath, "r");
+        AssertTrue(fp != nullptr, "cannot reopen the test list through the guest stdio");
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(fp);
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        NKWebKit::GuestPslCtx* fpPsl = psl_load_fp_nid_postfix(fp);
+        AssertTrue(errno == EBUSY, "psl_load_fp should preserve host errno");
+        AssertTrue(g_expectedHostWriteHits == 1, "psl_load_fp should open HostWrite for the guest stream");
+        AssertTrue(feof_nid_postfix(fp) != 0, "psl_load_fp should read the guest stream to its end");
+        AssertTrue(fclose_nid_postfix(fp) == 0, "guest fclose failed");
+        AssertTrue(psl_load_fp_nid_postfix(nullptr) == nullptr, "psl_load_fp of a null stream should fail");
+        AssertTrue(fpPsl != nullptr, "psl_load_fp failed");
+        AssertTrue(psl_is_public_suffix_nid_postfix(fpPsl, "org") == 1, "fp psl 'org' failed");
+        psl_free_nid_postfix(fpPsl);
+    }
 
     NKWebKit::GuestPslCtx* latestPsl = psl_latest_nid_postfix(datPath);
     AssertTrue(latestPsl != nullptr, "psl_latest failed");
@@ -246,6 +529,8 @@ int main() {
     if (!paths || !selection) return 1;
     TestBuiltinMetadata();
     TestSuffixAndRegistrableDomain();
+    TestCookieDomainDifferential();
+    TestGuestStringFaults();
     TestStringConversionAndFileLoading();
     std::printf("Psl tests passed.\n");
     return 0;

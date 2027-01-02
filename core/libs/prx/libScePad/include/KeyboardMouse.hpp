@@ -56,6 +56,7 @@ private:
 
 struct InputRequests {
     bool toggleFullscreen = false;
+    bool toggleBorderless = false;
     bool togglePerformanceOverlay = false;
     bool screenshot = false;
     bool showPadStatus = false;
@@ -73,16 +74,18 @@ public:
 
     explicit KeyboardMouse(InputConfiguration configuration);
     void Replace(InputConfiguration next);
-    InputRequests HandleEvent(const SDL_Event& event, Clock::time_point now);
+    InputRequests HandleEvent(const SDL_Event& event, Clock::time_point now, bool allowPadToggles = true);
     InputRequests PadChordRequests(std::uint32_t buttons);
     bool Advance(Clock::time_point now);
-    void SetMouseMode(bool enabled);
+    void SetMouseMode(bool enabled, Clock::time_point now = Clock::now());
     void SetMouseTouchpad(bool enabled);
+    bool HasPendingMouseTouch() const { return mouseTouchChanged && mouseTouch.has_value(); }
     void SetMouseGyro(bool enabled);
     void SetViewport(int width, int height);
-    void SetTitleReadsMouse(bool reads);
+    bool SetTitleReadsMouse(bool reads, Clock::time_point now);
     void Release();
     bool MouseMode() const;
+    const char* MouseModeShortcut(bool guestReadsMouse) const;
     PadInputState Compose(const PadInputState& controller) const;
     const InputConfiguration& Configuration() const;
 
@@ -95,11 +98,15 @@ private:
     StickInput stickInput() const;
     std::array<double, 2> triggerTargets() const;
     bool advanceAxes(Clock::time_point now);
+    bool releaseMouseBindings(Clock::time_point now);
+    void clearMouseGyroMotion();
     bool isToggleBinding(const InputBinding& binding) const;
     bool bindingHeld(std::size_t index) const;
+    bool turboOn(std::size_t index) const;
 
     InputConfiguration configuration;
     std::vector<bool> pressed;
+    std::vector<Clock::time_point> pressedAt;
     std::vector<Clock::time_point> wheelReleaseTimes;
     ToggleLatch toggles;
     MouseStick mouse;
@@ -119,7 +126,9 @@ private:
     int viewportWidth = 0;
     int viewportHeight = 0;
     std::optional<PadTouchPoint> mouseTouch;
+    bool mouseTouchChanged = false;
     std::optional<PadTouchPoint> touchAt(int x, int y) const;
+    void setMouseTouch(std::optional<PadTouchPoint> next);
     std::uint32_t padButtons = 0;
 };
 

@@ -1,5 +1,6 @@
 #include "prx/libSceHmd2/include/Api.hpp"
 #include "ProcessParametersFixture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "prx/libSceHmd/Hmd.hpp"
 #include "prx/libSceHmd2/Hmd2.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -48,6 +49,38 @@ void TestParameterSubmissionWithoutSession() {
     parameter.layers = reinterpret_cast<const Hmd2::ReprojectionLayer*>(layer.data());
     parameter.layerCount = 1;
     Require(sceHmd2ReprojectionSetParam(16, 1, &parameter, 0) == Hmd2::VideoOutInvalidIndex, "parameter submission with one layer without a reprojection session");
+}
+
+void TestLayerHeadPose() {
+    namespace Hmd = AgcDriver::Hmd;
+    constexpr std::array<float, 7> pose{1.0f, 2.0f, 3.0f, 0.0f, 0.6f, 0.0f, 0.8f};
+    alignas(8) std::array<std::uint8_t, 328> layer{};
+    std::memcpy(layer.data() + 0x68, pose.data(), sizeof(pose));
+    Hmd::SetSession(true);
+    Hmd::SetVrMode(true);
+    AgcDriverHmdTrackHead_nid_no_patch(true);
+    Require(Hmd::RegisterBuffer(0, {0x10000, 0x8000000000000000ull, 64, 64}), "the headset buffer was not registered");
+    std::uint64_t frame = 0;
+    const auto shown = [&](const void* layers, std::int32_t count) {
+        Hmd2::ReprojectionParameter parameter{};
+        parameter.layers = static_cast<const Hmd2::ReprojectionLayer*>(layers);
+        parameter.layerCount = count;
+        ++frame;
+        errno = 71;
+        Require(sceHmd2ReprojectionSetParam(0, frame, &parameter, 0) == 0 && errno == 71, "parameter submission of a registered buffer set");
+        Hmd::Flip(0, frame);
+        const auto current = Hmd::Current();
+        Require(current.has_value(), "a submitted buffer set is not shown after its flip");
+        return current->head;
+    };
+    const auto head = shown(layer.data(), 1);
+    Require(head && std::memcmp(head->position, pose.data(), sizeof(head->position)) == 0 && std::memcmp(head->orientation, pose.data() + 3, sizeof(head->orientation)) == 0, "the head pose is not the one at 0x68 of the first layer");
+    Require(!shown(layer.data(), 0), "a head pose was read without a layer");
+    Require(!shown(reinterpret_cast<const void*>(std::uintptr_t{0x10}), 1), "an unreadable layer gave a head pose");
+    Hmd::UnregisterBuffer(0);
+    AgcDriverHmdTrackHead_nid_no_patch(false);
+    Hmd::SetVrMode(false);
+    Hmd::SetSession(false);
 }
 
 void TestCallsWithoutReprojectionSession() {
@@ -390,7 +423,6 @@ void TestGatedCallsInsideReprojectionSession() {
     const Hmd2::MirroringParameter mirroring{memory.data(), memory.data() + 32};
     std::uint64_t time = 0xaaaaaaaaaaaaaaaa;
     Require(!AnswersNoSession([&] { return sceHmd2ReprojectionEnableMirroring(&mirroring); }), "mirroring inside a reprojection session answered as without one");
-    Require(!AnswersNoSession([&] { return sceHmd2ReprojectionGetPredictedDisplayTime(1, &time); }), "predicted display time inside a reprojection session answered as without one");
     Require(!AnswersNoSession([&] { return sceHmd2ReprojectionSetRenderConfig(1, 0, 0); }), "render config inside a reprojection session answered as without one");
     Require(!AnswersNoSession([&] { return sceHmd2ReprojectionSetRenderConfig(1ull << 32, 0, 0); }), "render config with the second accepted bit inside a reprojection session answered as without one");
     const Hmd2::MirroringOption option{};
@@ -400,6 +432,9 @@ void TestGatedCallsInsideReprojectionSession() {
     Require(!AnswersNoSession([&] { return sceHmd2ReprojectionSetMirroringOption(&option); }), "mirroring option inside a reprojection session answered as without one");
     for (const std::uint64_t frameId : {0ull, 1ull, 0x123456789ull}) {
         Require(sceHmd2ReprojectionGetPredictedDisplayTime(frameId, nullptr) == Hmd2::ParameterNull, "predicted display time into a null output inside a reprojection session");
+        Require(sceHmd2ReprojectionGetPredictedDisplayTime(frameId, &time) == static_cast<std::int32_t>(0x8A720019),
+            "predicted display time did not report the missing headset inside a reprojection session");
+        Require(time == 0xaaaaaaaaaaaaaaaa, "predicted display time was written without a headset");
     }
     Require(sceHmd2ReprojectionSetRenderConfig(0, 1, 1) == Hmd2::ParameterInvalid, "render config with nonzero reserved arguments inside a reprojection session");
     Require(sceHmd2ReprojectionSetRenderConfig(2, 0, 0) == Hmd2::ParameterInvalid, "render config with a bit outside the accepted ones inside a reprojection session");
@@ -445,6 +480,14 @@ void TestReprojection() {
     initParam.workMemory = work;
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == Hmd2::ParameterNull, "initialization without a display memory");
     initParam.displayMemory = display;
+    initParam.workMemory = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == Hmd2::ParameterNull && errno == 71,
+            "initialization with an unwritable work memory did not report a null parameter");
+    std::array<std::uint8_t, 0x68> statusAfterFailedInit{};
+    Require(sceHmd2ReprojectionGetStatus(reinterpret_cast<Hmd2::ReprojectionStatus*>(statusAfterFailedInit.data())) == Hmd2::ReprojectionNotInitialized,
+            "an unwritable work memory left a reprojection session initialized");
+    initParam.workMemory = work;
     initParam.timingInterval = 0;
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == 0, "initialization did not succeed");
     const auto* state = reinterpret_cast<const Hmd2::ReprojectionState*>(work);
@@ -512,6 +555,7 @@ void TestReprojection() {
     Require(cleared.size == Hmd2::ReprojectionBufferSize && cleared.align == Hmd2::ReprojectionBufferAlign,
             "clearing the positional setting did not restore the work-size answer");
     TestGatedCallsInsideReprojectionSession();
+    AgcDriverHmdSetMonoscopic_nid_no_patch(true);
     Require(sceHmd2ReprojectionTerminate() == 0, "terminate did not succeed");
     TestCallsWithoutReprojectionSession();
     Require(sceHmd2ReprojectionSetTiming(3000) == Hmd2::ReprojectionNotInitialized,
@@ -519,6 +563,7 @@ void TestReprojection() {
     Require(sceHmd2ReprojectionEnableVrMode(Hmd2::OutputMode89_91Hz) == Hmd2::ReprojectionNotInitialized,
             "enabling VR mode after terminate");
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == 0, "re-initialization after terminate");
+    Require(!AgcDriver::Hmd::Monoscopic(), "a new reprojection session kept the previous monoscopic setting");
     Require(state->outputMode == 0 && state->timingUs == Hmd2::ReprojectionTimingDefault,
             "the re-initialized state carries the default timing");
 }
@@ -611,6 +656,7 @@ int main() {
     TestNamedErrorAnswersBeforeInitialize();
     TestRemainingNamedHandlersBeforeInitialize();
     TestWithoutHeadset();
+    TestLayerHeadPose();
     TestReprojection();
     Require(sceHmd2GazeActivateGazeTracking(0) == 0, "gaze activation before initialization");
     Require(sceHmd2ReprojectionGetCurrentOutput(nullptr) == Hmd2::ReprojectionNotInitialized, "reprojection before initialization");

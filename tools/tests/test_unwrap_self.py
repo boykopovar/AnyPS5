@@ -2,11 +2,13 @@ import contextlib
 import errno
 import io
 import os
+import random
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -218,6 +220,61 @@ class UnwrapTest(unittest.TestCase):
         self.assertEqual(data[dynamic[2]:dynamic[2] + dynamic[5]], pattern(11, 0x40)[0x20:])
         self.assertEqual(len(data), library_data[2] + library_data[5])
         self.assertEqual(data[headers[0][2]:headers[0][2] + 0x100], pattern(1, 0x100))
+
+    def test_tls_at_virtual_address_zero_after_a_recorded_segment_keeps_its_template(self):
+        load_payload = (b"the quick brown fox jumps over the lazy dog 012345" * 6)[:0x100]
+        tdata = load_payload[:0x20]
+        library_payload = pattern(11, 0x40)
+        container_marker = pattern(13, 0x20)
+        for library_kind in (SCE_DYNLIBDATA, SCE_COMMENT):
+            for load_flags in (0x800, 0):
+                with self.subTest(library=hex(library_kind), load_flags=hex(load_flags)):
+                    segments = [(PT_LOAD, 5, 0x1000, 0, 0x100, PAGE),
+                                (PT_TLS, 4, 0x900, 0, len(tdata), 8),
+                                (library_kind, 4, 0x300, 0, 0x40, 0x10)]
+                    load_record = (load_flags, 0x800, len(load_payload))
+                    library_record = (0x200800, 0xAA0, 0x40)
+                    payloads = {0x800: load_payload, 0xAA0: library_payload + container_marker}
+                    container = build_container(segments, [load_record, library_record], payloads)
+                    result, output = self.convert(container)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    data, headers = read_program_headers(output)
+                    load, tls, library = headers
+                    self.assertEqual(tls[2], load[2])
+                    self.assertEqual(tls[5:7], (len(tdata), len(tdata)))
+                    self.assertEqual(data[tls[2]:tls[2] + tls[5]], tdata)
+                    self.assertEqual(data[load[2]:load[2] + load[5]], load_payload)
+                    self.assertEqual(data[library[2]:library[2] + library[5]], library_payload)
+                    self.assertEqual((Path(self.directory) / "input.self").read_bytes(), container)
+
+    def test_phdr_at_virtual_address_zero_after_a_recorded_segment_uses_its_load(self):
+        for library_kind in (SCE_DYNLIBDATA, SCE_COMMENT):
+            for load_alignment in (PAGE, 0x40):
+                with self.subTest(library=hex(library_kind), alignment=hex(load_alignment)):
+                    table_size = 3 * 56
+                    segments = [(PT_PHDR, 4, 0x900, 0, table_size, 8),
+                                (PT_LOAD, 5, 0x1000, 0, 0x200, load_alignment),
+                                (library_kind, 4, 0x300, 0, 0x40, 0x10)]
+                    table = b"".join(struct.pack("<IIQQQQQQ", kind, flags, offset, va, va, size, size, align)
+                                     for kind, flags, offset, va, size, align in segments)
+                    load_payload = bytearray(pattern(3, 0x200))
+                    load_payload[0:table_size] = table
+                    load_payload = bytes(load_payload)
+                    records = [(0x100800, 0x800, len(load_payload)), (0x200800, 0xAA0, 0x40)]
+                    payloads = {0x800: load_payload, 0xAA0: pattern(11, 0x40)}
+                    container = build_container(segments, records, payloads)
+                    result, output = self.convert(container)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    data, headers = read_program_headers(output)
+                    phdr, load = headers[:2]
+                    self.assertEqual(phdr[2], load[2])
+                    self.assertEqual(phdr[3], 0)
+                    self.assertEqual(phdr[5], table_size)
+                    self.assertEqual(struct.unpack_from("<Q", data, 0x20)[0], phdr[2])
+                    expected = b"".join(struct.pack("<IIQQQQQQ", *header) for header in headers)
+                    self.assertEqual(data[phdr[2]:phdr[2] + table_size], expected)
+                    self.assertEqual(data[phdr[2] + table_size:load[2] + load[5]], load_payload[table_size:])
+                    self.assertEqual((Path(self.directory) / "input.self").read_bytes(), container)
 
     def test_unsupported_inner_elf_machines_are_refused(self):
         for machine in (0, 3, 40, 183, 0x3E00, 0xFFFF):
@@ -957,6 +1014,46 @@ class UnwrapTest(unittest.TestCase):
                 for header in headers:
                     self.assertLessEqual(header[2] + header[5], len(data))
 
+    def test_truncated_trailing_segment_is_refused(self):
+        for kind in (PT_DYNAMIC, PT_INTERP, SCE_COMMENT, 0x60000042):
+            for stored in (0, 8):
+                with self.subTest(kind=kind, stored=stored):
+                    segments = default_segments() + [(SCE_COMMENT, 4, 0x15A0, 0, 0x20, 0x10),
+                                                     (kind, 4, 0x15C0, 0, 0x10, 1)]
+                    records = default_records() + [(0x302804, 0xAA0, 0x20)]
+                    payloads = dict(default_payloads())
+                    payloads[0xAA0] = pattern(11, 0x20) + pattern(13, stored)
+                    result, output = self.convert(build_container(segments, records, payloads))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("segment 4 does not fit the file", result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_truncated_unrecorded_segment_is_refused(self):
+        for kind in (SCE_COMMENT, 0x60000042):
+            for stored in (0, 8):
+                with self.subTest(kind=kind, stored=stored):
+                    segments = [(PT_LOAD, 1, 0x800, 0x1000, 0x100, PAGE),
+                                (kind, 4, 0x900, 0, 0x10, 1)]
+                    payloads = {0x800: pattern(1, 0x100) + pattern(13, stored)}
+                    result, output = self.convert(build_container(segments, [], payloads))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("segment 1 does not fit the file", result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_truncated_unrecorded_note_and_version_keep_available_bytes(self):
+        for kind in (PT_NOTE, SCE_VERSION):
+            for stored in (0, 8):
+                with self.subTest(kind=kind, stored=stored):
+                    segments = [(PT_LOAD, 1, 0x800, 0x1000, 0x100, PAGE),
+                                (kind, 4, 0x900, 0, 0x10, 1)]
+                    payload = pattern(13, stored)
+                    result, output = self.convert(build_container(segments, [], {0x800: bytes(0x100) + payload}))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    data, headers = read_program_headers(output)
+                    segment = headers[1]
+                    self.assertEqual(segment[5], stored)
+                    self.assertEqual(data[segment[2]:segment[2] + segment[5]], payload)
+
     def test_segments_copied_outside_the_load_segments_keep_their_alignment(self):
         loads = [(PT_LOAD, 1, 0x1234, 0x0, 0x100, PAGE), (PT_LOAD, 4, 0x1500, 0x1000, 0x88, PAGE)]
         records = [(0x2804, 0x800, 0x100), (0x102804, 0xA00, 0x88)]
@@ -1222,6 +1319,13 @@ class UnwrapTest(unittest.TestCase):
         self.assertIn("not a SELF container", result.stderr)
         self.assertFalse(output.exists())
 
+    def test_metadata_elf_marker_does_not_mask_the_inner_elf(self):
+        container = bytearray(build_container(default_segments(), default_records(), default_payloads()))
+        container[0x100:0x104] = b"\x7fELF"
+        result, output = self.convert(bytes(container))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
     def test_a_container_without_an_inner_elf_is_refused(self):
         container = build_container(default_segments(), default_records(), default_payloads(), inner_elf=False)
         result, output = self.convert(container)
@@ -1369,6 +1473,23 @@ class UnwrapTest(unittest.TestCase):
         records = [(0x2804, 0x800, len(first)), (0x402804, offset, plain_size)]
         payloads = {0x800: first, offset: pattern(9, plain_size)}
         return self.convert(build_container(segments, records, payloads))
+
+    def convert_code_and_data(self, code):
+        data = zlib.compress(random.Random(1).randbytes(0x40000), 9)
+        offset = 0x800 + len(code)
+        segments = [(PT_LOAD, 5, 0x1234, 0x0, len(code), PAGE), (PT_LOAD, 6, 0x1500, 0x40000, len(data), PAGE)]
+        records = [(0x2804, 0x800, len(code)), (0x102804, offset, len(data))]
+        return self.convert(build_container(segments, records, {0x800: code, offset: data}))
+
+    def test_a_compressed_data_load_beside_small_plain_code_is_accepted(self):
+        result, output = self.convert_code_and_data(bytes([1, 2, 3, 4]) * 0x800)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+
+    def test_a_compressed_data_load_beside_small_high_entropy_code_is_refused(self):
+        result, output = self.convert_code_and_data(random.Random(2).randbytes(0x2000))
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(output.exists())
 
     def test_a_load_of_exactly_the_large_size_that_looks_encrypted_is_refused(self):
         result, output = self.convert_pair(bytes(range(256)) * 0x10)
@@ -2013,6 +2134,75 @@ class RecordReadTests(unittest.TestCase):
         self.assertEqual(zero_filled, b"")
         self.assertEqual([(header["source"], header["size"]) for header in headers],
                          [(0x800, 0x100), (0xA00, 0x80), (0xA40, 0x10)])
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        container = build_container(default_segments(), default_records(), default_payloads())
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.self"
+            source.write_bytes(container)
+            for options in ([], ["--verbose"]):
+                with self.subTest(options=options):
+                    output = Path(directory) / ("verbose.elf" if options else "plain.elf")
+                    if output.exists():
+                        output.unlink()
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, str(Path(unwrap_self.__file__)),
+                                                 str(source), str(output), *options],
+                                                stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = unwrap_self.sys.stdout
+        try:
+            unwrap_self.sys.stdout = None
+            unwrap_self.write_stdout("output")
+        finally:
+            unwrap_self.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = unwrap_self.sys.stdout
+        try:
+            broken = BrokenPipe()
+            unwrap_self.sys.stdout = broken
+            with mock.patch.object(unwrap_self.os, "open", side_effect=OSError(24, "too many open files")):
+                unwrap_self.write_stdout("output")
+            self.assertIsNot(unwrap_self.sys.stdout, broken)
+            unwrap_self.sys.stdout.flush()
+        finally:
+            unwrap_self.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = unwrap_self.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            unwrap_self.sys.stdout = broken
+            with mock.patch.object(unwrap_self.os, "open", return_value=devnull), \
+                    mock.patch.object(unwrap_self.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                unwrap_self.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(unwrap_self.sys.stdout, broken)
+            unwrap_self.sys.stdout.flush()
+        finally:
+            unwrap_self.sys.stdout = original
 
 
 if __name__ == "__main__":

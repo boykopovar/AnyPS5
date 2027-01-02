@@ -12,10 +12,17 @@
 #include <cstring>
 #include <locale>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 
 
@@ -146,8 +153,33 @@ static void Invalid() {
         std::array<char, 16> buffer;
         buffer.fill('?');
         const std::size_t prefix = units[0] == 'x' ? 1 : 0;
-        Require(JSStringGetUTF8CString_nid_postfix(string, buffer.data(), buffer.size()) == prefix + 1);
+        Require(JSStringGetUTF8CString_nid_postfix(string, buffer.data(), buffer.size()) == 0);
         Require(buffer[prefix] == '\0' && buffer[prefix + 1] == '?');
+        if (prefix == 1) Require(buffer[0] == 'x');
+        buffer.fill('?');
+        Require(JSStringGetUTF8CString_nid_postfix(string, buffer.data(), prefix + 1) == 0);
+        Require(buffer[prefix] == '\0' && buffer[prefix + 1] == '?');
+        JSStringRelease_nid_postfix(string);
+    }
+    {
+        const std::vector<std::uint16_t> units{'x', 'y', 0xD800};
+        auto* string = JSStringCreateWithCharacters_nid_postfix(units.data(), units.size());
+        std::array<char, 8> buffer;
+        buffer.fill('?');
+        Require(JSStringGetUTF8CString_nid_postfix(string, buffer.data(), 2) == 2);
+        Require(buffer[0] == 'x' && buffer[1] == '\0' && buffer[2] == '?');
+        buffer.fill('?');
+        Require(JSStringGetUTF8CString_nid_postfix(string, buffer.data(), 3) == 0);
+        Require(buffer[0] == 'x' && buffer[1] == 'y' && buffer[2] == '\0' && buffer[3] == '?');
+        JSStringRelease_nid_postfix(string);
+    }
+    {
+        const std::vector<std::uint16_t> units{0xD83D, 0xDE00, 0xDBFF, 0xDFFF, 0xD800, 0xDC00, 'z'};
+        auto* string = JSStringCreateWithCharacters_nid_postfix(units.data(), units.size());
+        std::array<char, 16> buffer;
+        buffer.fill('?');
+        Require(JSStringGetUTF8CString_nid_postfix(string, buffer.data(), buffer.size()) == 14);
+        Require(std::memcmp(buffer.data(), "\xF0\x9F\x98\x80\xF4\x8F\xBF\xBF\xF0\x90\x80\x80z", 14) == 0 && buffer[14] == '?');
         JSStringRelease_nid_postfix(string);
     }
     JSStringRelease_nid_postfix(empty);
@@ -184,8 +216,11 @@ static void NullText() {
     Require(!JSStringIsEqualToUTF8CString(text, unmapped));
     auto* unmappedChars = JSStringCreateWithCharacters_nid_postfix(reinterpret_cast<const std::uint16_t*>(0x10), 10);
     Require(JSStringGetLength_nid_postfix(unmappedChars) == 0 && JSStringGetCharactersPtr_nid_postfix(unmappedChars) == nullptr);
+    auto* unmappedHugeChars = JSStringCreateWithCharacters_nid_postfix(reinterpret_cast<const std::uint16_t*>(0x10), 2147483635);
+    Require(JSStringGetLength_nid_postfix(unmappedHugeChars) == 0 && JSStringGetCharactersPtr_nid_postfix(unmappedHugeChars) == nullptr);
     JSStringRelease_nid_postfix(unmappedText);
     JSStringRelease_nid_postfix(unmappedChars);
+    JSStringRelease_nid_postfix(unmappedHugeChars);
     for (auto* string : {nullText, malformed, nullCharacters, empty, emptyCharacters, text}) JSStringRelease_nid_postfix(string);
 }
 
@@ -198,10 +233,150 @@ template<typename Call> static bool Faults(Call call) {
     return false;
 }
 
+template<typename Call> static bool GuestFaults(Call call, const char* name) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+static unsigned char* MapPage() {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(page != nullptr);
+#else
+    void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(page != MAP_FAILED);
+#endif
+    return static_cast<unsigned char*>(page);
+}
+
+static void ProtectReadOnly(void* page) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+}
+
+static void UnmapPage(void* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+}
+
 static void NullHandles() {
-    Require(Faults([] { JSStringRetain_nid_postfix(nullptr); }));
+    errno = 71;
+    Require(Faults([] { JSStringRetain_nid_postfix(nullptr); }) && errno == 71);
     Require(Faults([] { JSStringRelease_nid_postfix(nullptr); }));
     Require(Faults([] { JSStringGetMaximumUTF8CStringSize_nid_postfix(nullptr); }));
+    errno = 71;
+    Require(JSStringGetLength_nid_postfix(nullptr) == 0 && errno == 71);
+    errno = 71;
+    Require(JSStringGetCharactersPtr_nid_postfix(nullptr) == nullptr && errno == 71);
+}
+
+static void UnmappedHandles() {
+    auto* const unmapped = reinterpret_cast<GuestJSString*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(Faults([unmapped] { JSStringRetain_nid_postfix(unmapped); }) && errno == 71);
+    errno = 71;
+    Require(JSStringGetLength_nid_postfix(unmapped) == 0 && errno == 71);
+    errno = 71;
+    Require(JSStringGetCharactersPtr_nid_postfix(unmapped) == nullptr && errno == 71);
+    errno = 71;
+    Require(GuestFaults([unmapped] { JSStringRelease_nid_postfix(unmapped); }, "JSStringRelease_nid_postfix") && errno == 71);
+    errno = 71;
+    Require(GuestFaults([unmapped] { JSStringGetMaximumUTF8CStringSize_nid_postfix(unmapped); }, "JSStringGetMaximumUTF8CStringSize_nid_postfix") && errno == 71);
+    char buffer[8] = {'!', '!', '!', '!', '!', '!', '!', '!'};
+    errno = 71;
+    Require(GuestFaults([&] { JSStringGetUTF8CString_nid_postfix(unmapped, buffer, sizeof(buffer)); }, "JSStringGetUTF8CString_nid_postfix") && errno == 71);
+    Require(buffer[0] == '!');
+    errno = 71;
+    Require(GuestFaults([unmapped] { JSStringIsEqualToUTF8CString(unmapped, nullptr); }, "JSStringIsEqualToUTF8CString") && errno == 71);
+    errno = 71;
+    Require(GuestFaults([unmapped] { JSStringIsEqualToUTF8CString(unmapped, "ok"); }, "JSStringIsEqualToUTF8CString") && errno == 71);
+    auto* string = JSStringCreateWithUTF8CString_nid_postfix("ok");
+    errno = 71;
+    Require(GuestFaults([unmapped, string] { JSStringIsEqual(unmapped, string); }, "JSStringIsEqual") && errno == 71);
+    errno = 71;
+    Require(GuestFaults([unmapped, string] { JSStringIsEqual(string, unmapped); }, "JSStringIsEqual") && errno == 71);
+    errno = 71;
+    Require(JSStringRetain_nid_postfix(string) == string && errno == 71);
+    errno = 71;
+    Require(JSStringGetLength_nid_postfix(string) == 2 && errno == 71);
+    errno = 71;
+    const auto* characters = JSStringGetCharactersPtr_nid_postfix(string);
+    Require(characters != nullptr && characters[0] == 'o' && characters[1] == 'k' && errno == 71);
+    JSStringRelease_nid_postfix(string);
+    JSStringRelease_nid_postfix(string);
+}
+
+static void ReadOnlyHandle() {
+    auto* page = MapPage();
+    auto* string = new (page) GuestJSString();
+    string->references.store(2, std::memory_order_relaxed);
+    string->characters.push_back(0);
+    ProtectReadOnly(page);
+    errno = 71;
+    Require(GuestFaults([string] { JSStringRetain_nid_postfix(string); }, "JSStringRetain_nid_postfix") && errno == 71);
+    Require(string->references.load(std::memory_order_relaxed) == 2);
+    errno = 71;
+    Require(GuestFaults([string] { JSStringRelease_nid_postfix(string); }, "JSStringRelease_nid_postfix") && errno == 71);
+    Require(string->references.load(std::memory_order_relaxed) == 2);
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0);
+#endif
+    string->~GuestJSString();
+    UnmapPage(page);
+}
+
+static void StraddlingHandle() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* const pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* const pages = static_cast<unsigned char*>(mapped);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    auto* const partial = reinterpret_cast<GuestJSString*>(pages + pageSize - 8);
+    auto* valid = JSStringCreateWithUTF8CString_nid_postfix("ok");
+    char buffer[8] = {'!', '!', '!', '!', '!', '!', '!', '!'};
+    errno = 71;
+    Require(GuestFaults([partial] { JSStringGetMaximumUTF8CStringSize_nid_postfix(partial); }, "JSStringGetMaximumUTF8CStringSize_nid_postfix") && errno == 71);
+    errno = 71;
+    Require(GuestFaults([&] { JSStringGetUTF8CString_nid_postfix(partial, buffer, sizeof(buffer)); }, "JSStringGetUTF8CString_nid_postfix") && errno == 71 && buffer[0] == '!');
+    errno = 71;
+    Require(GuestFaults([partial, valid] { JSStringIsEqual(partial, valid); }, "JSStringIsEqual") && errno == 71);
+    errno = 71;
+    Require(GuestFaults([partial, valid] { JSStringIsEqual(valid, partial); }, "JSStringIsEqual") && errno == 71);
+    errno = 71;
+    Require(GuestFaults([partial] { JSStringIsEqualToUTF8CString(partial, nullptr); }, "JSStringIsEqualToUTF8CString") && errno == 71);
+    errno = 71;
+    Require(GuestFaults([partial] { JSStringIsEqualToUTF8CString(partial, "ok"); }, "JSStringIsEqualToUTF8CString") && errno == 71);
+    JSStringRelease_nid_postfix(valid);
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(mapped, pageSize * 2) == 0);
+#endif
 }
 
 static void References() {
@@ -284,6 +459,9 @@ int main() {
     Invalid();
     NullText();
     NullHandles();
+    UnmappedHandles();
+    ReadOnlyHandle();
+    StraddlingHandle();
     References();
     Limits();
     MaximumSize();

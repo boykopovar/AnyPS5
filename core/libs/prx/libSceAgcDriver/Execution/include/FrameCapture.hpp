@@ -2,10 +2,14 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_FRAMECAPTURE_HPP
 
 #include "SceShaders.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -53,15 +57,91 @@ struct FrameCall {
 
 enum class FrameMemoryKind : std::uint32_t { Range = 1, Snapshot, Delta, Reference };
 
-enum class FrameRangeKind : std::uint32_t { Watched = 1, Unwatched, Section, Alias, File, Host };
+enum class FrameRangeKind : std::uint32_t { Watched = 1, Unwatched, Section, Alias, File, Host, DirectAlias };
+
+class FrameAliasViews {
+public:
+    void Add(std::uint64_t address, std::uint64_t bytes, std::uint64_t canonical) {
+        if (views.emplace(address, View{address + bytes, canonical}).second) {
+            auto& group = groups[canonical];
+            group.end = canonical + bytes;
+            group.addresses.push_back(address);
+        }
+    }
+
+    std::uint64_t Address(std::uint64_t address) const {
+        const auto next = views.upper_bound(address);
+        if (next != views.begin()) {
+            const auto view = std::prev(next);
+            if (address < view->second.end) return view->second.canonical + (address - view->first);
+        }
+        return address;
+    }
+
+    bool Covers(std::uint64_t address, std::uint64_t bytes) const {
+        const auto next = views.upper_bound(address);
+        if (next == views.begin()) return false;
+        const auto end = std::prev(next)->second.end;
+        return address < end && bytes <= end - address;
+    }
+
+    template <typename Visit>
+    void ForEach(std::uint64_t address, std::uint64_t bytes, Visit&& visit) const {
+        const auto end = address + bytes;
+        auto next = views.upper_bound(address);
+        if (next != views.begin() && address < std::prev(next)->second.end) --next;
+        for (auto begin = address; begin < end;) {
+            if (next != views.end() && next->first <= begin) {
+                const auto stop = std::min(end, next->second.end);
+                visit(next->second.canonical + (begin - next->first), begin - address, stop - begin);
+                begin = stop;
+                ++next;
+            } else {
+                const auto stop = next == views.end() ? end : std::min(end, next->first);
+                visit(begin, begin - address, stop - begin);
+                begin = stop;
+            }
+        }
+    }
+
+    template <typename Visit>
+    void ForEachView(std::uint64_t address, std::uint64_t bytes, Visit&& visit) const {
+        ForEach(address, bytes, [&](auto canonical, auto offset, auto length) {
+            auto group = groups.upper_bound(canonical);
+            if (group == groups.begin() || canonical >= std::prev(group)->second.end) {
+                visit(address + offset, length);
+                return;
+            }
+            --group;
+            for (const auto view : group->second.addresses) visit(view + (canonical - group->first), length);
+        });
+    }
+
+private:
+    struct View {
+        std::uint64_t end;
+        std::uint64_t canonical;
+    };
+    struct Group {
+        std::uint64_t end = 0;
+        std::vector<std::uint64_t> addresses;
+    };
+    std::map<std::uint64_t, View> views;
+    std::map<std::uint64_t, Group> groups;
+};
 
 struct FrameRangeAccess {
     static constexpr std::uint32_t Readable = 1;
     static constexpr std::uint32_t Writable = 2;
     static constexpr std::uint32_t Gpu = 4;
+    static constexpr std::uint32_t GpuWritable = 8;
+    static constexpr std::uint32_t AliasWatched = 16;
+    static constexpr std::uint32_t AliasUnread = 32;
 };
 
 struct FrameMemoryChunk {
+    static constexpr std::uint32_t NoAccess = 0x01;
+
     FrameMemoryKind kind = FrameMemoryKind::Range;
     FrameRangeKind rangeKind = FrameRangeKind::Watched;
     std::uint32_t protection = 0;
@@ -72,6 +152,17 @@ struct FrameMemoryChunk {
     std::uint64_t bytes = 0;
     std::uint64_t compressedBytes = 0;
     std::uint64_t offset = 0;
+
+    bool IsAliasUnread() const {
+        return kind == FrameMemoryKind::Range && (access & FrameRangeAccess::AliasUnread) != 0;
+    }
+
+    bool UnreadAtStart() const {
+        constexpr std::uint32_t ExecuteOnly = 0x10;
+        constexpr std::uint32_t Guarded = 0x100;
+        const auto page = protection & 0xffu;
+        return kind == FrameMemoryKind::Range && (page == NoAccess || page == ExecuteOnly || (protection & Guarded) != 0);
+    }
 };
 
 class FrameCaptureWriter {
@@ -79,18 +170,30 @@ public:
     static constexpr std::string_view CallsName = "calls.bin";
     static constexpr std::string_view MemoryName = "memory.bin";
     static constexpr std::string_view HeaderName = "capture.json";
-    static constexpr std::string_view CallsMagic = "aps5-frame-calls 2\n";
+    static constexpr std::string_view CallsMagic = "aps5-frame-calls 6\n";
+    static constexpr std::string_view CallsMagicV5 = "aps5-frame-calls 5\n";
+    static constexpr std::string_view CallsMagicV2 = "aps5-frame-calls 2\n";
     static constexpr std::string_view CallsMagicV1 = "aps5-frame-calls 1\n";
-    static constexpr std::string_view MemoryMagic = "aps5-frame-memory 1\n";
+    static constexpr std::string_view MemoryMagic = "aps5-frame-memory 2\n";
+    static constexpr std::string_view MemoryMagicV1 = "aps5-frame-memory 1\n";
     static constexpr std::size_t BlockBytes = 64u * 1024u;
     static constexpr std::size_t ChunkBytes = 4u * 1024u * 1024u;
+    static constexpr std::uint64_t CachedDeltaBytes = 512u * 1024u * 1024u;
 
-    explicit FrameCaptureWriter(const std::filesystem::path& directory, int level = 1);
+    struct DeltaCosts {
+        std::uint64_t compared = 0;
+        std::uint64_t evicted = 0;
+        double compareSeconds = 0;
+    };
+
+    static constexpr std::uint32_t CallsVersion = 6;
+
+    explicit FrameCaptureWriter(const std::filesystem::path& directory, int level = 1, std::uint64_t cacheBudget = CachedDeltaBytes, std::uint32_t callsFormat = CallsVersion);
     FrameCaptureWriter(const FrameCaptureWriter&) = delete;
     FrameCaptureWriter& operator=(const FrameCaptureWriter&) = delete;
 
     void WriteCall(const FrameCall& call);
-    void WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access);
+    std::streamoff WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::streamoff replace = -1, std::uint64_t directOffset = 0);
     std::uint64_t WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes);
     void WriteDelta(std::uint64_t group, std::uint64_t completed, std::uint64_t address, std::span<const std::byte> bytes);
     void WriteReference(std::uint64_t index, std::uint64_t address, std::span<const std::byte> pixels);
@@ -98,11 +201,22 @@ public:
 
     std::uint64_t RawBytes() const;
     std::uint64_t StoredBytes() const;
+    std::uint64_t SharedBytes() const;
+    DeltaCosts Costs() const;
     const std::filesystem::path& Directory() const;
 
 private:
-    void writeChunk(const FrameMemoryChunk& chunk, std::span<const std::byte> payload);
+    using DeltaKey = std::pair<std::uint64_t, std::uint64_t>;
+    struct DeltaPayload {
+        std::uint64_t offset = 0;
+        std::uint64_t compressedBytes = 0;
+        std::shared_ptr<const std::vector<std::byte>> bytes;
+        std::list<DeltaKey>::iterator use;
+    };
+
+    std::uint64_t writeChunk(const FrameMemoryChunk& chunk, std::span<const std::byte> payload, std::uint64_t sharedOffset = 0);
     std::vector<std::byte> compress(std::span<const std::byte> bytes) const;
+    void cacheDelta(const DeltaKey& key, std::uint64_t offset, std::uint64_t compressedBytes, std::shared_ptr<const std::vector<std::byte>> bytes);
 
     std::filesystem::path directory;
     int level;
@@ -111,6 +225,13 @@ private:
     std::ofstream memory;
     std::uint64_t rawBytes = 0;
     std::uint64_t storedBytes = 0;
+    std::uint64_t sharedBytes = 0;
+    std::uint64_t cacheBudget = CachedDeltaBytes;
+    std::uint64_t cachedBytes = 0;
+    DeltaCosts costs;
+    std::uint64_t memoryOffset = 0;
+    std::map<DeltaKey, DeltaPayload> deltaPayloads;
+    std::list<DeltaKey> deltaUses;
     bool finished = false;
 };
 
@@ -139,7 +260,7 @@ private:
     std::vector<FrameCall> calls;
     std::vector<FrameMemoryChunk> chunks;
     std::string header;
-    std::uint32_t version = 2;
+    std::uint32_t version = FrameCaptureWriter::CallsVersion;
     bool truncated = false;
 };
 

@@ -195,20 +195,28 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t samples = 1) {
+AgcDriver::Graphics::ColorTarget DecodeTargetInfo(std::uint64_t address, std::uint32_t samples, std::uint32_t info) {
     AgcDriver::Registers cx;
-    cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+    cx[0x318] = static_cast<std::uint32_t>(address >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Float16x4Info;
+    cx[0x31c] = info;
     const auto log2 = static_cast<std::uint32_t>(std::countr_zero(samples));
     cx[0x31d] = (log2 << 12u) | (log2 << 15u);
     cx[0x321] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = TiledAttrib3;
-    cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
-    const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.elementBytes == 8 && color.samples == samples && color.bytes * samples == block.bytes, "the 16_16_16_16 float target did not decode as a 256x128 RGBA16F surface");
+    cx[0x390] = static_cast<std::uint32_t>(address >> 40u);
+    return AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+}
+
+AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
+    const auto color = DecodeTargetInfo(address, samples, Float16x4Info);
+    Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.elementBytes == 8 && color.samples == samples && color.bytes * samples == bytes, "the 16_16_16_16 float target did not decode as a 256x128 RGBA16F surface");
     return color;
+}
+
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t samples = 1) {
+    return DecodeTarget(block.Address(), block.bytes, samples);
 }
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, bool alphaToCoverage, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, bool dithered = false, bool sampleMaskExport = false, std::uint8_t ditheredSamples = 8, ShaderRecompiler::SingleSampleDither singleSample = ShaderRecompiler::SingleSampleDither::None) {
@@ -271,6 +279,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     snapshot.prepared->entries.push_back({0, handle});
     fragment.shader.code = snapshot.code;
     fragment.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
+    fragment.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
     fragment.context.pixel->alphaToCoverage = state.alphaToCoverage;
     fragment.context.pixel->ditheredAlphaToCoverage = state.ditheredAlphaToCoverage;
     fragment.context.pixel->ditheredAlphaSamples = state.ditheredAlphaSamples;
@@ -377,6 +386,44 @@ void Check(AgcDriver::VulkanDevice& device, const Block& block, const ColorTarge
                 char detail[160];
                 std::snprintf(detail, sizeof(detail), ": channel %u of pixel (%u, %u) %s the scissor holds half 0x%04x, expected %.6g", channel, x, y, inside ? "inside" : "outside", stored[index + channel], inside ? expected[channel] : FromHalf(before[index + channel]));
                 throw std::runtime_error(what + detail);
+            }
+        }
+    }
+}
+
+void ExportAlphaCoverage(AgcDriver::VulkanDevice& device) {
+    struct Target {
+        const char* name;
+        std::uint32_t info;
+        std::uint8_t mapping;
+        std::uint32_t elementBytes;
+    };
+    constexpr std::array<Target, 8> targets{{
+        {"16_16_16_16 float ALT", 0x0f30u, 0xc6, 8}, {"16_16_16_16 float STD_REV", 0x1730u, 0x1b, 8}, {"16_16_16_16 float ALT_REV", 0x1f30u, 0x93, 8}, {"16_16 float ALT", 0x0f14u, 0xec, 4},
+        {"16 float ALT_REV", 0x1f08u, 0xe7, 2}, {"11_11_10 float STD", 0x071cu, 0xe4, 4}, {"11_11_10 float STD_REV", 0x171cu, 0xc6, 4}, {"4_4_4_4 unorm STD_REV", 0x104cu, 0x1b, 2},
+    }};
+    for (const auto& target : targets) {
+        const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, target.elementBytes);
+        Block block(layout.Bytes());
+        const auto color = DecodeTargetInfo(block.Address(), 1, target.info);
+        Require(color.componentMapping == target.mapping && color.elementBytes == target.elementBytes && color.bytes == block.bytes, std::string(target.name) + " did not decode with its component order");
+        for (const auto exportFormat : {Float32Export, Float16Export}) {
+            for (const bool covered : {true, false}) {
+                const Color source = covered ? Color{0.25f, 0.25f, 0.25f, 0.75f} : Color{0.75f, 0.75f, 0.75f, 0.25f};
+                const auto render = [&](bool alphaToCoverage) {
+                    std::memset(block.data, 0x35, block.bytes);
+                    Draw(device, color, alphaToCoverage, exportFormat, Program(source, exportFormat));
+                    programCount = 0;
+                    return ReadBack(device, block);
+                };
+                const auto opaque = render(false);
+                const auto tested = render(true);
+                const std::vector<std::uint16_t> background(opaque.size(), 0x3535u);
+                Require(opaque != background, std::string(target.name) + ": the draw without alpha-to-coverage wrote nothing");
+                if (tested == (covered ? opaque : background)) continue;
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), ": alpha-to-coverage with export format %u, alpha %.2f and color %.2f did not %s the pixels", exportFormat, source[3], source[0], covered ? "write" : "discard");
+                throw std::runtime_error(target.name + std::string(detail));
             }
         }
     }
@@ -769,6 +816,50 @@ void DccSrgbClearTests(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     }
 }
 
+void Dcc565ClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    constexpr std::uint32_t Color565Info = 0x9040u;
+    std::vector<std::unique_ptr<Block>> blocks;
+    struct ClearTargets {
+        AgcDriver::VulkanDevice& device;
+        ~ClearTargets() {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            device.SubmitRecorded(true);
+            device.WaitIdle();
+            AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
+            AgcDriver::Graphics::ClearCachedTextures(device.Device());
+        }
+    } clearTargets{device};
+    for (const auto samples : {2u, 4u, 8u}) {
+        if (selectedSamples != 0 && samples != selectedSamples) continue;
+        for (const auto& [key, expected] : {std::pair{std::uint8_t{0x00}, std::uint16_t{0x0000u}}, std::pair{std::uint8_t{0xc0}, std::uint16_t{0xffffu}}}) {
+            blocks.push_back(std::make_unique<Block>(layout.Bytes() * samples));
+            auto& source = *blocks.back();
+            std::memset(source.data, 0x5a, source.bytes);
+            blocks.push_back(std::make_unique<Block>(BlockBytes));
+            auto& metadata = *blocks.back();
+            std::memset(metadata.data, key, metadata.bytes);
+            auto target = DecodeTargetInfo(source.Address(), samples, Color565Info);
+            target.dccAddress = metadata.Address();
+            target.dccPipeAligned = true;
+            Draw(device, target, false, Float32Export, Program(Color{0.25f, 0.5f, 0.75f, 0.125f}, Float32Export, 0u), false, true);
+            blocks.push_back(std::make_unique<Block>(layout.Bytes()));
+            auto& resolved = *blocks.back();
+            std::memset(resolved.data, 0xa5, resolved.bytes);
+            AgcDriver::Graphics::ColorMetadataPass pass{};
+            pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
+            pass.source = target;
+            pass.targets = {DecodeTargetInfo(resolved.Address(), 1u, Color565Info)};
+            device.ColorMetadataPass(pass);
+            const auto stored = ReadBack(device, resolved);
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < Width; ++x) Require(stored[layout.Offset(x, y) / 2u] == expected, "a multisampled 5_6_5 DCC clear did not resolve to its clear color");
+            }
+            programCount = 0;
+        }
+    }
+}
+
 void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     const auto expectRange = [](std::string_view message, const char* plane, std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
@@ -818,8 +909,10 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
                     for (std::uint32_t channel = 0; channel < 4; ++channel) initial[channel] = channel == (alphaOnMsb ? 3u : 0u) ? static_cast<float>(alphaOne) : static_cast<float>(colorOne);
                     if (code == 0x20u) initial = {0.125f, 0.5f, 0.75f, 1.0f};
                     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
-                    if (cmaskMode != 0) device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
+                    const auto decompress = cmaskMode != 0 ? AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress : AgcDriver::Graphics::ColorMetadataPass::Mode::DccDecompress;
+                    device.ColorMetadataPass({decompress, {target}});
                     Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+                    if (cmaskMode == 0) device.ColorMetadataPass({decompress, {target}});
                     if (cmaskMode != 0) {
                         auto recolored = target;
                         recolored.clearWords = {0x3c003c00u, 0x3c003c00u};
@@ -1187,6 +1280,81 @@ void DccRefillTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSampl
     }
 }
 
+void DccQueuedWriteTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
+    std::vector<std::unique_ptr<Block>> blocks;
+    struct ClearTargets {
+        AgcDriver::VulkanDevice& device;
+        ~ClearTargets() {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            device.SubmitRecorded(true);
+            device.WaitIdle();
+            AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
+            AgcDriver::Graphics::ClearCachedTextures(device.Device());
+        }
+    } clearTargets{device};
+    const auto allocate = [&](std::size_t bytes, int value) -> const Block& {
+        blocks.push_back(std::make_unique<Block>(bytes));
+        std::memset(blocks.back()->data, value, bytes);
+        return *blocks.back();
+    };
+    const auto queueFill = [&](const Block& plane, std::uint32_t value) {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint32_t, 4> pattern{value, value, value, value};
+        Require(device.FillBuffer(plane.Address(), plane.bytes, pattern), "the fill of a multisampled DCC target's memory was not recorded on the GPU");
+        const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+        Require(recorder != nullptr && recorder->PendingWriteOverlaps(plane.Address(), plane.bytes), "the fill of a multisampled DCC target's memory landed before the target was used");
+    };
+    const Color written{0.25f, 0.25f, 0.25f, 0.25f};
+    for (const auto samples : {2u, 4u, 8u}) {
+        if (selectedSamples != 0 && samples != selectedSamples) continue;
+        for (const bool fmasked : {false, true}) {
+            if (fmasked && samples == 4u) continue;
+            const auto* queued = &allocate(layout.Bytes() * samples, 0);
+            auto target = DecodeTarget(*queued, samples);
+            target.dccAddress = allocate(BlockBytes, 0xc0).Address();
+            target.dccPipeAligned = true;
+            target.dccAlphaOnMsb = true;
+            if (fmasked) {
+                target.cmaskAddress = allocate(BlockBytes, 0xcc).Address();
+                target.cmaskBytes = AgcDriver::Graphics::CmaskBytes(Width, Height);
+                target.cmaskFastClear = true;
+                queued = &allocate(samples == 8u ? 2u * BlockBytes : BlockBytes, 0);
+                target.fmaskAddress = queued->Address();
+            }
+            constexpr std::uint32_t value = 0x11111111u;
+            queueFill(*queued, value);
+            if (fmasked) device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
+            Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+            const auto& resolved = allocate(layout.Bytes(), 0);
+            AgcDriver::Graphics::ColorMetadataPass pass{};
+            pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
+            pass.source = target;
+            pass.targets = {DecodeTarget(resolved)};
+            device.ColorMetadataPass(pass);
+            const auto stored = ReadBack(device, resolved);
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < Width; ++x) {
+                    for (std::uint32_t channel = 0; channel < 4; ++channel) {
+                        const auto expected = x < ScissorWidth ? 1.0f + (written[channel] - 1.0f) / static_cast<float>(samples) : 1.0f;
+                        Require(FromHalf(stored[layout.Offset(x, y) / 2u + channel]) == expected, "a multisampled DCC target over memory with a queued GPU write did not start from its clear color");
+                    }
+                }
+            }
+            for (std::size_t offset = 0; offset < queued->bytes; offset += sizeof(value)) Require(std::memcmp(queued->data + offset, &value, sizeof(value)) == 0, "a GPU write queued before a multisampled DCC target took its memory was lost");
+            queueFill(*queued, 0x22222222u);
+            bool refused = false;
+            try {
+                Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+            } catch (const std::runtime_error& error) {
+                refused = std::string_view(error.what()).find("writes to a resident") != std::string_view::npos;
+            }
+            Require(refused, "a GPU write queued over the memory of a resident multisampled DCC target was not refused");
+            programCount = 0;
+        }
+    }
+}
+
 void DccReplacementTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
 #ifdef _WIN32
     static_cast<void>(device);
@@ -1541,7 +1709,89 @@ void DccPublishGateTests(AgcDriver::VulkanDevice& device) {
     cleanup.Finish();
 }
 
-#ifndef _WIN32
+AgcDriver::Graphics::MapImportGate::Stripes StripesOfRange(std::uint64_t begin, std::uint64_t end) {
+    return AgcDriver::Graphics::MapImportGate::StripesOf(begin, end);
+}
+
+std::uint32_t LowestStripe(const AgcDriver::Graphics::MapImportGate::Stripes& stripes) {
+    for (std::uint32_t index = 0; index < stripes.size(); ++index) {
+        if (stripes[index]) return index;
+    }
+    return static_cast<std::uint32_t>(stripes.size());
+}
+
+std::uint32_t HighestStripe(const AgcDriver::Graphics::MapImportGate::Stripes& stripes) {
+    for (std::uint32_t index = static_cast<std::uint32_t>(stripes.size()); index-- > 0;) {
+        if (stripes[index]) return index;
+    }
+    return 0;
+}
+
+void ResolvePublicationOrderTests(AgcDriver::VulkanDevice& device) {
+    namespace Gate = AgcDriver::Graphics::MapImportGate;
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
+    const std::size_t colorBytes = layout.Bytes() * 4u;
+    const std::size_t stripeBytes = std::size_t{1} << Gate::StripeShift;
+    Require(layout.Bytes() <= stripeBytes, "the resolve destination does not fit below the source's first stripe");
+    std::vector<std::unique_ptr<Block>> blocks;
+    const auto sourceStripes = [&](const Block& block) { return StripesOfRange(block.Address() + stripeBytes, block.Address() + stripeBytes + colorBytes + BlockBytes); };
+    const auto destinationStripes = [&](const Block& block) { return StripesOfRange(block.Address(), block.Address() + layout.Bytes()); };
+    const Block* chosen = nullptr;
+    for (std::uint32_t round = 0; round < 8 && chosen == nullptr; ++round) {
+        blocks.push_back(std::make_unique<Block>(stripeBytes + colorBytes + BlockBytes));
+        const auto held = sourceStripes(*blocks.back());
+        const auto missing = destinationStripes(*blocks.back()) & ~held;
+        if (missing.any() && LowestStripe(missing) < HighestStripe(held)) chosen = blocks.back().get();
+    }
+    Require(chosen != nullptr, "the guest arena gave no resolve destination below a multisampled source in the map-time import gate stripes");
+    const auto source = chosen->Address() + stripeBytes;
+    const auto used = sourceStripes(*chosen) | destinationStripes(*chosen);
+    Require(!used.all(), "the resolve test leaves no free map-time import gate stripe");
+    Gate::Stripes importStripes;
+    importStripes.set(LowestStripe(~used));
+    DccUnwatchCleanup cleanup{device};
+    std::memset(chosen->data, 0, layout.Bytes());
+    std::memset(chosen->data + stripeBytes, 0, colorBytes);
+    std::memset(chosen->data + stripeBytes + colorBytes, 0xc0, BlockBytes);
+    auto target = DecodeTarget(source, colorBytes, 4u);
+    target.dccAddress = source + colorBytes;
+    target.dccPipeAligned = true;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Draw(device, target, false, Float32Export, Program({0.25f, 0.25f, 0.25f, 0.25f}, Float32Export, 1u), false, true);
+    }
+    std::atomic<bool> importHeld{false};
+    std::atomic<bool> importReleased{false};
+    std::atomic<bool> resolveFinished{false};
+    std::jthread import([&] {
+        const Gate::ImportHold hold(importStripes);
+        importHeld.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!resolveFinished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        importReleased.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!importHeld.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(importHeld.load(std::memory_order_acquire), "the map-time import did not take its stripe");
+    const auto before = Gate::CountersForTest();
+    AgcDriver::Graphics::ColorMetadataPass pass{};
+    pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
+    pass.source = target;
+    pass.targets = {DecodeTarget(chosen->Address(), layout.Bytes(), 1u)};
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        device.ColorMetadataPass(pass);
+    }
+    const bool resolvedWhileHeld = !importReleased.load(std::memory_order_acquire);
+    resolveFinished.store(true, std::memory_order_release);
+    import.join();
+    const auto after = Gate::CountersForTest();
+    Require(resolvedWhileHeld, "the resolve waited for a map-time import of an unrelated stripe");
+    Require(after.stripedPublications - before.stripedPublications >= 2, "the resolve did not publish through the map-time import gate stripes");
+    std::printf("multisample resolve: source stripes %u-%u, destination from stripe %u, import on stripe %u, %llu striped publications\n", LowestStripe(sourceStripes(*chosen)), HighestStripe(sourceStripes(*chosen)), LowestStripe(destinationStripes(*chosen)), LowestStripe(importStripes), static_cast<unsigned long long>(after.stripedPublications - before.stripedPublications));
+    cleanup.Finish();
+}
+
 const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (context.hostImportAlignment == 0) return "skipped, the device imports no host memory, so no multisampled DCC plane lies in a compared host import";
@@ -1555,7 +1805,7 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
     } restore{context, decided};
     const auto probe = AgcDriver::Graphics::ProbeImportWriteProtection(context);
     const bool watchedImportsHold = probe.failure == nullptr && probe.writtenAtImport == 0 && probe.writtenAfterSubmit == 0;
-    if (!watchedImportsHold) std::cout << "the watched-import control case is skipped: the device reports watched host memory written when it imports or reads it\n";
+    if (!watchedImportsHold) std::cout << "the watched-import control case is skipped: " << (probe.failure != nullptr ? "the write-watch probe failed at " + std::string(probe.failure) : "the device reports watched host memory written when it imports or reads it") << '\n';
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     std::vector<std::unique_ptr<Block>> blocks;
     struct ClearTargets {
@@ -1568,10 +1818,25 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
             AgcDriver::Graphics::ClearCachedTextures(device.Device());
         }
     } clearTargets{device};
+#ifdef _WIN32
+    blocks.push_back(std::make_unique<Block>(BlockBytes));
+    {
+        const auto& settled = *blocks.back();
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(AgcDriver::Graphics::HostImportFor(context, settled.Address(), settled.bytes) != nullptr, "the host import of the settle check failed");
+        if (AgcDriver::Graphics::WatchedAfterSettle(context, settled.Address(), settled.bytes)) return "skipped, the device reports settled host imports that return to the write watch, so none of them stays compared";
+    }
+#endif
     const auto expectRange = [](std::string_view message, const char* plane, std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
         char detail[160];
         std::snprintf(detail, sizeof(detail), "(%s range 0x%llx+0x%zx, %u samples)", plane, static_cast<unsigned long long>(address), bytes, samples);
         Require(message.find(detail) != std::string_view::npos, "a refusal over a compared host import did not identify the affected plane, range and sample count");
+    };
+    const auto importAlone = [&](const Block& block) {
+        AgcDriver::Graphics::SetHostImportMaxBytes(block.bytes);
+        const auto* import = AgcDriver::Graphics::HostImportFor(context, block.Address(), block.bytes);
+        AgcDriver::Graphics::SetHostImportMaxBytes(0);
+        return import;
     };
     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
     const Color initial{0.0f, 0.0f, 0.0f, 1.0f};
@@ -1616,12 +1881,12 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
                 std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
                 for (std::size_t plane = 0; plane < planes.size(); ++plane) {
                     if ((mode == 6 && plane != 1) || mode == 8) continue;
-                    const auto* import = AgcDriver::Graphics::HostImportFor(context, planes[plane].first->Address(), planes[plane].first->bytes);
+                    const auto* import = importAlone(*planes[plane].first);
                     Require(import != nullptr, "the host import of a multisampled DCC plane failed");
                     Require(import->unwatched != watchedImports && AgcDriver::GuestMemory::Watched(planes[plane].first->Address(), planes[plane].second) == watchedImports, "a host import of a multisampled DCC plane did not take the write-watch mode the test set");
                 }
                 if (fmask != nullptr) {
-                    const auto* import = AgcDriver::Graphics::HostImportFor(context, fmask->Address(), fmask->bytes);
+                    const auto* import = importAlone(*fmask);
                     Require(import != nullptr && import->unwatched && !AgcDriver::GuestMemory::Watched(fmask->Address(), fmask->bytes), "the host import of the FMASK plane was not compared");
                 }
                 if (mode == 8) {
@@ -1703,23 +1968,22 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
     }
     return nullptr;
 }
-#endif
 
 int main(int argc, char** argv) {
     try {
         std::unique_lock setup(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
-        if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate")) setup.lock();
+        if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate" || std::string_view(argv[1]) == "--resolve-publication-order")) setup.lock();
         const auto device = OpenVulkanTestDevice();
         if (setup.owns_lock()) setup.unlock();
         if (!device) return VulkanTestSkipped;
-        if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate")) {
+        if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate" || std::string_view(argv[1]) == "--resolve-publication-order")) {
             if (!AgcDriver::GuestMemory::WriteWatched()) {
                 std::puts("skipped, multisample DCC unwatch tests require the guest write watch");
                 return VulkanTestSkipped;
             }
             const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
             const bool unwatch = std::string_view(argv[1]) == "--dcc-unwatch";
-            if (!unwatch && context.hostImportAlignment == 0) {
+            if (std::string_view(argv[1]) == "--dcc-publish-gate" && context.hostImportAlignment == 0) {
                 std::puts("skipped, host imports are unavailable for the multisample DCC publication gate test");
                 return VulkanTestSkipped;
             }
@@ -1735,6 +1999,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--dcc-publish-gate") {
             DccPublishGateTests(*device);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--resolve-publication-order") {
+            ResolvePublicationOrderTests(*device);
             return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--dcc-srgb-clear") {
@@ -1754,8 +2022,10 @@ int main(int argc, char** argv) {
             const auto samples = argc == 2 ? 0u : std::string_view(argv[2]) == "2" ? 2u : std::string_view(argv[2]) == "4" ? 4u : std::string_view(argv[2]) == "8" ? 8u : 0u;
             Require(argc == 2 || samples != 0, "unknown DCC test sample count");
             try {
+                Dcc565ClearTests(*device, samples);
                 DccFastClearTests(*device, samples);
                 DccRefillTests(*device, samples);
+                DccQueuedWriteTests(*device, samples);
                 DccReplacementTests(*device, samples);
                 DccImportWindowTests(*device, samples);
             } catch (const std::runtime_error& error) {
@@ -1769,10 +2039,6 @@ int main(int argc, char** argv) {
         if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--dcc-compared-import") {
             const auto samples = argc == 2 ? 0u : std::string_view(argv[2]) == "2" ? 2u : std::string_view(argv[2]) == "4" ? 4u : std::string_view(argv[2]) == "8" ? 8u : 0u;
             Require(argc == 2 || samples != 0, "unknown DCC test sample count");
-#ifdef _WIN32
-            std::puts("skipped, Linux comparison mode only: Windows host imports settle on a second queue or keep their write watch");
-            return VulkanTestSkipped;
-#else
             const char* skipped = nullptr;
             try {
                 skipped = DccComparedImportTests(*device, samples);
@@ -1787,7 +2053,6 @@ int main(int argc, char** argv) {
             }
             std::cout << "Multisampled DCC compared host import tests passed\n";
             return 0;
-#endif
         }
         if (argc == 2) {
             const std::string_view arg(argv[1]);
@@ -1879,6 +2144,7 @@ int main(int argc, char** argv) {
             Check(*device, block, layout, before, [&](const Color& destination) { return test.written ? source : destination; }, name);
             programCount = 0;
         }
+        ExportAlphaCoverage(*device);
         const auto harness = DepthFastClearHarness::Compile(*device);
         const Block coveredDepth(BlockBytes);
         const Block discardedDepth(BlockBytes);

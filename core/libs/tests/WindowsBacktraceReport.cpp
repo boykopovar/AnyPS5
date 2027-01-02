@@ -23,6 +23,23 @@ LONG WINAPI EndAfterReport(EXCEPTION_POINTERS* info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+int repeatedFatalCount = 0;
+
+LONG WINAPI ContinueRepeatedFatal(EXCEPTION_POINTERS* info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
+    ++repeatedFatalCount;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+int TestRepeatedFatal() {
+    if (AddVectoredExceptionHandler(0, ContinueRepeatedFatal) == nullptr) return 1;
+    RaiseException(EXCEPTION_ILLEGAL_INSTRUCTION, 0, 0, nullptr);
+    RaiseException(EXCEPTION_ILLEGAL_INSTRUCTION, 0, 0, nullptr);
+    if (repeatedFatalCount != 2) return 1;
+    std::fputs("repeated fatal exceptions reached the next handler\n", stderr);
+    return 0;
+}
+
 [[gnu::noinline]] void FaultHoldingObject() {
     AddVectoredExceptionHandler(0, EndAfterReport);
     auto* object = static_cast<std::uint64_t*>(VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -70,12 +87,23 @@ LONG WINAPI ShrinkSourceInterval(EXCEPTION_POINTERS* info) {
     std::exit(1);
 }
 
+[[gnu::noinline]] void FaultUnderMappingLock(const char* mode) {
+    AddVectoredExceptionHandler(0, EndAfterReport);
+    const auto address = reinterpret_cast<std::uintptr_t>(GuardedSource());
+    std::size_t count = 0;
+    if (std::strcmp(mode, "mappings-read") == 0) GuestArena::GuestArenaComparedPages_nid_no_patch(address, GuardedBytes, nullptr, nullptr);
+    if (std::strcmp(mode, "mappings-write") == 0) GuestArena::GuestArenaAliasRanges_nid_no_patch(address, GuardedBytes, nullptr, 1, &count, nullptr);
+    std::exit(1);
+}
+
 }
 
 int main(int argc, char** argv) {
     if (__error_nid_postfix() == nullptr) return 1;
+    if (argc == 2 && std::strcmp(argv[1], "repeat-fatal") == 0) return TestRepeatedFatal();
     if (argc == 2 && std::strcmp(argv[1], "fault") == 0) FaultHoldingObject();
     if (argc == 2 && std::strncmp(argv[1], "guarded-", 8) == 0) GuardedWildFault(argv[1]);
+    if (argc == 2 && std::strncmp(argv[1], "mappings-", 9) == 0) FaultUnderMappingLock(argv[1]);
     if (argc == 2 && std::strcmp(argv[1], "report") == 0) {
         LibcRegisterFailureReport_nid_no_patch(DroppedReport);
         LibcRegisterFailureReport_nid_no_patch(KeptReport);

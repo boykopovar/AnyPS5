@@ -13,6 +13,7 @@ concurrency:
 
 jobs:
   conventions:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -20,6 +21,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.ref }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Fetch pull request objects without checking out its code
         env:
@@ -31,6 +33,13 @@ jobs:
             sleep $((attempt * 3))
           done
           exit 1
+      - name: Download the files the check reads in one request
+        continue-on-error: true
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff --numstat --no-ext-diff --no-textconv HEAD "$HEAD_SHA" > /dev/null
+          git diff --numstat --no-ext-diff --no-textconv HEAD "$(git merge-base HEAD "$HEAD_SHA")" > /dev/null
       - name: Check conventions with the current base branch script
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

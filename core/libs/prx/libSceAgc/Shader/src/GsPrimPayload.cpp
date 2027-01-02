@@ -18,15 +18,13 @@ constexpr std::uint32_t TwoComponentPayloadBytes = 8u;
 extern "C" {
 
 int APS5_VABI sceAgcGetGsPrimPayload(std::uint32_t* payload, const Shader* gs) {
-    if (payload == nullptr || gs == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": payload or gs is null");
-    }
+    if (payload == nullptr || gs == nullptr) GuestFault_nid_no_patch(__func__);
     Shader shader{};
     if (!GuestCopyIn_nid_no_patch(&shader, gs, sizeof(shader))) {
         throw std::runtime_error(std::string(__func__) + ": gs is not readable");
     }
     if (shader.num_cx_registers != 0 && shader.cx_registers == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": gs->cx_registers is null but num_cx_registers != 0");
+        GuestFault_nid_no_patch(__func__);
     }
 
     std::uint32_t bytes = 0;

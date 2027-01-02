@@ -196,6 +196,12 @@ bool IsVectorAluOpcode(RdnaOpcode opcode) {
         case RdnaOpcode::VRcpF32:
         case RdnaOpcode::VRsqF32:
         case RdnaOpcode::VRsqClampF32:
+        case RdnaOpcode::VMinLegacyF32:
+        case RdnaOpcode::VMaxLegacyF32:
+        case RdnaOpcode::VRcpClampF32:
+        case RdnaOpcode::VRcpLegacyF32:
+        case RdnaOpcode::VRsqLegacyF32:
+        case RdnaOpcode::VLogClampF32:
         case RdnaOpcode::VSqrtF32:
         case RdnaOpcode::VExpF32:
         case RdnaOpcode::VLogF32:
@@ -364,6 +370,8 @@ bool IsVectorAluOpcode(RdnaOpcode opcode) {
         case RdnaOpcode::VDivFixupF32:
         case RdnaOpcode::VRcpF64:
         case RdnaOpcode::VRsqF64:
+        case RdnaOpcode::VRcpClampF64:
+        case RdnaOpcode::VRsqClampF64:
         case RdnaOpcode::VSqrtF64:
         case RdnaOpcode::VTrigPreopF64:
         case RdnaOpcode::VDivScaleF64:
@@ -652,8 +660,246 @@ bool IsScalarMemoryOpcode(RdnaOpcode opcode) {
         case RdnaOpcode::SScratchLoadDwordx2:
         case RdnaOpcode::SScratchLoadDwordx4:
             return true;
+        case RdnaOpcode::SAtomicAdd:
+        case RdnaOpcode::SAtomicAddX2:
+        case RdnaOpcode::SAtomicAnd:
+        case RdnaOpcode::SAtomicAndX2:
+        case RdnaOpcode::SAtomicCmpswap:
+        case RdnaOpcode::SAtomicCmpswapX2:
+        case RdnaOpcode::SAtomicDec:
+        case RdnaOpcode::SAtomicDecX2:
+        case RdnaOpcode::SAtomicInc:
+        case RdnaOpcode::SAtomicIncX2:
+        case RdnaOpcode::SAtomicOr:
+        case RdnaOpcode::SAtomicOrX2:
+        case RdnaOpcode::SAtomicSmax:
+        case RdnaOpcode::SAtomicSmaxX2:
+        case RdnaOpcode::SAtomicSmin:
+        case RdnaOpcode::SAtomicSminX2:
+        case RdnaOpcode::SAtomicSub:
+        case RdnaOpcode::SAtomicSubX2:
+        case RdnaOpcode::SAtomicSwap:
+        case RdnaOpcode::SAtomicSwapX2:
+        case RdnaOpcode::SAtomicUmax:
+        case RdnaOpcode::SAtomicUmaxX2:
+        case RdnaOpcode::SAtomicUmin:
+        case RdnaOpcode::SAtomicUminX2:
+        case RdnaOpcode::SAtomicXor:
+        case RdnaOpcode::SAtomicXorX2:
+        case RdnaOpcode::SBufferAtomicAdd:
+        case RdnaOpcode::SBufferAtomicAddX2:
+        case RdnaOpcode::SBufferAtomicAnd:
+        case RdnaOpcode::SBufferAtomicAndX2:
+        case RdnaOpcode::SBufferAtomicCmpswap:
+        case RdnaOpcode::SBufferAtomicCmpswapX2:
+        case RdnaOpcode::SBufferAtomicDec:
+        case RdnaOpcode::SBufferAtomicDecX2:
+        case RdnaOpcode::SBufferAtomicInc:
+        case RdnaOpcode::SBufferAtomicIncX2:
+        case RdnaOpcode::SBufferAtomicOr:
+        case RdnaOpcode::SBufferAtomicOrX2:
+        case RdnaOpcode::SBufferAtomicSmax:
+        case RdnaOpcode::SBufferAtomicSmaxX2:
+        case RdnaOpcode::SBufferAtomicSmin:
+        case RdnaOpcode::SBufferAtomicSminX2:
+        case RdnaOpcode::SBufferAtomicSub:
+        case RdnaOpcode::SBufferAtomicSubX2:
+        case RdnaOpcode::SBufferAtomicSwap:
+        case RdnaOpcode::SBufferAtomicSwapX2:
+        case RdnaOpcode::SBufferAtomicUmax:
+        case RdnaOpcode::SBufferAtomicUmaxX2:
+        case RdnaOpcode::SBufferAtomicUmin:
+        case RdnaOpcode::SBufferAtomicUminX2:
+        case RdnaOpcode::SBufferAtomicXor:
+        case RdnaOpcode::SBufferAtomicXorX2:
+        case RdnaOpcode::SBufferStoreDword:
+        case RdnaOpcode::SBufferStoreDwordx2:
+        case RdnaOpcode::SBufferStoreDwordx4:
+        case RdnaOpcode::SScratchStoreDword:
+        case RdnaOpcode::SScratchStoreDwordx2:
+        case RdnaOpcode::SScratchStoreDwordx4:
+        case RdnaOpcode::SStoreDword:
+        case RdnaOpcode::SStoreDwordx2:
+        case RdnaOpcode::SStoreDwordx4:
+            return true;
         default:
             return false;
+    }
+}
+
+bool IsScalarMemoryStoreOpcode(RdnaOpcode opcode) {
+    requireClassifiableOpcode(opcode);
+    switch (opcode) {
+        case RdnaOpcode::SStoreDword:
+        case RdnaOpcode::SStoreDwordx2:
+        case RdnaOpcode::SStoreDwordx4:
+        case RdnaOpcode::SScratchStoreDword:
+        case RdnaOpcode::SScratchStoreDwordx2:
+        case RdnaOpcode::SScratchStoreDwordx4:
+        case RdnaOpcode::SBufferStoreDword:
+        case RdnaOpcode::SBufferStoreDwordx2:
+        case RdnaOpcode::SBufferStoreDwordx4:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsScalarMemoryAtomicOpcode(RdnaOpcode opcode) {
+    requireClassifiableOpcode(opcode);
+    switch (opcode) {
+        case RdnaOpcode::SBufferAtomicSwap:
+        case RdnaOpcode::SBufferAtomicCmpswap:
+        case RdnaOpcode::SBufferAtomicAdd:
+        case RdnaOpcode::SBufferAtomicSub:
+        case RdnaOpcode::SBufferAtomicSmin:
+        case RdnaOpcode::SBufferAtomicUmin:
+        case RdnaOpcode::SBufferAtomicSmax:
+        case RdnaOpcode::SBufferAtomicUmax:
+        case RdnaOpcode::SBufferAtomicAnd:
+        case RdnaOpcode::SBufferAtomicOr:
+        case RdnaOpcode::SBufferAtomicXor:
+        case RdnaOpcode::SBufferAtomicInc:
+        case RdnaOpcode::SBufferAtomicDec:
+        case RdnaOpcode::SBufferAtomicSwapX2:
+        case RdnaOpcode::SBufferAtomicCmpswapX2:
+        case RdnaOpcode::SBufferAtomicAddX2:
+        case RdnaOpcode::SBufferAtomicSubX2:
+        case RdnaOpcode::SBufferAtomicSminX2:
+        case RdnaOpcode::SBufferAtomicUminX2:
+        case RdnaOpcode::SBufferAtomicSmaxX2:
+        case RdnaOpcode::SBufferAtomicUmaxX2:
+        case RdnaOpcode::SBufferAtomicAndX2:
+        case RdnaOpcode::SBufferAtomicOrX2:
+        case RdnaOpcode::SBufferAtomicXorX2:
+        case RdnaOpcode::SBufferAtomicIncX2:
+        case RdnaOpcode::SBufferAtomicDecX2:
+        case RdnaOpcode::SAtomicSwap:
+        case RdnaOpcode::SAtomicCmpswap:
+        case RdnaOpcode::SAtomicAdd:
+        case RdnaOpcode::SAtomicSub:
+        case RdnaOpcode::SAtomicSmin:
+        case RdnaOpcode::SAtomicUmin:
+        case RdnaOpcode::SAtomicSmax:
+        case RdnaOpcode::SAtomicUmax:
+        case RdnaOpcode::SAtomicAnd:
+        case RdnaOpcode::SAtomicOr:
+        case RdnaOpcode::SAtomicXor:
+        case RdnaOpcode::SAtomicInc:
+        case RdnaOpcode::SAtomicDec:
+        case RdnaOpcode::SAtomicSwapX2:
+        case RdnaOpcode::SAtomicCmpswapX2:
+        case RdnaOpcode::SAtomicAddX2:
+        case RdnaOpcode::SAtomicSubX2:
+        case RdnaOpcode::SAtomicSminX2:
+        case RdnaOpcode::SAtomicUminX2:
+        case RdnaOpcode::SAtomicSmaxX2:
+        case RdnaOpcode::SAtomicUmaxX2:
+        case RdnaOpcode::SAtomicAndX2:
+        case RdnaOpcode::SAtomicOrX2:
+        case RdnaOpcode::SAtomicXorX2:
+        case RdnaOpcode::SAtomicIncX2:
+        case RdnaOpcode::SAtomicDecX2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsScalarBufferMemoryOpcode(RdnaOpcode opcode) {
+    requireClassifiableOpcode(opcode);
+    switch (opcode) {
+        case RdnaOpcode::SBufferLoadDword:
+        case RdnaOpcode::SBufferLoadDwordx2:
+        case RdnaOpcode::SBufferLoadDwordx4:
+        case RdnaOpcode::SBufferLoadDwordx8:
+        case RdnaOpcode::SBufferLoadDwordx16:
+        case RdnaOpcode::SBufferStoreDword:
+        case RdnaOpcode::SBufferStoreDwordx2:
+        case RdnaOpcode::SBufferStoreDwordx4:
+        case RdnaOpcode::SBufferAtomicSwap:
+        case RdnaOpcode::SBufferAtomicCmpswap:
+        case RdnaOpcode::SBufferAtomicAdd:
+        case RdnaOpcode::SBufferAtomicSub:
+        case RdnaOpcode::SBufferAtomicSmin:
+        case RdnaOpcode::SBufferAtomicUmin:
+        case RdnaOpcode::SBufferAtomicSmax:
+        case RdnaOpcode::SBufferAtomicUmax:
+        case RdnaOpcode::SBufferAtomicAnd:
+        case RdnaOpcode::SBufferAtomicOr:
+        case RdnaOpcode::SBufferAtomicXor:
+        case RdnaOpcode::SBufferAtomicInc:
+        case RdnaOpcode::SBufferAtomicDec:
+        case RdnaOpcode::SBufferAtomicSwapX2:
+        case RdnaOpcode::SBufferAtomicCmpswapX2:
+        case RdnaOpcode::SBufferAtomicAddX2:
+        case RdnaOpcode::SBufferAtomicSubX2:
+        case RdnaOpcode::SBufferAtomicSminX2:
+        case RdnaOpcode::SBufferAtomicUminX2:
+        case RdnaOpcode::SBufferAtomicSmaxX2:
+        case RdnaOpcode::SBufferAtomicUmaxX2:
+        case RdnaOpcode::SBufferAtomicAndX2:
+        case RdnaOpcode::SBufferAtomicOrX2:
+        case RdnaOpcode::SBufferAtomicXorX2:
+        case RdnaOpcode::SBufferAtomicIncX2:
+        case RdnaOpcode::SBufferAtomicDecX2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::uint32_t ScalarMemoryAtomicReturnDwords(RdnaOpcode opcode) {
+    if (!IsScalarMemoryAtomicOpcode(opcode)) return 0u;
+    switch (opcode) {
+        case RdnaOpcode::SBufferAtomicSwapX2:
+        case RdnaOpcode::SBufferAtomicCmpswapX2:
+        case RdnaOpcode::SBufferAtomicAddX2:
+        case RdnaOpcode::SBufferAtomicSubX2:
+        case RdnaOpcode::SBufferAtomicSminX2:
+        case RdnaOpcode::SBufferAtomicUminX2:
+        case RdnaOpcode::SBufferAtomicSmaxX2:
+        case RdnaOpcode::SBufferAtomicUmaxX2:
+        case RdnaOpcode::SBufferAtomicAndX2:
+        case RdnaOpcode::SBufferAtomicOrX2:
+        case RdnaOpcode::SBufferAtomicXorX2:
+        case RdnaOpcode::SBufferAtomicIncX2:
+        case RdnaOpcode::SBufferAtomicDecX2:
+        case RdnaOpcode::SAtomicSwapX2:
+        case RdnaOpcode::SAtomicCmpswapX2:
+        case RdnaOpcode::SAtomicAddX2:
+        case RdnaOpcode::SAtomicSubX2:
+        case RdnaOpcode::SAtomicSminX2:
+        case RdnaOpcode::SAtomicUminX2:
+        case RdnaOpcode::SAtomicSmaxX2:
+        case RdnaOpcode::SAtomicUmaxX2:
+        case RdnaOpcode::SAtomicAndX2:
+        case RdnaOpcode::SAtomicOrX2:
+        case RdnaOpcode::SAtomicXorX2:
+        case RdnaOpcode::SAtomicIncX2:
+        case RdnaOpcode::SAtomicDecX2:
+            return 2u;
+        default:
+            return 1u;
+    }
+}
+
+std::uint32_t ScalarMemoryDataDwords(RdnaOpcode opcode) {
+    switch (opcode) {
+        case RdnaOpcode::SStoreDword:
+        case RdnaOpcode::SScratchStoreDword:
+        case RdnaOpcode::SBufferStoreDword: return 1u;
+        case RdnaOpcode::SStoreDwordx2:
+        case RdnaOpcode::SScratchStoreDwordx2:
+        case RdnaOpcode::SBufferStoreDwordx2: return 2u;
+        case RdnaOpcode::SStoreDwordx4:
+        case RdnaOpcode::SScratchStoreDwordx4:
+        case RdnaOpcode::SBufferStoreDwordx4: return 4u;
+        case RdnaOpcode::SAtomicCmpswap:
+        case RdnaOpcode::SAtomicCmpswapX2:
+        case RdnaOpcode::SBufferAtomicCmpswap:
+        case RdnaOpcode::SBufferAtomicCmpswapX2: return 2u * ScalarMemoryAtomicReturnDwords(opcode);
+        default: return ScalarMemoryAtomicReturnDwords(opcode);
     }
 }
 

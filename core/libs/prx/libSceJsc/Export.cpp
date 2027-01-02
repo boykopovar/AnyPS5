@@ -19,24 +19,55 @@
 
 namespace {
 
-bool GuestTextLength(const char* text, std::size_t& length) {
+bool CopyGuestText(const char* text, std::string& result) {
+    result.clear();
+    const auto base = reinterpret_cast<std::uintptr_t>(text);
     char chunk[4096];
     for (std::size_t offset = 0;;) {
-        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
-        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+        const auto address = base + offset;
+        const std::size_t count = std::min(sizeof(chunk) - address % sizeof(chunk), std::numeric_limits<std::uintptr_t>::max() - address + 1);
         const int savedErrno = errno;
-        const bool read = GuestCopyIn_nid_no_patch(chunk, text + offset, count);
+        const bool read = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count);
         errno = savedErrno;
         if (!read) return false;
         if (const void* end = std::memchr(chunk, 0, count)) {
-            length = offset + static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            const auto part = static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            if (!GuestJSStringValidLength<char8_t>(offset + part)) throw std::length_error("JSString: UTF-8 length above the string limit");
+            result.append(chunk, part);
             return true;
         }
+        if (!GuestJSStringValidLength<char8_t>(offset + count)) throw std::length_error("JSString: UTF-8 length above the string limit");
+        result.append(chunk, count);
         offset += count;
     }
 }
 
+bool AppendGuestCharacters(std::vector<std::uint16_t>& destination, const std::uint16_t* source, std::size_t count) {
+    if (count == 0) return true;
+    const std::size_t totalBytes = count * sizeof(std::uint16_t);
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    if (base == 0 || totalBytes - 1 > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+    std::uint16_t chunk[2048];
+    for (std::size_t units = 0; units < count;) {
+        const auto current = base + units * sizeof(std::uint16_t);
+        const std::size_t pageRemaining = std::size_t{4096} - current % std::size_t{4096};
+        std::size_t stepUnits = pageRemaining / sizeof(std::uint16_t);
+        if (stepUnits == 0) stepUnits = 1;
+        stepUnits = std::min(stepUnits, std::min(std::size(chunk), count - units));
+        const int savedErrno = errno;
+        const bool read = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), stepUnits * sizeof(std::uint16_t));
+        errno = savedErrno;
+        if (!read) return false;
+        destination.insert(destination.end(), chunk, chunk + stepUnits);
+        units += stepUnits;
+    }
+    return true;
+}
+
 bool GuestBufferReadable(const void* address, std::size_t size) {
+    if (size == 0) return true;
+    if (size - 1 > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(address)) return false;
     char chunk[4096];
     for (std::size_t offset = 0; offset < size;) {
         const auto current = reinterpret_cast<std::uintptr_t>(address) + offset;
@@ -48,6 +79,18 @@ bool GuestBufferReadable(const void* address, std::size_t size) {
         offset += step;
     }
     return true;
+}
+
+const GuestJSString* ReadableString(const GuestJSString* string) {
+    return string && GuestBufferReadable(string, sizeof(GuestJSString)) ? string : nullptr;
+}
+
+GuestJSString* WritableString(GuestJSString* string, const char* function) {
+    const int savedErrno = errno;
+    const bool writable = GuestBufferReadable(string, sizeof(GuestJSString)) && GuestWritable_nid_no_patch(string, sizeof(GuestJSString));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(function);
+    return string;
 }
 
 void ZeroGuestObject(void* self, std::size_t size, const char* function) {
@@ -70,15 +113,13 @@ std::unique_ptr<GuestJSString> NullString() {
     return result;
 }
 
-std::unique_ptr<GuestJSString> Decode(const char* text) {
-    if (!text) return NullString();
-    std::size_t length = 0;
-    if (!GuestTextLength(text, length)) return NullString();
-    if (!GuestJSStringValidLength<char8_t>(length)) throw std::length_error("JSString: UTF-8 length above the string limit");
+std::unique_ptr<GuestJSString> DecodeCopied(const std::string& bytes) {
+    if (!GuestJSStringValidLength<char8_t>(bytes.size())) throw std::length_error("JSString: UTF-8 length above the string limit");
     auto result = std::make_unique<GuestJSString>();
     bool ascii = true;
-    const auto* cursor = reinterpret_cast<const unsigned char*>(text);
-    while (*cursor) {
+    const auto* cursor = reinterpret_cast<const unsigned char*>(bytes.data());
+    const auto* const end = cursor + bytes.size();
+    while (cursor < end) {
         std::uint32_t codepoint = *cursor++;
         if (codepoint >= 0x80) ascii = false;
         unsigned following = 0;
@@ -101,7 +142,7 @@ std::unique_ptr<GuestJSString> Decode(const char* text) {
         }
         while (following > 0) {
             --following;
-            if ((*cursor & 0xC0) != 0x80) {
+            if (cursor >= end || (*cursor & 0xC0) != 0x80) {
                 result->nullString = true;
                 break;
             }
@@ -123,10 +164,20 @@ std::unique_ptr<GuestJSString> Decode(const char* text) {
     return result;
 }
 
-bool Equal(const GuestJSString* first, const GuestJSString* second) {
+std::unique_ptr<GuestJSString> Decode(const char* text) {
+    if (!text) return NullString();
+    std::string copied;
+    if (!CopyGuestText(text, copied)) return NullString();
+    return DecodeCopied(copied);
+}
+
+bool Equal(const GuestJSString* first, const GuestJSString* second, const char* function) {
     if (first == second) return true;
     if (!first || !second) return false;
-    return first->nullString == second->nullString && first->characters == second->characters;
+    const auto* const checkedFirst = ReadableString(first);
+    const auto* const checkedSecond = ReadableString(second);
+    if (!checkedFirst || !checkedSecond) GuestFault_nid_no_patch(function);
+    return checkedFirst->nullString == checkedSecond->nullString && checkedFirst->characters == checkedSecond->characters;
 }
 
 }
@@ -136,9 +187,8 @@ extern "C" {
 GuestJSString* APS5_VABI JSStringCreateWithCharacters_nid_postfix(const std::uint16_t* characters, std::size_t count) {
     if (!characters) return NullString().release();
     if (!GuestJSStringValidLength<char16_t>(count)) throw std::length_error("JSStringCreateWithCharacters: length above the string limit");
-    if (count && !GuestBufferReadable(characters, count * sizeof(std::uint16_t))) return NullString().release();
     auto string = std::make_unique<GuestJSString>();
-    string->characters.assign(characters, characters + count);
+    if (count && !AppendGuestCharacters(string->characters, characters, count)) return NullString().release();
     string->characters.push_back(0);
     return string.release();
 }
@@ -149,31 +199,41 @@ GuestJSString* APS5_VABI JSStringCreateWithUTF8CString_nid_postfix(const char* t
 
 GuestJSString* APS5_VABI JSStringRetain_nid_postfix(GuestJSString* string) {
     if (!string) throw std::invalid_argument("JSStringRetain: null string");
-    string->references.fetch_add(1, std::memory_order_relaxed);
-    return string;
+    auto* checked = const_cast<GuestJSString*>(ReadableString(string));
+    if (!checked) throw std::invalid_argument("JSStringRetain: unreadable string");
+    checked = WritableString(checked, __func__);
+    checked->references.fetch_add(1, std::memory_order_relaxed);
+    return checked;
 }
 
 void APS5_VABI JSStringRelease_nid_postfix(GuestJSString* string) {
     if (!string) throw std::invalid_argument("JSStringRelease: null string");
-    if (string->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete string;
+    auto* const checked = WritableString(string, __func__);
+    if (checked->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete checked;
 }
 
 std::size_t APS5_VABI JSStringGetLength_nid_postfix(const GuestJSString* string) {
-    return string ? string->characters.size() - 1 : 0;
+    const auto* checked = ReadableString(string);
+    return checked ? checked->characters.size() - 1 : 0;
 }
 
 const std::uint16_t* APS5_VABI JSStringGetCharactersPtr_nid_postfix(const GuestJSString* string) {
-    return string && !string->nullString ? string->characters.data() : nullptr;
+    const auto* checked = ReadableString(string);
+    return checked && !checked->nullString ? checked->characters.data() : nullptr;
 }
 
 std::size_t APS5_VABI JSStringGetMaximumUTF8CStringSize_nid_postfix(const GuestJSString* string) {
     if (!string) throw std::invalid_argument("JSStringGetMaximumUTF8CStringSize: null string");
-    const auto length = static_cast<std::uint32_t>(string->characters.size() - 1);
+    const auto* const checked = ReadableString(string);
+    if (!checked) GuestFault_nid_no_patch(__func__);
+    const auto length = static_cast<std::uint32_t>(checked->characters.size() - 1);
     return static_cast<std::uint32_t>(length * 3u + 1u);
 }
 
 std::size_t APS5_VABI JSStringGetUTF8CString_nid_postfix(const GuestJSString* string, char* buffer, std::size_t bufferSize) {
     if (!string || !buffer || !bufferSize) return 0;
+    const auto* const checked = ReadableString(string);
+    if (!checked) GuestFault_nid_no_patch(__func__);
     std::array<char, 4096> staging{};
     std::size_t pending = 0;
     std::size_t written = 0;
@@ -191,16 +251,23 @@ std::size_t APS5_VABI JSStringGetUTF8CString_nid_postfix(const GuestJSString* st
         pending = 0;
         return true;
     };
-    const auto count = string->characters.size() - 1;
+    const auto count = checked->characters.size() - 1;
+    bool failed = false;
     for (std::size_t index = 0; index < count; ++index) {
-        std::uint32_t codepoint = string->characters[index];
+        std::uint32_t codepoint = checked->characters[index];
         if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
-            if (index + 1 == count) break;
-            const auto low = string->characters[index + 1];
-            if (low < 0xDC00 || low > 0xDFFF) break;
+            const bool paired = index + 1 < count && checked->characters[index + 1] >= 0xDC00 && checked->characters[index + 1] <= 0xDFFF;
+            if (!paired) {
+                failed = true;
+                break;
+            }
+            const auto low = checked->characters[index + 1];
             codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + low - 0xDC00;
             ++index;
-        } else if (codepoint >= 0xDC00 && codepoint <= 0xDFFF) break;
+        } else if (codepoint >= 0xDC00 && codepoint <= 0xDFFF) {
+            failed = true;
+            break;
+        }
         const std::size_t bytes = codepoint < 0x80 ? 1 : codepoint < 0x800 ? 2 : codepoint < 0x10000 ? 3 : 4;
         if (bytes > bufferSize - 1 - written - pending) break;
         if (bytes > staging.size() - pending && !flush()) return 0;
@@ -215,19 +282,22 @@ std::size_t APS5_VABI JSStringGetUTF8CString_nid_postfix(const GuestJSString* st
     }
     if (pending == staging.size() && !flush()) return 0;
     staging[pending++] = '\0';
-    return flush() ? written : 0;
+    return flush() && !failed ? written : 0;
 }
 
 bool APS5_VABI JSStringIsEqual(const GuestJSString* first, const GuestJSString* second) {
-    return Equal(first, second);
+    return Equal(first, second, __func__);
 }
 
 bool APS5_VABI JSStringIsEqualToUTF8CString(const GuestJSString* string, const char* text) {
-    if (!text) return string && string->nullString;
-    std::size_t length = 0;
-    if (!GuestTextLength(text, length)) return false;
-    const auto other = Decode(text);
-    return Equal(string, other.get());
+    if (!string) return false;
+    const auto* const checked = ReadableString(string);
+    if (!checked) GuestFault_nid_no_patch(__func__);
+    if (!text) return checked->nullString;
+    std::string copied;
+    if (!CopyGuestText(text, copied)) return false;
+    const auto other = DecodeCopied(copied);
+    return Equal(checked, other.get(), __func__);
 }
 
 int APS5_VABI _ZN3JSC7JSProxy13visitChildrenEPNS_6JSCellERNS_11SlotVisitorE() {
@@ -272,10 +342,6 @@ int APS5_VABI _ZN3JSC22JSFinalizationRegistry9deadCountERKN3WTF6LockerINS_10JSCe
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK3WTF6String12toUIntStrictEPbi() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3WTF20ParallelHelperClientC1EONS_6RefPtrINS_18ParallelHelperPoolENS_13DumbPtrTraitsIS2_EEEE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -308,14 +374,6 @@ int APS5_VABI _ZN3JSC2VM14sharedInstanceEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN9Inspector8Protocol16InspectorHelpers24parseEnumValueFromStringINS0_7Runtime20ExecutionContextTypeEEEN3WTF8OptionalIT_EERKNS5_6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN9Inspector8Protocol16InspectorHelpers24parseEnumValueFromStringINS0_4Page16CoordinateSystemEEEN3WTF8OptionalIT_EERKNS5_6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN9Inspector23TargetBackendDispatcher15setPauseOnStartElON3WTF6RefPtrINS1_8JSONImpl6ObjectENS1_13DumbPtrTraitsIS4_EEEE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -324,19 +382,11 @@ int APS5_VABI _ZNK3JSC8Profiler8Database6toJSONEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN9Inspector8Protocol16InspectorHelpers24parseEnumValueFromStringINS0_7Console14ConsoleMessage5LevelEEEN3WTF8OptionalIT_EERKNS6_6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC22resetSuperSamplerStateEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZN3JSC7JSProxy9setTargetERNS_2VMEPNS_14JSGlobalObjectE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase3endEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -349,10 +399,6 @@ int APS5_VABI _ZN9Inspector22RemoteInspectionTarget34pauseWaitingForAutomaticIns
 }
 
 int APS5_VABI _ZN3JSC7Options24ensureOptionsAreCoherentEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -373,10 +419,6 @@ int APS5_VABI _ZN3JSC14setNeverInlineENS_7JSValueE() {
 }
 
 int APS5_VABI _ZN3JSC16getFunctionRealmERNS_2VMEPNS_8JSObjectE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10TextStreamlsERKNS0_30FormatNumberRespectingIntegersE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -464,14 +506,6 @@ int APS5_VABI _ZN3WTF7RunLoop6wakeUpEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3WTF6StringC2ENS_12ASCIILiteralE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF3URLC1ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN9Inspector14InjectedScript14callFunctionOnERN3WTF6StringERKS2_S5_S5_bbRNS1_6RefPtrINS_8Protocol7Runtime12RemoteObjectENS1_13DumbPtrTraitsIS9_EEEERNS1_8OptionalIbEE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -508,15 +542,7 @@ int APS5_VABI _ZN9Inspector25DebuggerBackendDispatcher13setBreakpointElON3WTF6Re
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3WTF10StringImpl8utf8ImplEPKDsjRPcmNS_14ConversionModeE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7bmalloc9Allocator16allocateSlowCaseEmNS_13FailureActionE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI JSWeakObjectMapCreate() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -576,23 +602,11 @@ int APS5_VABI _ZN3JSC6Config23enableRestrictedOptionsEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WTFLogAlwaysV() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC2VM22boundFunctionSpaceSlowEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3WTF3URL24removeFragmentIdentifierEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN9Inspector15RemoteInspector9singletonEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF11writeIndentERNS_10TextStreamEi() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -650,15 +664,7 @@ int APS5_VABI _ZN3JSC2VM18generatorSpaceSlowEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase6lengthEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC8Debugger17resolveBreakpointERNS_10BreakpointEPNS_14SourceProviderE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF8JSONImpl9ArrayBaseD2Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -686,23 +692,11 @@ int APS5_VABI _ZN3WTF7RunLoop14initializeMainEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN9Inspector22RemoteAutomationTargetC2ERKS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN9Inspector15ScriptCallStack6appendERKNS_15ScriptCallFrameE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZN3JSC16callCustomSetterEPNS_14JSGlobalObjectENS_7JSValueEbPNS_8JSObjectES2_S2_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF8JSONImpl5Value8asStringERNS_6StringE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF3URL11setPasswordENS_10StringViewE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1152,10 +1146,6 @@ int APS5_VABI _ZN3JSC4Yarr25unicodeMatchPropertyValueEN3WTF6StringES2_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3JSC4Yarr7replaceERN3WTF6StringERKNS0_17RegularExpressionERKS2_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC4Yarr9interpretEPNS0_15BytecodePatternERKN3WTF6StringEjPj() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -1176,10 +1166,6 @@ int APS5_VABI _ZN3JSC6JSCell11analyzeHeapEPS0_RNS_12HeapAnalyzerE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3JSC6JSCell11getCallDataEPS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC6JSCell12dumpToStreamEPKS0_RN3WTF11PrintStreamE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -1188,15 +1174,7 @@ int APS5_VABI _ZN3JSC6JSCell13estimatedSizeEPS0_RNS_2VME() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3JSC6JSCell16getConstructDataEPS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC6JSCell17customHasInstanceEPNS_8JSObjectEPNS_14JSGlobalObjectENS_7JSValueE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3JSC6JSCell7destroyEPS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1265,14 +1243,6 @@ int APS5_VABI _ZN3JSC7Options14dumpAllOptionsEP7__sFILENS0_9DumpLevelEPKc() {
 }
 
 int APS5_VABI _ZN3JSC7Options9setOptionEPKc() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3JSC8FreeList14initializeBumpEPcj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3JSC8FreeList14initializeListEPNS_8FreeCellEmj() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1348,15 +1318,7 @@ int APS5_VABI _ZN3JSC8evaluateEPNS_14JSGlobalObjectERKNS_10SourceCodeENS_7JSValu
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3JSC9CallFrame15isAnyWasmCalleeEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC9CodeCache5writeERNS_2VME() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1404,55 +1366,7 @@ int APS5_VABI _ZN3WTF10StackTrace8demangleEPv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3WTF10StringImpl17createFromLiteralEPKcj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl17createFromLiteralEPKc() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl18simplifyWhiteSpaceEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl20create8BitIfPossibleEPKDs() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl20createWithoutCopyingEPKDsj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl20createWithoutCopyingEPKhj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl6createEPKh() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl7replaceEDsPS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl7replaceEPS0_S1_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10StringImpl7replaceEjjPS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF10nullStringEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3WTF11Persistence5CoderINS_10AtomStringEE6decodeERNS0_7DecoderE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF11emptyStringEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1497,70 +1411,6 @@ int APS5_VABI _ZN3WTF24acquireLineBreakIteratorENS_10StringViewERKNS_10AtomStrin
 }
 
 int APS5_VABI _ZN3WTF24releaseLineBreakIteratorEP14UBreakIterator() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF4SHA19hexDigestERKSt5arrayIhLm20EE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String23make16BitFrom8BitSourceEPKhm() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String23make8BitFrom16BitSourceEPKDsm() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String6appendEDs() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String6appendEPKDsj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String6appendEPKhj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String6appendERKS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String6appendEh() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String6insertERKS0_j() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String6removeEjj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6String8truncateEj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6StringC1ENS_12ASCIILiteralE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6StringC1EPKDs() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6StringC1EPKh() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6StringC2EPKDs() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF6StringC2EPKh() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1765,54 +1615,6 @@ int APS5_VABI _ZNK3JSC9ClassInfo35hasStaticSetterOrReadonlyPropertiesEv() {
 }
 
 int APS5_VABI _ZNK3WTF10StackTrace4dumpERNS_11PrintStreamEPKc() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF10StringImpl10tryGetUtf8ENS_14ConversionModeE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF10StringImpl18tryGetUtf8ForRangeEjjNS_14ConversionModeE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF10StringView10tryGetUtf8ENS_14ConversionModeE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF6String10tryGetUtf8ENS_14ConversionModeE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF6String10tryGetUtf8Ev() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF6String15stripWhiteSpaceEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF6String18simplifyWhiteSpaceEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF6String25splitAllowingEmptyEntriesERKS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF6String33stripLeadingAndTrailingCharactersEPFbDsE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF6String4utf8Ev() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF6String5splitERKS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK3WTF6String9substringEjj() {
     NotImplemented_nid_no_patch(__func__);
 }
 

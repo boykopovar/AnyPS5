@@ -5,7 +5,8 @@
  * Altered: all 1659 tests of both files are derived; valid tests must give the listed shared secret
  * and invalid tests must fail with an error queued. The 460 acceptable tests (public keys with a
  * non-DER ASN.1 encoding, a compressed point or explicit curve parameters) may be rejected with an
- * error queued, but if the derivation succeeds it must give the listed shared secret.
+ * error queued, but if the derivation succeeds it must give the listed shared secret. The 16 invalid tests
+ * whose public key is on a named curve that libSceLibreSsl cannot build must throw as not implemented.
  *
  * Copyright 2016-2026 The Wycheproof Authors
  *
@@ -38,7 +39,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <initializer_list>
 #include <limits>
 #include <source_location>

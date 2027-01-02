@@ -1,7 +1,7 @@
-import {actions, actionsForInput, chordButtons, defaults, groups, inputFilename, inputTitleId, mouseValues, typesForAction, wheelValues} from './mapping.js';
+import {actions, actionsForInput, asciiTrim, canonicalValue, chordButtons, defaults, groups, inputFilename, inputTitleId, mouseValues, typesForAction, wheelValues} from './mapping.js';
 import {exportableKeys} from './keys.js';
 import {captureKey} from './capture.js';
-import {controllerDestinations, parseIni, sdlControllerButtons, serialize, validate} from './validation.js';
+import {axisDestinations, controllerDestinations, controllerSlots, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
 import {diagnostic, initialLocale, locales, translate} from './i18n.js';
 import {createDropdown} from './dropdown.js';
 
@@ -9,9 +9,33 @@ const byId = id => document.getElementById(id);
 let entries = [];
 let settings = [];
 let controllerRemaps = [];
-const configurationText = () => serialize(entries, settings, controllerRemaps);
-const snapshot = () => JSON.stringify([entries, settings, controllerRemaps]);
+let axisRemaps = [];
+const controllerScopes = ['', ...controllerSlots];
+const scopedSource = (scope, source) => scope ? `${scope}:${source}` : source;
+const scopedSources = sources => controllerScopes.flatMap(scope => sources.map(source => scopedSource(scope, source)));
+const controllerButtonSources = scopedSources(sdlControllerButtons);
+const controllerAxisSources = scopedSources(sdlControllerAxes);
+const configurationText = () => serialize(entries, settings, controllerRemaps, axisRemaps);
+const settingValue = (name, values = settings) => values.find(setting => setting.name === name)?.value ?? '';
+const controllerRemapValue = (button, remaps = controllerRemaps) => remaps.find(remap => remap.button === button)?.destination ?? '';
+const axisRemapValue = (axis, remaps = axisRemaps) => remaps.find(remap => remap.axis === axis)?.destination ?? '';
+const mappingSnapshot = (source = {entries, settings, controllerRemaps, axisRemaps}) => JSON.stringify([
+    actions.flatMap(action => source.entries.filter(entry => entry.action === action)),
+    settingDefinitions.map(({name}) => settingValue(name, source.settings)),
+    controllerButtonSources.map(button => controllerRemapValue(button, source.controllerRemaps)),
+    controllerAxisSources.map(axis => axisRemapValue(axis, source.axisRemaps))
+]);
+const snapshot = () => ({
+    mapping: mappingSnapshot(),
+    titleId: byId('profile-title-id').value
+});
 let savedConfiguration = snapshot();
+const recoveryKey = 'anyps5-controls-draft';
+const maximumDraftLength = 4 * 1024 * 1024;
+const settingNames = new Set(settingDefinitions.map(({name}) => name));
+const pendingRecovery = byId('draft-dialog');
+let pendingDraft = readDraft();
+let storedDraft = pendingDraft?.raw;
 let replacementRequest = 0;
 let captureTarget;
 let captureButton;
@@ -19,6 +43,8 @@ let selectedGroup = groups[0].name;
 let locale = initialLocale();
 let languageControl;
 const bindingControls = new WeakMap();
+const settingControls = new Map();
+const unfinishedSearches = new Map();
 let activeView = ['controls', 'configuration', 'help'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'controls';
 let currentStatus;
 let saveRequest = 0;
@@ -33,12 +59,18 @@ const groupLabel = name => t(`group${groups.findIndex(group => group.name === na
 
 function setStatus(key, values = {}) {
     currentStatus = {key, values};
-    byId('status').textContent = t(key, values);
+    byId('status').textContent = t(key, typeof values === 'function' ? values() : values);
 }
 
 function showView(view, focus = true, updateHash = true) {
-    activeView = view;
     const controls = view === 'controls';
+    const leavingControls = activeView === 'controls' && !controls;
+    const picker = byId('picker-dialog');
+    const dismissPicker = leavingControls && picker.open && byId('mappings').querySelector('[aria-expanded="true"]');
+    const dismissCapture = leavingControls && captureTarget;
+    if (dismissPicker) picker.close();
+    if (dismissCapture) cancelCapture('captureCancelled');
+    activeView = view;
     byId('categories').hidden = !controls;
     byId('toolbar').hidden = !controls;
     byId('mappings').hidden = !controls;
@@ -57,10 +89,8 @@ function showView(view, focus = true, updateHash = true) {
         else link.removeAttribute('aria-current');
     }
     if (updateHash && location.hash !== `#${view}`) history.pushState(null, '', `#${view}`);
-    if (focus) {
-        byId('content').focus({preventScroll: true});
-        window.scrollTo({top: 0, behavior: 'auto'});
-    }
+    if (focus || dismissPicker || dismissCapture) byId('content').focus({preventScroll: true});
+    if (focus) window.scrollTo({top: 0, behavior: 'auto'});
 }
 
 function renderHelp() {
@@ -72,6 +102,13 @@ function renderHelp() {
         question.append(element('summary', t(`faq${index}Question`)), element('p', t(`faq${index}Answer`)));
         byId('help').append(question);
     }
+}
+
+function importFailed({key, message}) {
+    importReport = undefined;
+    byId('import-report').hidden = true;
+    saveRequest++;
+    setStatus('importFailed', () => ({message: key ? t(key) : diagnostic(locale, message)}));
 }
 
 function renderImportReport() {
@@ -87,7 +124,7 @@ function renderImportReport() {
         report.append(list);
     }
     if (importReport.errors.length) report.append(element('p', t('preserved'), 'error'));
-    report.hidden = false;
+    report.hidden = activeView === 'help';
 }
 
 function applyLocale() {
@@ -105,6 +142,7 @@ function applyLocale() {
     renderCategories();
     renderHelp();
     renderControllerRemaps();
+    renderInputSettings();
     render();
     renderImportReport();
     if (currentStatus) setStatus(currentStatus.key, currentStatus.values);
@@ -119,12 +157,97 @@ function element(tag, text, className) {
     return node;
 }
 
-function isDirty() {
-    return snapshot() !== savedConfiguration;
+function isDirty(replacement = {}) {
+    const {mapping, titleId} = snapshot();
+    return (mapping !== savedConfiguration.mapping && mapping !== replacement.mapping) ||
+        (titleId !== savedConfiguration.titleId && titleId !== replacement.titleId);
 }
 
-async function confirmReplacement() {
-    if (!isDirty()) return true;
+function readDraft() {
+    try {
+        const raw = sessionStorage.getItem(recoveryKey);
+        if (!raw || raw.length > maximumDraftLength) return;
+        const draft = JSON.parse(raw);
+        if (draft?.version !== 1 || typeof draft.titleId !== 'string' ||
+            typeof draft.mappingDirty !== 'boolean' || typeof draft.titleDirty !== 'boolean' ||
+            (!draft.mappingDirty && !draft.titleDirty)) return;
+        if (!Array.isArray(draft.entries) || !draft.entries.every(entry => entry && actions.includes(entry.action) &&
+            (entry.type === '' || typesForAction(entry.action).includes(entry.type)) && typeof entry.value === 'string' &&
+            (entry.mode === undefined || entry.mode === 'TURBO'))) return;
+        if (!Array.isArray(draft.settings) || !draft.settings.every(item => item && settingNames.has(item.name) &&
+            typeof item.value === 'string') || new Set(draft.settings.map(({name}) => name)).size !== draft.settings.length) return;
+        if (!Array.isArray(draft.controllerRemaps) || !draft.controllerRemaps.every(item => item &&
+            controllerButtonSources.includes(item.button) && controllerDestinations.includes(item.destination)) ||
+            new Set(draft.controllerRemaps.map(({button}) => button)).size !== draft.controllerRemaps.length) return;
+        if (draft.axisRemaps === undefined) draft.axisRemaps = [];
+        if (!Array.isArray(draft.axisRemaps) || !draft.axisRemaps.every(item => item &&
+            controllerAxisSources.includes(item.axis) && axisDestinations(item.axis).includes(item.destination)) ||
+            new Set(draft.axisRemaps.map(({axis}) => axis)).size !== draft.axisRemaps.length) return;
+        return {draft, raw};
+    } catch {}
+}
+
+function storeDraft() {
+    if (pendingDraft) return;
+    const {mapping, titleId} = snapshot();
+    const mappingDirty = mapping !== savedConfiguration.mapping;
+    const titleDirty = titleId !== savedConfiguration.titleId;
+    if (!mappingDirty && !titleDirty) {
+        if (storedDraft === undefined) return;
+        try {
+            sessionStorage.removeItem(recoveryKey);
+            storedDraft = undefined;
+        } catch {}
+        return;
+    }
+    const draft = {version: 1, titleId, entries, settings, controllerRemaps, axisRemaps, mappingDirty, titleDirty};
+    const withSavedValues = {
+        ...draft,
+        savedMapping: mappingDirty ? savedConfiguration.mapping : undefined,
+        savedTitleId: titleDirty ? savedConfiguration.titleId : undefined
+    };
+    for (const candidate of [withSavedValues, draft]) {
+        const raw = JSON.stringify(candidate);
+        if (raw === storedDraft) return;
+        if (raw.length > maximumDraftLength) continue;
+        try {
+            sessionStorage.setItem(recoveryKey, raw);
+            storedDraft = raw;
+            return;
+        } catch (error) {
+            if (error.name !== 'QuotaExceededError') return;
+        }
+    }
+}
+
+function resolveDraft(restore) {
+    if (!pendingDraft) return;
+    const {draft} = pendingDraft;
+    pendingDraft = undefined;
+    pendingRecovery.close();
+    if (restore) {
+        entries = draft.entries.map(({action, type, value, mode}) => ({action, type, value, ...(mode ? {mode} : {})}));
+        settings = draft.settings.map(({name, value}) => ({name, value}));
+        controllerRemaps = draft.controllerRemaps.map(({button, destination}) => ({button, destination}));
+        axisRemaps = draft.axisRemaps.map(({axis, destination}) => ({axis, destination}));
+        byId('profile-title-id').value = draft.titleId;
+        savedConfiguration = {
+            mapping: draft.mappingDirty ? draft.savedMapping : mappingSnapshot(),
+            titleId: draft.titleDirty ? draft.savedTitleId : draft.titleId
+        };
+        renderControllerRemaps();
+        renderInputSettings();
+        render();
+        setStatus('draftRestored');
+    } else {
+        storeDraft();
+    }
+    byId('content').focus({preventScroll: true});
+}
+
+async function confirmReplacement(dirty) {
+    if (!dirty) return true;
+    if (captureTarget) cancelCapture();
     const confirmation = byId('replace-dialog');
     confirmation.returnValue = 'cancel';
     return new Promise(resolve => {
@@ -178,6 +301,7 @@ function renderCategories() {
         icon.append(mark);
         category.append(icon, element('span', t(`group${index}`), 'category-label'));
         category.addEventListener('keydown', event => {
+            if (event.altKey || event.ctrlKey || event.metaKey) return;
             const direction = document.documentElement.dir === 'rtl' ? -1 : 1;
             const offset = event.key === 'ArrowRight' ? direction : event.key === 'ArrowLeft' ? -direction : 0;
             if (!offset && event.key !== 'Home' && event.key !== 'End') return;
@@ -241,7 +365,11 @@ function renderBindingValue(entry, label) {
 function renderBinding(entry, position) {
     const row = element('div', undefined, 'binding');
     const label = t('bindingLabel', {action: entry.action, number: position + 1});
-    const type = selectControl(t('typeLabel', {binding: label}), typesForAction(entry.action), entry.type);
+    const types = typesForAction(entry.action);
+    const typeChoices = entry.mode === 'TURBO'
+        ? types.filter(type => type !== 'WHEEL').map(type => ({value: type, label: `TURBO ${type}`}))
+        : types;
+    const type = selectControl(t('typeLabel', {binding: label}), typeChoices, entry.type);
     const valueLabel = t('valueLabel', {binding: label});
     let value = renderBindingValue(entry, valueLabel);
     type.element.dir = 'ltr';
@@ -274,33 +402,118 @@ function renderBinding(entry, position) {
     return row;
 }
 
+function remapRow(name, destinations, current, globalDestination, assign) {
+    const row = element('label');
+    const source = element('span', name);
+    source.dir = 'ltr';
+    const select = element('select');
+    for (const destination of ['', ...destinations]) {
+        const option = element('option', destination || t('noOverride'));
+        option.value = destination;
+        select.append(option);
+    }
+    select.value = current;
+    select.addEventListener('change', () => {
+        assign(select.value);
+        updateOutput();
+    });
+    row.append(source, select);
+    if (globalDestination) {
+        const hint = element('span', `${t('allControllers')}: \u2066${globalDestination}\u2069`, 'hint');
+        hint.dir = 'auto';
+        source.id = `remap-${name}-label`;
+        hint.id = `remap-${name}-hint`;
+        select.setAttribute('aria-labelledby', source.id);
+        select.setAttribute('aria-describedby', hint.id);
+        row.append(hint);
+    }
+    return row;
+}
+
 function renderControllerRemaps() {
-    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(button => {
-        const row = element('label');
-        const source = element('span', `SDLButton:${button}`);
-        source.dir = 'ltr';
-        const select = element('select');
-        for (const destination of ['', ...controllerDestinations]) {
-            const option = element('option', destination || t('noOverride'));
-            option.value = destination;
-            select.append(option);
-        }
-        select.value = controllerRemaps.find(remap => remap.button === button)?.destination || '';
-        select.addEventListener('change', () => {
-            const destination = select.value;
+    const scope = byId('controller-remap-scope').value;
+    byId('controller-remaps').replaceChildren(...sdlControllerButtons.map(source => {
+        const button = scopedSource(scope, source);
+        const globalDestination = scope && controllerRemapValue(source);
+        return remapRow(`SDLButton:${button}`, controllerDestinations, controllerRemapValue(button), globalDestination, destination => {
             const remap = controllerRemaps.find(item => item.button === button);
             if (!destination) controllerRemaps = controllerRemaps.filter(item => item.button !== button);
             else if (remap) remap.destination = destination;
             else controllerRemaps.push({button, destination});
+        });
+    }));
+    byId('axis-remaps').replaceChildren(...sdlControllerAxes.map(source => {
+        const axis = scopedSource(scope, source);
+        const globalDestination = scope && axisRemapValue(source);
+        return remapRow(`SDLAxis:${axis}`, axisDestinations(axis), axisRemapValue(axis), globalDestination, destination => {
+            const remap = axisRemaps.find(item => item.axis === axis);
+            if (!destination) axisRemaps = axisRemaps.filter(item => item.axis !== axis);
+            else if (remap) remap.destination = destination;
+            else axisRemaps.push({axis, destination});
+        });
+    }));
+}
+
+function renderInputSettings() {
+    const numbers = new Intl.NumberFormat(locale, {useGrouping: false});
+    const decimalSeparator = numbers.formatToParts(1.5).find(part => part.type === 'decimal').value;
+    const localizedDigits = Array.from({length: 10}, (_, digit) => [numbers.format(digit), String(digit)])
+        .filter(([localized, ascii]) => localized !== ascii);
+    settingControls.clear();
+    byId('input-setting-values').replaceChildren(...settingDefinitions.map(({name, kind, minimum, minimumExclusive, maximum, builtin}) => {
+        const choices = kind === 'stickTarget' ? mouseStickTargets : undefined;
+        const row = element('label');
+        const label = element('span', name);
+        label.id = `setting-${name}-label`;
+        label.dir = 'ltr';
+        const range = minimumExclusive ? `${minimum} < x ≤ ${maximum}` : `${minimum}–${maximum}`;
+        const hint = element('span', [minimum === undefined ? '' : `\u2066${range}\u2069`, builtin === undefined ? '' : t('builtin', {inputs: builtin})].filter(Boolean).join(' · '));
+        hint.className = 'hint';
+        hint.id = `setting-${name}-hint`;
+        const control = element(choices ? 'select' : 'input');
+        const value = settingValue(name);
+        control.dir = 'ltr';
+        control.setAttribute('aria-labelledby', label.id);
+        control.setAttribute('aria-describedby', hint.textContent ? `${hint.id} input-settings-help` : 'input-settings-help');
+        control.setAttribute('aria-errormessage', 'validation');
+        if (choices) {
+            for (const choice of ['', ...choices]) {
+                const option = element('option', choice || t('inheritSetting'));
+                option.value = choice;
+                control.append(option);
+            }
+            control.value = canonicalValue(value, choices) ?? '';
+        } else {
+            control.type = 'text';
+            control.autocomplete = 'off';
+            control.spellcheck = false;
+            control.placeholder = kind === 'padButtons' ? 'R2, L1' : t('inheritSetting');
+            if (kind !== 'padButtons') control.inputMode = kind === 'percent' ? 'numeric' : 'decimal';
+            control.value = value;
+        }
+        control.addEventListener(choices ? 'change' : 'input', () => {
+            const text = asciiTrim(control.value);
+            let next = kind === undefined ? text.replaceAll(decimalSeparator, '.') : text;
+            if (!choices && kind !== 'padButtons') {
+                for (const [localized, ascii] of localizedDigits) next = next.replaceAll(localized, ascii);
+            }
+            const current = settings.findIndex(setting => setting.name === name);
+            if (current === -1) {
+                if (next) settings.push({name, value: next});
+            } else if (next) settings[current].value = next;
+            else settings.splice(current, 1);
             updateOutput();
         });
-        row.append(source, select);
+        settingControls.set(name, control);
+        row.append(label, control);
+        if (hint.textContent) row.append(hint);
         return row;
     }));
 }
 
 function render(focusEntry) {
     const container = byId('mappings');
+    if (container.querySelector('[aria-expanded="true"]')) byId('picker-dialog').close();
     container.replaceChildren();
     for (const group of groups) {
         const section = element('section', undefined, 'group');
@@ -345,9 +558,10 @@ function filterActions() {
     const focused = document.activeElement;
     const focusedAction = focused?.closest('.action');
     const inputActions = actionsForInput(search, entries);
-    if (focused?.closest('.binding')?.querySelector('[aria-invalid="true"]') || focused?.closest('.chord-picker')?.open) {
-        inputActions.add(focusedAction.dataset.action);
+    if (search && focused?.closest('.binding')?.querySelector('[aria-invalid="true"]')) {
+        unfinishedSearches.set(focusedAction.dataset.action, search);
     }
+    if (focused?.closest('.chord-picker')?.open) inputActions.add(focusedAction.dataset.action);
     if (activeView === 'controls') byId('group-title').textContent = search ? t('search') : groupLabel(selectedGroup);
     for (const category of byId('categories').children) {
         category.setAttribute('aria-pressed', String(!search && category.dataset.group === selectedGroup));
@@ -356,8 +570,11 @@ function filterActions() {
     for (const section of document.querySelectorAll('.group')) {
         let matches = 0;
         for (const action of section.querySelectorAll('.action')) {
-            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${action.dataset.action}`.toLowerCase();
-            action.hidden = search ? !label.includes(search) && !inputActions.has(action.dataset.action) : section.dataset.group !== selectedGroup;
+            const name = action.dataset.action;
+            if (unfinishedSearches.get(name) === search && action.querySelector('[aria-invalid="true"]')) inputActions.add(name);
+            else unfinishedSearches.delete(name);
+            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${name}`.toLowerCase();
+            action.hidden = search ? !label.includes(search) && !inputActions.has(name) : section.dataset.group !== selectedGroup;
             if (!action.hidden) matches++;
         }
         section.hidden = matches === 0;
@@ -375,7 +592,8 @@ function filterActions() {
 
 function updateOutput() {
     const result = validate(entries);
-    const valid = result.errors.length === 0;
+    const settingErrors = validateSettings(settings).errors;
+    const valid = result.errors.length === 0 && settingErrors.length === 0;
     byId('preview').value = valid ? configurationText() : '';
     byId('count').textContent = `${new Set(result.bindings.map(binding => binding.action)).size} / ${actions.length}`;
     const titleId = byId('profile-title-id');
@@ -387,7 +605,7 @@ function updateOutput() {
     byId('copy').disabled = !valid;
     const report = byId('validation');
     report.replaceChildren();
-    for (const [name, messages] of [['error', result.errors], ['warning', result.warnings]]) {
+    for (const [name, messages] of [['error', [...result.errors, ...settingErrors]], ['warning', result.warnings]]) {
         if (!messages.length) continue;
         const list = element('ul', undefined, name);
         for (const item of messages) list.append(element('li', diagnostic(locale, item.message)));
@@ -399,7 +617,10 @@ function updateOutput() {
         const invalid = result.errors.some(error => entries[error.index] === renderedEntries[index]);
         for (const control of row.querySelectorAll('.dropdown-trigger')) control.setAttribute('aria-invalid', String(invalid));
     });
+    const invalidSettings = new Set(settingErrors.map(error => settings[error.index].name));
+    for (const [name, control] of settingControls) control.setAttribute('aria-invalid', String(invalidSettings.has(name)));
     filterActions();
+    storeDraft();
 }
 
 function cancelCapture(message) {
@@ -439,20 +660,29 @@ window.addEventListener('keydown', event => {
     setStatus('captured', {value: result.value, action: target.action});
 }, true);
 
+byId('skip-content').addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    const content = byId('content');
+    content.focus({preventScroll: true});
+    content.scrollIntoView();
+});
 byId('search').addEventListener('input', filterActions);
 byId('profile-title-id').addEventListener('input', updateOutput);
 byId('reset').addEventListener('click', async () => {
     const request = ++replacementRequest;
-    if (!await confirmReplacement() || request !== replacementRequest) return;
+    if (!await confirmReplacement(isDirty()) || request !== replacementRequest) return;
     entries = [];
     settings = [];
     controllerRemaps = [];
+    axisRemaps = [];
+    byId('profile-title-id').value = '';
     savedConfiguration = snapshot();
     importReport = undefined;
     saveRequest++;
     byId('import-report').hidden = true;
-    byId('profile-title-id').value = '';
     renderControllerRemaps();
+    renderInputSettings();
     render();
     setStatus('resetDone');
 });
@@ -463,7 +693,7 @@ byId('file').addEventListener('change', async event => {
     event.target.value = '';
     const request = ++replacementRequest;
     try {
-        if (file.size > 1024 * 1024) throw new Error(t('fileTooLarge'));
+        if (file.size > 1024 * 1024) return importFailed({key: 'fileTooLarge'});
         const bytes = await file.arrayBuffer();
         if (request !== replacementRequest) return;
         const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
@@ -472,27 +702,33 @@ byId('file').addEventListener('change', async event => {
         if (result.errors.length) {
             importReport = result;
             saveRequest++;
+            currentStatus = undefined;
+            byId('status').textContent = '';
             renderImportReport();
             report.focus();
             return;
         }
-        if (!await confirmReplacement() || request !== replacementRequest) return;
+        const titleId = inputTitleId(file.name);
+        const replacement = {mapping: mappingSnapshot(result), titleId: titleId ?? byId('profile-title-id').value};
+        if (!await confirmReplacement(isDirty(replacement)) || request !== replacementRequest) return;
+        if (captureTarget) cancelCapture();
         importReport = result;
         saveRequest++;
         renderImportReport();
-        const titleId = inputTitleId(file.name);
         if (titleId !== undefined) byId('profile-title-id').value = titleId;
         entries = result.entries;
         settings = result.settings;
         controllerRemaps = result.controllerRemaps;
-        savedConfiguration = snapshot();
+        axisRemaps = result.axisRemaps;
+        savedConfiguration.mapping = replacement.mapping;
+        if (titleId !== undefined) savedConfiguration.titleId = titleId;
         renderControllerRemaps();
+        renderInputSettings();
         render();
         setStatus('imported', {name: file.name});
     } catch (error) {
         if (request !== replacementRequest) return;
-        saveRequest++;
-        setStatus('importFailed', {message: error instanceof TypeError ? t('invalidUtf8') : diagnostic(locale, error.message)});
+        importFailed(error instanceof TypeError ? {key: 'invalidUtf8'} : {message: error.message});
     }
 });
 byId('download').addEventListener('click', () => {
@@ -512,21 +748,26 @@ byId('download').addEventListener('click', () => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     savedConfiguration = snapshot();
     saveRequest++;
+    storeDraft();
     setStatus('downloaded');
 });
 byId('copy').addEventListener('click', async () => {
     const request = ++saveRequest;
+    const preview = byId('preview');
+    let content;
+    const matchesPreview = () => !byId('copy').disabled && preview.value === content;
     try {
-        const content = configurationText();
-        const copiedConfiguration = snapshot();
+        content = configurationText();
+        const copiedMapping = mappingSnapshot();
         await navigator.clipboard.writeText(content);
         if (request !== saveRequest) return;
-        savedConfiguration = copiedConfiguration;
-        setStatus('copied');
+        savedConfiguration.mapping = copiedMapping;
+        storeDraft();
+        if (matchesPreview()) setStatus('copied');
     } catch {
-        if (request !== saveRequest) return;
-        byId('preview').focus();
-        byId('preview').select();
+        if (request !== saveRequest || activeView !== 'configuration' || !matchesPreview()) return;
+        preview.focus();
+        preview.select();
         setStatus('clipboardFailed');
     }
 });
@@ -541,15 +782,22 @@ byId('focus-search').addEventListener('click', () => {
 });
 for (const link of document.querySelectorAll('[data-view]')) {
     link.addEventListener('click', event => {
+        if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault();
         showView(link.dataset.view);
     });
 }
 byId('back-controls').addEventListener('click', () => showView('controls'));
+byId('controller-remap-scope').addEventListener('change', renderControllerRemaps);
 function restoreView() {
-    const view = location.hash.slice(1);
-    if (['controls', 'configuration', 'help'].includes(view)) showView(view, false, false);
-    else if (!view) showView('controls', false, false);
+    const view = location.hash.slice(1) || 'controls';
+    if (!['controls', 'configuration', 'help'].includes(view)) return;
+    showView(view, false, false);
+    const picker = byId('picker-dialog');
+    if (!picker.open) return;
+    window.requestAnimationFrame(() => {
+        if (picker.open && document.activeElement === document.body) byId('picker-search').focus({preventScroll: true});
+    });
 }
 window.addEventListener('popstate', restoreView);
 window.addEventListener('hashchange', restoreView);
@@ -570,4 +818,8 @@ function updateClock() {
 }
 updateClock();
 setInterval(updateClock, 60000);
+byId('restore-draft').addEventListener('click', () => resolveDraft(true));
+byId('discard-draft').addEventListener('click', () => resolveDraft(false));
+pendingRecovery.addEventListener('cancel', event => event.preventDefault());
 applyLocale();
+if (pendingDraft) pendingRecovery.showModal();

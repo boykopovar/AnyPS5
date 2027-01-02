@@ -8,6 +8,8 @@ the format tools/stubgen.py --nids takes.
 """
 import argparse
 from bisect import bisect_right
+import errno
+import io
 import os
 import re
 import sys
@@ -596,9 +598,36 @@ def report_module(module, console_nids, provided, db):
 
 
 def normalize_module(name):
-    if name.lower().endswith(".prx") and len(name) > 4:
-        return name[: -len(".prx")]
+    for suffix in (".prx", ".sprx"):
+        if name.lower().endswith(suffix) and len(name) > len(suffix):
+            return name[:-len(suffix)]
     return name
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -611,7 +640,7 @@ def main(argv=None):
     parser.add_argument("--db", default=None, help="NID name database file; the pinned database is used by default")
     args = parser.parse_args(argv)
     try:
-        modules = [normalize_module(name) for name in args.module]
+        modules = list(dict.fromkeys(normalize_module(name) for name in args.module))
         if not modules:
             raise GapError("--module is required")
         if sum(source is not None for source in (args.export_table, args.nids, args.elf)) != 1:
@@ -641,6 +670,10 @@ def main(argv=None):
         for module in modules:
             module_dir = PRX / module
             texts = source_texts(module_dir)
+            if args.out is not None:
+                for source, _ in texts:
+                    if same_file(args.out, source):
+                        raise GapError(f"output {args.out!r} would overwrite input {source!r}")
             provided = _collect_provided_from_texts(module_dir, texts)
             missing, _, _, lines = report_module(module, console[module], provided, db)
             missing_names = {nid: name for nid, name in missing}
@@ -666,9 +699,12 @@ def main(argv=None):
                 raise GapError(f"{destination}: cannot write output: {error.strerror or error}") from error
         else:
             for nid in missing_nids:
-                print(nid)
+                write_stdout(nid + "\n")
         for line in report:
-            print(line)
+            if args.out is not None:
+                write_stdout(line + "\n")
+            else:
+                print(line, file=sys.stderr)
     except GapError as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 2

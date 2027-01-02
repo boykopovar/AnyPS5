@@ -170,6 +170,64 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::span<const std
     }
 }
 
+void VerifyUnlockedStageA(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::span<const std::uint32_t> code) {
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(guest.Data()));
+    std::vector<std::uint32_t> userData(10, 0u);
+    const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    userData[8] = static_cast<std::uint32_t>(address);
+    userData[9] = static_cast<std::uint32_t>(address >> 32u);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        device.Target(),
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    const bool splitEnabled = std::getenv("APS5_NO_BDA_DISPATCH_SPLIT") == nullptr && std::getenv("APS5_NO_ADDRESS_SPACE_CACHE") == nullptr;
+    const auto verifyOutput = [&] {
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            const auto& expected = Rows[tid].results;
+            for (std::uint32_t index = 0; index < Results; ++index) {
+                const auto actual = Output[tid * Results + index];
+                Require(actual == expected[index], "global loads unlocked stage A: lane " + std::to_string(tid) + " mismatch");
+            }
+        }
+    };
+    Output.fill(Sentinel);
+    auto prepared = device.PrepareDispatch(result, {}, Threads, reinterpret_cast<std::uintptr_t>(code.data()));
+    Require(prepared != nullptr, "global loads unlocked stage A: missing prepared dispatch");
+    if (splitEnabled) {
+        Require(AgcDriver::VulkanDevice::PreparedUnlockedAddress(*prepared), "global loads unlocked stage A: cached address space did not prepare off-lock");
+        Require(!AgcDriver::VulkanDevice::PreparedStaleUnlockedAddress(*prepared), "global loads unlocked stage A: fresh prepared dispatch marked stale");
+    } else {
+        Require(!AgcDriver::VulkanDevice::PreparedUnlockedAddress(*prepared), "global loads unlocked stage A: prepared off-lock with the dispatch split or the address space cache off");
+    }
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()), std::move(prepared));
+    }
+    device.WaitIdle();
+    verifyOutput();
+    if (!splitEnabled) return;
+    Output.fill(Sentinel);
+    auto stale = device.PrepareDispatch(result, {}, Threads, reinterpret_cast<std::uintptr_t>(code.data()));
+    Require(stale != nullptr && AgcDriver::VulkanDevice::PreparedUnlockedAddress(*stale), "global loads stale stage A: cached address space did not prepare off-lock");
+    {
+        GuestBlock extra;
+    }
+    Require(AgcDriver::VulkanDevice::PreparedStaleUnlockedAddress(*stale), "global loads stale stage A: allocation change did not invalidate off-lock preparation");
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()), std::move(stale));
+    }
+    device.WaitIdle();
+    verifyOutput();
+}
+
 }
 
 int main() {
@@ -183,6 +241,7 @@ int main() {
         }
         std::memcpy(guest.Data() + RegionOffset, FlatGlobalLoadsRegion.data(), FlatGlobalLoadsRegion.size());
         Run(*device, guest, LoadsCode);
+        VerifyUnlockedStageA(*device, guest, LoadsCode);
         std::puts("global loads tests passed");
         return 0;
     } catch (const std::exception& error) {

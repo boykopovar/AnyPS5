@@ -55,27 +55,35 @@ static void AddBetweenSpeakers(const Ngs2PanWork& work, std::uint32_t speaker, f
 int Ngs2PanInit(Ngs2PanWork* work, const float* speaker_angles, float unit_angle, uint32_t num_speakers) {
     if (work == nullptr) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     if (speaker_angles != nullptr && !IsUnitAngle(unit_angle)) return SCE_NGS2_ERROR_INVALID_PAN_UNIT_ANGLE;
+    Ngs2PanWork localWork{};
     if (speaker_angles == nullptr && num_speakers == 0) {
-        Ngs2PanInit(work, nullptr, DEGREES, 7);
-        work->unit_angle = unit_angle == RADIANS ? RADIANS : DEGREES;
+        const auto* defaultLayout = LayoutFor(7);
+        localWork.num_speakers = 7;
+        for (std::uint32_t i = 0; i < 7; i++) localWork.speaker_angles[i] = defaultLayout->defaultDegrees[i];
+        localWork.speaker_angles[7] = defaultLayout->defaultDegrees[0] + DEGREES;
+        localWork.unit_angle = unit_angle == RADIANS ? RADIANS : DEGREES;
+        if (!WriteGuest(work, localWork)) GuestFault_nid_no_patch(__func__);
         return SCE_NGS2_OK;
     }
     const auto* layout = LayoutFor(num_speakers);
     if (layout == nullptr) return SCE_NGS2_ERROR_INVALID_PAN_SPEAKER;
     if (speaker_angles == nullptr) {
-        *work = {};
-        work->num_speakers = num_speakers;
-        for (std::uint32_t i = 0; i < num_speakers; i++) work->speaker_angles[i] = layout->defaultDegrees[i];
-        work->speaker_angles[num_speakers] = layout->defaultDegrees[0] + DEGREES;
-        work->unit_angle = DEGREES;
+        localWork.num_speakers = num_speakers;
+        for (std::uint32_t i = 0; i < num_speakers; i++) localWork.speaker_angles[i] = layout->defaultDegrees[i];
+        localWork.speaker_angles[num_speakers] = layout->defaultDegrees[0] + DEGREES;
+        localWork.unit_angle = DEGREES;
         if (unit_angle == RADIANS) {
-            for (std::uint32_t i = 0; i < num_speakers; i++) work->speaker_angles[i] = work->speaker_angles[i] / 180.0f * std::numbers::pi_v<float>;
-            work->unit_angle = RADIANS;
+            for (std::uint32_t i = 0; i < num_speakers; i++) localWork.speaker_angles[i] = localWork.speaker_angles[i] / 180.0f * std::numbers::pi_v<float>;
+            localWork.unit_angle = RADIANS;
         }
+        if (!WriteGuest(work, localWork)) GuestFault_nid_no_patch(__func__);
         return SCE_NGS2_OK;
     }
+    float localAngles[8]{};
+    if (!ReadGuestBytes(localAngles, speaker_angles, static_cast<std::size_t>(num_speakers) * sizeof(float))) GuestFault_nid_no_patch(__func__);
+    if (!ReadGuest(work, localWork)) GuestFault_nid_no_patch(__func__);
     for (std::uint32_t i = 0; i < num_speakers; i++) {
-        float angle = speaker_angles[layout->inputOrder[i]];
+        float angle = localAngles[layout->inputOrder[i]];
         while (angle < 0.0f) {
             if (angle + unit_angle == angle) throw std::runtime_error("NGS2: pan speaker angles too large to wrap are not implemented (the PS5 library did not return for them within 60 s)");
             angle += unit_angle;
@@ -85,11 +93,12 @@ int Ngs2PanInit(Ngs2PanWork* work, const float* speaker_angles, float unit_angle
             if (angle - unit_angle == angle) throw std::runtime_error("NGS2: pan speaker angles too large to wrap are not implemented (the PS5 library did not return for them within 60 s)");
             angle -= unit_angle;
         }
-        work->speaker_angles[i] = angle;
+        localWork.speaker_angles[i] = angle;
     }
-    work->speaker_angles[num_speakers] = work->speaker_angles[0] + unit_angle;
-    work->unit_angle = unit_angle;
-    work->num_speakers = num_speakers;
+    localWork.speaker_angles[num_speakers] = localWork.speaker_angles[0] + unit_angle;
+    localWork.unit_angle = unit_angle;
+    localWork.num_speakers = num_speakers;
+    if (!WriteGuest(work, localWork)) GuestFault_nid_no_patch(__func__);
     return SCE_NGS2_OK;
 }
 
@@ -98,16 +107,21 @@ int Ngs2PanGetVolumeMatrix(Ngs2PanWork* work, const Ngs2PanParam* params, uint32
     if (params == nullptr) return SCE_NGS2_ERROR_INVALID_PAN_PARAM;
     if (out_volume_matrix == nullptr) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     if (matrix_format != 1 && matrix_format != 2 && matrix_format != 6 && matrix_format != 8) return SCE_NGS2_ERROR_INVALID_PAN_MATRIX_FORMAT;
-    const auto* layout = LayoutFor(work->num_speakers);
+    Ngs2PanWork localWork{};
+    if (!ReadGuest(work, localWork)) GuestFault_nid_no_patch(__func__);
+    const auto* layout = LayoutFor(localWork.num_speakers);
     if (layout == nullptr) return SCE_NGS2_ERROR_INVALID_PAN_SPEAKER;
-    if (!IsUnitAngle(work->unit_angle)) return SCE_NGS2_ERROR_INVALID_PAN_UNIT_ANGLE;
+    if (!IsUnitAngle(localWork.unit_angle)) return SCE_NGS2_ERROR_INVALID_PAN_UNIT_ANGLE;
     if (num_params > MAX_PAN_PARAMS) return SCE_NGS2_ERROR_INVALID_NUM_CHANNELS;
-    std::memset(out_volume_matrix, 0, static_cast<std::size_t>(num_params) * matrix_format * sizeof(float));
-    const std::uint32_t numSpeakers = work->num_speakers;
-    const float unit = work->unit_angle;
-    const float first = work->speaker_angles[0];
+    std::vector<Ngs2PanParam> localParams(num_params);
+    if (num_params != 0 && !ReadGuestBytes(localParams.data(), params, static_cast<std::size_t>(num_params) * sizeof(Ngs2PanParam))) GuestFault_nid_no_patch(__func__);
+    const std::size_t matrixCount = static_cast<std::size_t>(num_params) * matrix_format;
+    std::vector<float> localMatrix(matrixCount, 0.0f);
+    const std::uint32_t numSpeakers = localWork.num_speakers;
+    const float unit = localWork.unit_angle;
+    const float first = localWork.speaker_angles[0];
     for (std::uint32_t p = 0; p < num_params; p++) {
-        const auto& param = params[p];
+        const auto& param = localParams[p];
         const float distance = param.distance > 1.0f ? 1.0f : param.distance < -1.0f ? -1.0f : param.distance;
         const float towardWeight = std::sin((distance + 1.0f) * 0.5f * std::numbers::pi_v<float> * 0.5f);
         const float oppositeWeight = std::sin((1.0f - distance) * 0.5f * std::numbers::pi_v<float> * 0.5f);
@@ -122,17 +136,18 @@ int Ngs2PanGetVolumeMatrix(Ngs2PanWork* work, const Ngs2PanParam* params, uint32
         if (!(opposite < first + unit)) opposite -= unit;
         float gains[8] = {};
         for (std::uint32_t speaker = 1; speaker <= numSpeakers; speaker++) {
-            AddBetweenSpeakers(*work, speaker, angle, towardWeight, gains);
-            AddBetweenSpeakers(*work, speaker, opposite, oppositeWeight, gains);
+            AddBetweenSpeakers(localWork, speaker, angle, towardWeight, gains);
+            AddBetweenSpeakers(localWork, speaker, opposite, oppositeWeight, gains);
         }
         float mix[8] = {};
         mix[layout->channels[0]] = gains[0] + gains[numSpeakers];
         for (std::uint32_t speaker = 1; speaker < numSpeakers; speaker++) mix[layout->channels[speaker]] = gains[speaker];
         for (std::uint32_t channel = 0; channel < 8; channel++) mix[channel] = channel == LFE_CHANNEL ? param.lfe_level : mix[channel] * param.fbw_level;
         for (std::uint32_t dest = 0; dest < matrix_format; dest++) {
-            float& level = out_volume_matrix[static_cast<std::size_t>(dest) * num_params + p];
+            float& level = localMatrix[static_cast<std::size_t>(dest) * num_params + p];
             for (std::uint32_t channel = 0; channel < layout->mixChannels; channel++) level += Ngs2FixedDownmixLevel(layout->mixChannels, channel, matrix_format, dest) * mix[channel];
         }
     }
+    if (matrixCount != 0 && !WriteGuestBytes(out_volume_matrix, localMatrix.data(), matrixCount * sizeof(float))) GuestFault_nid_no_patch(__func__);
     return SCE_NGS2_OK;
 }

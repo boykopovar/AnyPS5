@@ -100,10 +100,39 @@ void TestSplitRun() {
     records.pool.emplace(0, page);
     records.pool.emplace(2 * page, 3 * page);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
-    Map(records, 3 * page, [&](std::uint64_t at, std::uint64_t physical, std::uint64_t size) { runs.emplace_back(physical, size); });
-    Require(runs.size() == 2 && runs[0] == std::make_pair(std::uint64_t{0}, page) && runs[1] == std::make_pair(2 * page, 2 * page));
-    Require(records.pool.size() == 1 && records.pool.at(4 * page) == page);
-    Require(records.pages.size() == 3 && records.pooledUses.size() == 3);
+    Map(records, 4 * page, [&](std::uint64_t at, std::uint64_t physical, std::uint64_t size) { runs.emplace_back(physical, size); });
+    Require(runs.size() == 2 && runs[0] == std::make_pair(std::uint64_t{0}, page) && runs[1] == std::make_pair(2 * page, 3 * page));
+    Require(records.pool.empty());
+    Require(records.pages.size() == 4 && records.pooledUses.size() == 4);
+    RequireConsistent(records);
+}
+
+void TestSplitRunWithRemainder() {
+    AmmPool::Records records;
+    records.pool.emplace(0, page);
+    records.pool.emplace(2 * page, 2 * page);
+    records.pool.emplace(5 * page, 3 * page);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    Map(records, 4 * page, [&](std::uint64_t, std::uint64_t physical, std::uint64_t size) { runs.emplace_back(physical, size); });
+    Require(runs.size() == 3 && runs[0] == std::make_pair(std::uint64_t{0}, page) && runs[1] == std::make_pair(2 * page, 2 * page) && runs[2] == std::make_pair(5 * page, page));
+    Require(records.pool.size() == 1 && records.pool.at(6 * page) == 2 * page);
+    RequireConsistent(records);
+}
+
+void TestWholeRunBeforeScattering() {
+    AmmPool::Records records;
+    records.pool.emplace(0, page);
+    records.pool.emplace(2 * page, 3 * page);
+    records.pool.emplace(6 * page, 4 * page);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    const auto note = [&](std::uint64_t, std::uint64_t physical, std::uint64_t size) { runs.emplace_back(physical, size); };
+    Map(records, 3 * page, note);
+    Require(runs.size() == 1 && runs[0] == std::make_pair(2 * page, 3 * page));
+    Require(records.pool.size() == 2 && records.pool.at(0) == page && records.pool.at(6 * page) == 4 * page);
+    RequireConsistent(records);
+    AmmPool::MapScattered(records, address + 3 * page, 2 * page, 1, 3, note);
+    Require(runs.size() == 2 && runs[1] == std::make_pair(6 * page, 2 * page));
+    Require(records.pool.size() == 2 && records.pool.at(0) == page && records.pool.at(8 * page) == 2 * page);
     RequireConsistent(records);
 }
 
@@ -175,25 +204,29 @@ void TestEveryAllocationFailsWithASplit() {
         Require(allocation < 1000);
         AmmPool::Records records;
         records.pool.emplace(0, page);
-        records.pool.emplace(2 * page, 3 * page);
+        records.pool.emplace(2 * page, 2 * page);
+        records.pool.emplace(5 * page, 2 * page);
         const auto before = records;
+        int mappedRuns = 0;
         bool failed = false;
         failingAllocation.store(allocation);
         try {
-            Map(records, 3 * page, [&](std::uint64_t, std::uint64_t, std::uint64_t) {});
+            Map(records, 4 * page, [&](std::uint64_t, std::uint64_t, std::uint64_t) { ++mappedRuns; });
         } catch (const std::bad_alloc&) {
             failed = true;
         }
         failingAllocation.store(-1);
         if (!failed) {
-            Require(records.pool.size() == 1 && records.pool.at(4 * page) == page && records.pages.size() == 3);
+            Require(mappedRuns == 3);
+            Require(records.pool.size() == 1 && records.pool.at(6 * page) == page && records.pages.size() == 4);
             RequireConsistent(records);
             break;
         }
         ++failures;
+        Require(mappedRuns == 0);
         Require(Equal(records, before));
         RequireConsistent(records);
-        Map(records, 4 * page, [&](std::uint64_t, std::uint64_t, std::uint64_t) {});
+        Map(records, 5 * page, [&](std::uint64_t, std::uint64_t, std::uint64_t) {});
         Require(FreeBytes(records) == 0);
     }
     Require(failures >= 8);
@@ -253,18 +286,77 @@ void TestAddPageFailures() {
     Require(failures >= 1);
 }
 
+void TestTryTakeRunNoAllocation() {
+    AmmPool::Records records;
+    records.pool.emplace(0, 3 * page);
+    std::uint64_t offset = page;
+    failingAllocation.store(0);
+    const bool taken = AmmPool::TryTakeRun(records, page, offset);
+    const long remainingAllocation = failingAllocation.load();
+    failingAllocation.store(-1);
+    Require(taken && offset == 0 && remainingAllocation == 0);
+    Require(records.pool.size() == 1 && records.pool.at(page) == 2 * page);
+    RequireConsistent(records);
+
+    AmmPool::Records exact;
+    exact.pool.emplace(0, page);
+    std::uint64_t exactOffset = page;
+    failingAllocation.store(0);
+    const bool exactTaken = AmmPool::TryTakeRun(exact, page, exactOffset);
+    const long exactRemaining = failingAllocation.load();
+    failingAllocation.store(-1);
+    Require(exactTaken && exactOffset == 0 && exactRemaining == 0);
+    Require(exact.pool.empty());
+    RequireConsistent(exact);
+}
+
+void TestReturnPagesCoalesceAndZeroBytes() {
+    AmmPool::Records records;
+    records.pool.emplace(2 * page, 2 * page);
+    failingAllocation.store(0);
+    AmmPool::ReturnPages(records, page, page);
+    const long rightCoalesceAllocation = failingAllocation.load();
+    failingAllocation.store(-1);
+    Require(rightCoalesceAllocation == 0);
+    Require(records.pool.size() == 1 && records.pool.at(page) == 3 * page);
+    RequireConsistent(records);
+
+    AmmPool::ReturnPages(records, 5 * page, page);
+    failingAllocation.store(0);
+    AmmPool::ReturnPages(records, 4 * page, page);
+    const long bothCoalesceAllocation = failingAllocation.load();
+    failingAllocation.store(-1);
+    Require(bothCoalesceAllocation == 0);
+    Require(records.pool.size() == 1 && records.pool.at(page) == 5 * page);
+    RequireConsistent(records);
+
+    AmmPool::ReturnPages(records, 7 * page, 0);
+    Require(records.pool.size() == 1 && records.pool.at(page) == 5 * page);
+    RequireConsistent(records);
+
+    AmmPool::Records gapped;
+    gapped.pool.emplace(4 * page, page);
+    AmmPool::ReturnPages(gapped, 2 * page, page);
+    Require(gapped.pool.size() == 2 && gapped.pool.at(2 * page) == page && gapped.pool.at(4 * page) == page);
+    RequireConsistent(gapped);
+}
+
 }
 
 int main() {
     try {
         TestScatteredMap();
         TestSplitRun();
+        TestSplitRunWithRemainder();
+        TestWholeRunBeforeScattering();
         TestRefusals();
         TestHostMapFailsAfterEachRun();
         TestEveryAllocationFails();
         TestEveryAllocationFailsWithASplit();
         TestPrtAllocationShape();
         TestAddPageFailures();
+        TestTryTakeRunNoAllocation();
+        TestReturnPagesCoalesceAndZeroBytes();
         std::puts("AMM scattered pool pages published exactly once");
         return 0;
     } catch (const std::exception& error) {

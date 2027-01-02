@@ -158,10 +158,10 @@ static void TestDoneMMVar() {
     Require(FT_Done_MM_Var_nid_postfix(&Shared().guest, nullptr) == FT_Done_MM_Var(Shared().native, nullptr));
     Require(FT_Done_MM_Var_nid_postfix(nullptr, nullptr) == FT_Done_MM_Var(nullptr, nullptr));
     auto* const unreadableLibrary = reinterpret_cast<GuestLibrary*>(std::uintptr_t{1});
-    Require(ThrowsWith([&] { FT_Done_MM_Var_nid_postfix(unreadableLibrary, nullptr); }, "FT_Done_MM_Var_nid_postfix not implemented"));
+    Require(ThrowsWith([&] { FT_Done_MM_Var_nid_postfix(unreadableLibrary, nullptr); }, "FT_Done_MM_Var_nid_postfix called with an input the console module faults on"));
     alignas(std::max_align_t) std::array<std::byte, 64> misalignedStorage{};
     auto* const misaligned = reinterpret_cast<GuestLibrary*>(misalignedStorage.data() + 1);
-    Require(ThrowsWith([&] { FT_Done_MM_Var_nid_postfix(misaligned, nullptr); }, "FT_Done_MM_Var_nid_postfix not implemented"));
+    Require(ThrowsWith([&] { FT_Done_MM_Var_nid_postfix(misaligned, nullptr); }, "FT_Done_MM_Var_nid_postfix called with an input the console module faults on"));
 }
 
 static void TestSetDesign() {
@@ -239,14 +239,30 @@ static void TestGetBlend() {
 }
 
 static void TestSetMMBlend() {
-    for (const std::int64_t value : {0LL, 0x4000LL, -0x4000LL, 0x10000LL, 0x20000LL}) {
-        for (const std::uint32_t count : {0u, 1u, 2u}) {
-            FacePair pair(VariableFont());
-            const std::int64_t guestCoordinates[2] = {value, value};
-            FT_Fixed nativeCoordinates[2] = {static_cast<FT_Fixed>(value), static_cast<FT_Fixed>(value)};
-            Require(FT_Set_MM_Blend_Coordinates_nid_postfix(&pair.guest.rec, count, guestCoordinates) == FT_Set_MM_Blend_Coordinates(pair.oracle, count, nativeCoordinates));
-            Require(pair.guest.rec.face_flags == pair.oracle->face_flags);
+    for (const bool type1 : {false, true}) {
+        for (const std::int64_t value : {0LL, 0x4000LL, -0x4000LL, 0x10000LL, 0x20000LL}) {
+            for (const std::uint32_t count : {0u, 1u, 2u}) {
+                FacePair pair(type1 ? Type1Fixture::MultipleMasterFont() : VariableFont());
+                const std::int64_t guestCoordinates[2] = {value, value};
+                FT_Fixed nativeCoordinates[2] = {static_cast<FT_Fixed>(value), static_cast<FT_Fixed>(value)};
+                const int actual = FT_Set_MM_Blend_Coordinates_nid_postfix(&pair.guest.rec, count, guestCoordinates);
+                const int expected = type1 ? FT_Set_MM_Blend_Coordinates(pair.oracle, count, nativeCoordinates) :
+                                             FT_Set_Var_Blend_Coordinates(pair.oracle, count, nativeCoordinates);
+                Require(actual == expected && actual >= 0);
+                Require(pair.guest.rec.face_flags == pair.oracle->face_flags);
+                std::int64_t applied[2] = {7, 7};
+                FT_Fixed nativeApplied[2] = {7, 7};
+                Require(FT_Get_Var_Blend_Coordinates_nid_postfix(&pair.guest.rec, 2, applied) == FT_Get_Var_Blend_Coordinates(pair.oracle, 2, nativeApplied));
+                Require(applied[0] == nativeApplied[0] && applied[1] == nativeApplied[1]);
+            }
         }
+    }
+    {
+        FacePair pair(VariableFont());
+        const std::int64_t moved[1] = {0x4000};
+        Require(FT_Set_MM_Blend_Coordinates_nid_postfix(&pair.guest.rec, 1, moved) == 0 && (pair.guest.rec.face_flags & FT_FACE_FLAG_VARIATION) != 0);
+        const std::int64_t origin[1] = {0};
+        Require(FT_Set_MM_Blend_Coordinates_nid_postfix(&pair.guest.rec, 1, origin) == 0 && (pair.guest.rec.face_flags & FT_FACE_FLAG_VARIATION) == 0);
     }
     FacePair plain(FontFixture::BuildFont(3, {}));
     const std::int64_t one[1] = {0};
@@ -306,6 +322,44 @@ static void TestGetMultiMaster() {
     Require(FT_Get_Multi_Master_nid_postfix(&openType.guest.rec, output.data()) == error && output == before);
 }
 
+static void TestVariationSlotPreservation() {
+    const auto check = [](FacePair& pair, auto guestSetter, auto nativeSetter, std::int64_t value) {
+        auto& face = pair.guest.rec;
+        Require(FT_Set_Pixel_Sizes_nid_postfix(&face, 0, 24) == 0);
+        Require(FT_Set_Pixel_Sizes(pair.oracle, 0, 24) == 0);
+        Require(FT_Load_Glyph_nid_postfix(&face, 1, FT_LOAD_NO_SCALE) == 0);
+        Require(FT_Load_Glyph(pair.oracle, 1, FT_LOAD_NO_SCALE) == 0);
+        face.glyph->advance.x += 128;
+        face.glyph->metrics.width += 128;
+        pair.oracle->glyph->advance.x += 128;
+        pair.oracle->glyph->metrics.width += 128;
+
+        FT_Fixed coordinate = static_cast<FT_Fixed>(value);
+        const auto expected = nativeSetter(pair.oracle, 1, &coordinate);
+        Require(expected == (FT_HAS_MULTIPLE_MASTERS(pair.oracle) ? FT_Err_Ok : FT_Err_Invalid_Argument));
+        Require(guestSetter(&face, 1, &value) == expected);
+        Require(face.glyph->advance.x == pair.oracle->glyph->advance.x);
+        Require(face.glyph->metrics.width == pair.oracle->glyph->metrics.width);
+        Require(face.face_flags == pair.oracle->face_flags);
+        Require(face.size->metrics.height == pair.oracle->size->metrics.height);
+        Require(face.size->metrics.max_advance == pair.oracle->size->metrics.max_advance);
+    };
+
+    FacePair plain(FontFixture::BuildFont(3, {}));
+    check(plain, FT_Set_Var_Design_Coordinates_nid_postfix, FT_Set_Var_Design_Coordinates, 0);
+    check(plain, FT_Set_Var_Blend_Coordinates_nid_postfix, FT_Set_Var_Blend_Coordinates, 0);
+    check(plain, FT_Set_MM_Blend_Coordinates_nid_postfix, FT_Set_Var_Blend_Coordinates, 0);
+    check(plain, FT_Set_MM_Design_Coordinates_nid_postfix, FT_Set_MM_Design_Coordinates, 0);
+
+    FacePair variable(VariableFont());
+    check(variable, FT_Set_Var_Design_Coordinates_nid_postfix, FT_Set_Var_Design_Coordinates, 600LL << 16);
+    check(variable, FT_Set_Var_Blend_Coordinates_nid_postfix, FT_Set_Var_Blend_Coordinates, 0);
+    check(variable, FT_Set_MM_Blend_Coordinates_nid_postfix, FT_Set_Var_Blend_Coordinates, 0x4000);
+    FacePair type1(Type1Fixture::MultipleMasterFont());
+    check(type1, FT_Set_MM_Design_Coordinates_nid_postfix, FT_Set_MM_Design_Coordinates, 10);
+    check(type1, FT_Set_MM_Blend_Coordinates_nid_postfix, FT_Set_MM_Blend_Coordinates, 0x4000);
+}
+
 static void TestProbeErrors() {
     for (auto font : {FontFixture::BuildFont(3, {}), FontFixture::BitmapFont()}) {
         FacePair pair(std::move(font));
@@ -342,5 +396,6 @@ int main() {
     TestSetMMBlend();
     TestSetMMDesign();
     TestGetMultiMaster();
+    TestVariationSlotPreservation();
     TestProbeErrors();
 }

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <stdexcept>
 
 using namespace FreeType;
@@ -52,14 +53,30 @@ int main() {
     Require(FT_Library_SetLcdFilterWeights_nid_postfix(&uninitialized, weights.data()) == FT_Library_SetLcdFilterWeights(nullptr, weights.data()));
     auto* badLibrary = reinterpret_cast<GuestLibrary*>(std::uintptr_t{0x10});
     auto* badWeights = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+    alignas(std::max_align_t) std::array<std::byte, 64> misalignedStorage{};
+    auto* const misaligned = reinterpret_cast<GuestLibrary*>(misalignedStorage.data() + 1);
+#ifdef FT_CONFIG_OPTION_SUBPIXEL_RENDERING
     Require(Rejects([&] { FT_Library_SetLcdFilter_nid_postfix(badLibrary, FT_LCD_FILTER_DEFAULT); }));
     Require(Rejects([&] { FT_Library_SetLcdFilterWeights_nid_postfix(badLibrary, weights.data()); }));
     Require(Rejects([&] { FT_Library_SetLcdFilterWeights_nid_postfix(badLibrary, nullptr); }));
     Require(Rejects([&] { FT_Library_SetLcdFilterWeights_nid_postfix(&library, badWeights); }));
     Require(Rejects([&] { FT_Library_SetLcdFilterWeights_nid_postfix(nullptr, badWeights); }));
-    alignas(std::max_align_t) std::array<std::byte, 64> misalignedStorage{};
-    auto* const misaligned = reinterpret_cast<GuestLibrary*>(misalignedStorage.data() + 1);
     Require(Rejects([&] { FT_Library_SetLcdFilter_nid_postfix(misaligned, FT_LCD_FILTER_DEFAULT); }));
     Require(Rejects([&] { FT_Library_SetLcdFilterWeights_nid_postfix(misaligned, weights.data()); }));
+#else
+    for (const std::int32_t filter : filters) {
+        for (GuestLibrary* guest : {&library, &uninitialized, badLibrary, misaligned, static_cast<GuestLibrary*>(nullptr)}) {
+            errno = 71;
+            Require(FT_Library_SetLcdFilter_nid_postfix(guest, filter) == FT_Err_Unimplemented_Feature && errno == 71);
+        }
+    }
+    for (GuestLibrary* guest : {&library, &uninitialized, badLibrary, misaligned, static_cast<GuestLibrary*>(nullptr)}) {
+        for (unsigned char* guestWeights : {weights.data(), badWeights, static_cast<unsigned char*>(nullptr)}) {
+            errno = 71;
+            Require(FT_Library_SetLcdFilterWeights_nid_postfix(guest, guestWeights) == FT_Err_Unimplemented_Feature && errno == 71);
+        }
+    }
+    Require(FT_Library_SetLcdFilterWeights(native, weights.data()) == FT_Err_Unimplemented_Feature);
+#endif
     Require(FT_Done_FreeType(library.host) == 0 && FT_Done_FreeType(native) == 0);
 }

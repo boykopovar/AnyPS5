@@ -112,6 +112,27 @@ class TimelinePreviewTests(unittest.TestCase):
             with self.subTest(repeat=repeat, gap=gap), self.assertRaises(ValueError):
                 preview_pad_timeline.preview(DOCUMENT, repeat, gap)
 
+    def test_cli_distinguishes_event_overlap_from_one_hour_overrun(self):
+        cases = (
+            ({"version": 1, "events": [
+                {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]},
+                {"at_ms": 50, "hold_ms": 10, "buttons": ["release"]},
+            ]}, "events[1].at_ms 50 overlaps an earlier event; earliest permitted start is 100 ms"),
+            ({"version": 1, "events": [
+                {"at_ms": 3599999, "hold_ms": 10, "buttons": ["cross"]},
+            ]}, "events[0] ends at 3600009 ms, beyond one-hour limit of 3600000 ms"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            for document, message in cases:
+                with self.subTest(message=message):
+                    timeline.write_text(json.dumps(document), encoding="utf-8")
+                    result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--json"],
+                                            capture_output=True, text=True, encoding="utf-8", timeout=5)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
     def test_preview_accounts_for_full_command_header(self):
         document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 1, "buttons": ["cross"],
                                                 "left_stick": [255, 255], "right_stick": [255, 255]}]}
@@ -128,6 +149,7 @@ class TimelinePreviewTests(unittest.TestCase):
                                         capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, b"")
+                self.assertIn(str(timeline).encode("utf-8"), result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
 
     def test_duplicate_json_fields_are_not_previewed(self):
@@ -140,6 +162,23 @@ class TimelinePreviewTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn(b"duplicate timeline field 'buttons'", result.stderr)
             self.assertEqual(result.stdout, b"")
+
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
+            for options in ([], ["--json"]):
+                with self.subTest(options=options):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), *options],
+                                                stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
 
 
 if __name__ == "__main__":

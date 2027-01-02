@@ -1,0 +1,13 @@
+# libSceFreeType
+
+## change [FT_Set_Var_Design_Coordinates]
+
+- [FT_Set_Var_Design_Coordinates](../../../core/libs/prx/libSceFreeType/src/Variations.cpp) (libSceFreeType) - console signature and FreeType version are unverified, and two results follow FreeType 2.14 changes an older provider would not give. Bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftmm.c#L280-L356) returns 0 for a zero count on a face without `FT_FACE_FLAG_VARIATION` without asking the driver, where 2.13.3 returned `Invalid_Argument` on a face with no variations. It sets `FT_FACE_FLAG_VARIATION` only when the driver reports a coordinate away from the axis default and clears it otherwise, where 2.13.3 set it for any non-zero count; Adobe multiple-master (Type 1) faces never report this, so changing their coordinates clears the flag. A coordinate outside the host `FT_Fixed` range throws on Windows, where the native type is 32 bits
+
+## change [FT_Set_Var_Blend_Coordinates]
+
+- [FT_Set_Var_Blend_Coordinates](../../../core/libs/prx/libSceFreeType/src/Variations.cpp) (libSceFreeType) - console signature and FreeType version are unverified. Bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftmm.c#L464-L537) sets `FT_FACE_FLAG_VARIATION` only when the driver reports a coordinate away from the axis default and clears it otherwise, where 2.13.3 set it for any non-zero count; Adobe multiple-master (Type 1) faces never report this, so changing their coordinates clears the flag. A coordinate outside the host `FT_Fixed` range throws on Windows, where the native type is 32 bits
+
+## change [FT_Set_MM_Blend_Coordinates]
+
+- [FT_Set_MM_Blend_Coordinates](../../../core/libs/prx/libSceFreeType/src/Variations.cpp) (libSceFreeType) - console signature and FreeType version are unverified. Bundled [FreeType 2.15.0](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftmm.c#L389-L456) returns the `-2` that [`TT_Set_MM_Blend`](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/truetype/ttgxvar.c#L3403-L3425) reports for a non-default coordinate on an SFNT variation face (TrueType, CFF2). The adapter sends SFNT faces to `FT_Set_Var_Blend_Coordinates`, documented as another name for this function, which maps `-2` to success and sets `FT_FACE_FLAG_VARIATION` only for a non-default coordinate, where 2.13.3 set it for any non-zero count. Adobe multiple-master faces keep `FT_Set_MM_Blend_Coordinates`, which sets the flag for any non-zero count. A coordinate outside the host `FT_Fixed` range throws on Windows, where the native type is 32 bits

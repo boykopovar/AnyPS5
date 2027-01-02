@@ -1,4 +1,5 @@
 #include "prx/libcurl/src/CurlHost.hpp"
+#include "prx/libcurl/src/CurlSockets.hpp"
 #include "prx/libcurl/libcurl.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <cerrno>
@@ -115,6 +116,33 @@ static int APS5_VABI DenyPush(CURL*, CURL*, size_t, struct curl_pushheaders*, vo
     return CURL_PUSH_DENY;
 }
 
+struct PushAcceptState {
+    CURL* parent = nullptr;
+    CURL* pushed = nullptr;
+    void* data = nullptr;
+    int calls = 0;
+};
+
+static PushAcceptState* activePushAccept = nullptr;
+
+static int APS5_VABI AcceptPush(CURL* parent, CURL* easy, size_t headers, struct curl_pushheaders* pushheaders, void* argument) {
+    Require(activePushAccept != nullptr);
+    Require(parent == activePushAccept->parent);
+    Require(easy == activePushAccept->pushed);
+    Require(headers == 0 && pushheaders == nullptr);
+    Require(argument == activePushAccept->data);
+    ++activePushAccept->calls;
+    return CURL_PUSH_OK;
+}
+
+struct PushMultiContext {
+    CurlSockets::Multi sockets;
+    void* timer = nullptr;
+    void* timerData = nullptr;
+    void* push = nullptr;
+    void* pushData = nullptr;
+};
+
 static int convertCount;
 
 static CURLcode APS5_VABI Convert(char*, size_t) {
@@ -219,6 +247,30 @@ static void TestShareCookieLifetime() {
     curl_easy_cleanup_nid_postfix(first);
 }
 
+static void TestPushAccept() {
+    CURL* parent = curl_easy_init_nid_postfix();
+    CURL* pushed = curl_easy_init_nid_postfix();
+    Require(parent != nullptr && pushed != nullptr && parent != pushed);
+    int marker = 0;
+    PushAcceptState state{};
+    state.parent = parent;
+    state.pushed = pushed;
+    state.data = &marker;
+    activePushAccept = &state;
+    PushMultiContext multi{};
+    multi.push = reinterpret_cast<void*>(AcceptPush);
+    multi.pushData = &marker;
+    Require(Push_nid_no_patch(parent, pushed, 0, nullptr, &multi) == CURL_PUSH_OK);
+    Require(state.calls == 1);
+    activePushAccept = nullptr;
+    Require(curl_easy_perform_nid_postfix(pushed) == CURLE_URL_MALFORMAT);
+    auto* duplicate = curl_easy_duphandle_nid_postfix(pushed);
+    Require(duplicate != nullptr && duplicate != pushed);
+    curl_easy_cleanup_nid_postfix(duplicate);
+    curl_easy_cleanup_nid_postfix(pushed);
+    curl_easy_cleanup_nid_postfix(parent);
+}
+
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     Require(curl_global_init_nid_postfix(CURL_GLOBAL_DEFAULT) == CURLE_OK);
@@ -287,6 +339,7 @@ int main() {
     Require(curl_multi_cleanup_nid_postfix(multi) == CURLM_OK);
     curl_easy_cleanup_nid_postfix(easy);
     Require(Push_nid_no_patch(easy, nullptr, 0, nullptr, nullptr) == CURL_PUSH_DENY);
+    TestPushAccept();
     curl_easy_cleanup_nid_postfix(nullptr);
     TestShareCookieLifetime();
     TestMultiTimerContextRebind();

@@ -1,4 +1,5 @@
 import contextlib
+import ctypes
 import hashlib
 import io
 import json
@@ -1118,6 +1119,31 @@ class VulkanRuntimeTests(unittest.TestCase):
                 self.assertEqual(hw_oracle.main(), 0)
         self.assertTrue(json.loads(output.getvalue())["validation_only"])
 
+    def test_mixed_ieee_and_dx10_clamp_pairs_are_refused_offline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            body, rows = Path(directory) / "body.s", Path(directory) / "rows.txt"
+            body.write_text("s_nop 0", encoding="utf-8")
+            rows.write_text("1 2 3 4\n", encoding="utf-8")
+            base = {name: str(value) for name, value in MODES.items() if name not in ("ieee", "dx10_clamp")}
+            cases = (({"ieee": "none", "dx10_clamp": "1"}, 2), ({"ieee": "0", "dx10_clamp": "none"}, 2),
+                     ({"ieee": "none", "dx10_clamp": "none"}, 0), ({"ieee": "0", "dx10_clamp": "1"}, 0))
+            for pair, expected in cases:
+                options = [part for name, value in {**base, **pair}.items() for part in ["--" + name.replace("_", "-"), value]]
+                argv = ["hw_oracle.py", str(body), str(rows), *options, "--validate-only", "--json"]
+                with self.subTest(pair=pair), patch("sys.argv", argv), \
+                        patch.object(hw_oracle, "run", side_effect=AssertionError("run")), \
+                        patch.object(hw_oracle, "target", side_effect=AssertionError("target lookup")), \
+                        patch.object(hw_oracle, "vulkan_runner", side_effect=AssertionError("runner lookup")), \
+                        contextlib.redirect_stderr(io.StringIO()) as errors, contextlib.redirect_stdout(io.StringIO()) as output:
+                    if expected:
+                        with self.assertRaises(SystemExit) as exited:
+                            hw_oracle.main()
+                        self.assertEqual(exited.exception.code, expected)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertIn("ieee and dx10_clamp must both be none", errors.getvalue())
+                    else:
+                        self.assertEqual(hw_oracle.main(), 0)
+
     def test_json_report_names_the_runtime(self):
         os.environ["HW_ORACLE_TARGET"] = "gfx1036"
         with tempfile.TemporaryDirectory() as directory:
@@ -1430,6 +1456,17 @@ class HipOracleTests(unittest.TestCase):
                 self.assertEqual(os.environ["HIP_VISIBLE_DEVICES"], expected)
         self.oracle_hip.hip.cache_clear()
 
+    def driver_targets(self):
+        library = self.oracle_hip.comgr()
+        count = ctypes.c_size_t()
+        self.oracle_hip.check(library.amd_comgr_get_isa_count(ctypes.byref(count)), "amd_comgr_get_isa_count")
+        targets = set()
+        for index in range(count.value):
+            name = ctypes.c_char_p()
+            self.oracle_hip.check(library.amd_comgr_get_isa_name(ctypes.c_size_t(index), ctypes.byref(name)), "amd_comgr_get_isa_name")
+            targets.add(name.value.decode("ascii").removeprefix("amdgcn-amd-amdhsa--"))
+        return targets
+
     def test_assembles_both_wave_sizes_with_the_driver_comgr(self):
         if os.name != "nt":
             self.skipTest("comgr from AMD's Windows driver")
@@ -1437,6 +1474,8 @@ class HipOracleTests(unittest.TestCase):
             self.oracle_hip.comgr()
         except self.oracle_hip.OracleError as error:
             self.skipTest(str(error))
+        targets = self.driver_targets()
+        self.assertIn("gfx1010", targets)
         for assembly_target, modes in (("gfx1010", MODES), ("gfx1201", MODES | {"ieee": None, "dx10_clamp": None})):
             for wave64, mask in ((False, "s8"), (True, "s[8:9]")):
                 body = f"  v_cmp_lt_f32 {mask}, v4, v5\n  v_cndmask_b32 v10, v6, v7, {mask}\n"
@@ -1446,6 +1485,8 @@ class HipOracleTests(unittest.TestCase):
                     hw_oracle.assemble(body, Path(tmp), wave64, **modes)
                     text = (Path(tmp) / "k.s").read_text()
                 with self.subTest(target=assembly_target, wave64=wave64):
+                    if assembly_target not in targets:
+                        self.skipTest(f"the driver's comgr has no {assembly_target} target")
                     self.assertEqual(self.oracle_hip.assemble(text.encode(), assembly_target, wave64)[:4], b"\x7fELF")
 
 

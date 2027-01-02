@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <string>
 #include <string_view>
@@ -164,7 +165,8 @@ void RequireIberianRows() {
         {"es_UY.utf8", SpanishLatinAmerica}, {"es-PR", SpanishLatinAmerica}, {"es-CU", SpanishLatinAmerica}, {"es-DO", SpanishLatinAmerica},
         {"pt", PortugueseBrazil}, {"pt-BR", PortugueseBrazil}, {"pt_BR.UTF-8", PortugueseBrazil}, {"PT-br", PortugueseBrazil},
         {"pt-PT", PortuguesePortugal}, {"pt_PT.UTF-8", PortuguesePortugal}, {"pt-AO", PortuguesePortugal}, {"pt-MZ", PortuguesePortugal},
-        {"pt-CV", PortuguesePortugal}, {"pt-TL", PortuguesePortugal},
+        {"pt-CV", PortuguesePortugal}, {"pt-TL", PortuguesePortugal}, {"pt-CH", PortuguesePortugal}, {"pt-FR", PortuguesePortugal},
+        {"pt-GQ", PortuguesePortugal}, {"pt-LU", PortuguesePortugal},
     };
     RequireLanguages(entries);
     constexpr const char* latinAmerica[] = {"MX", "AR", "BO", "BR", "BZ", "CL", "CO", "CR", "CU", "DO", "EC", "GT", "HN", "NI", "PA", "PE", "PR", "PY", "SV", "US", "UY", "VE", "419"};
@@ -180,11 +182,13 @@ void RequireChineseRows() {
         {"zh-HK", ChineseTraditional}, {"zh_HK.UTF-8", ChineseTraditional}, {"zh-MO", ChineseTraditional}, {"zh-Hant-HK", ChineseTraditional}, {"zh-Hant-MO", ChineseTraditional},
         {"zh-Hans-TW", ChineseSimplified}, {"zh-Hans-HK", ChineseSimplified}, {"zh-Hant-CN", ChineseTraditional},
         {"cmn", ChineseSimplified}, {"cmn-Hans-CN", ChineseSimplified}, {"cmn-Hant", ChineseTraditional}, {"cmn-TW", ChineseTraditional},
-        {"cmn-Hans-TW", ChineseSimplified},
+        {"cmn-HK", ChineseTraditional}, {"cmn-MO", ChineseTraditional},
+        {"cmn-Hans-TW", ChineseSimplified}, {"cmn-Hans-HK", ChineseSimplified},
         {"yue", ChineseTraditional}, {"yue-HK", ChineseTraditional}, {"yue-Hans-CN", ChineseSimplified},
         {"zh-cmn-Hant", ChineseTraditional}, {"zh_cmn_Hant_TW.UTF-8", ChineseTraditional},
         {"zh_cmn_Hant_TW.UTF-8@latin", ChineseTraditional}, {"zh_yue_Hant_HK.UTF-8@cyrillic", ChineseTraditional},
         {"zh-cmn-Hans-TW", ChineseSimplified}, {"zh-cmn-TW", ChineseTraditional},
+        {"zh-cmn-HK", ChineseTraditional}, {"zh_cmn_MO.UTF-8", ChineseTraditional}, {"zh-cmn-Hans-MO", ChineseSimplified},
         {"zh-yue", ChineseTraditional}, {"zh-yue-HK", ChineseTraditional}, {"zh-yue-Hans", ChineseSimplified},
     };
     RequireLanguages(entries);
@@ -290,6 +294,7 @@ void RequireHostResolution() {
     Require(Resolve({"pt_BR"}, notices) == PortugueseBrazil && notices.empty(), "pt_BR");
     Require(Resolve({"lt", "uk", "fr"}, notices) == Ukrainian && notices.empty(), "first recognised entry wins");
     Require(Resolve({"es", "fr", "de_DE.UTF-8"}, notices) == Spanish && notices.empty(), "LANGUAGE order");
+    Require(Resolve({"pt_CH.UTF-8", "pt-BR"}, notices) == PortuguesePortugal && notices.empty(), "Swiss Portuguese before Brazilian Portuguese");
     Require(Resolve({"en-GB", "fr"}, notices) == EnglishUk && notices.empty(), "first entry before later ones");
     Require(Resolve({"zh-Hant-TW"}, notices) == ChineseTraditional && notices.empty(), "zh-Hant-TW");
     Require(Resolve({"zh-cmn-Hant"}, notices) == ChineseTraditional && notices.empty(), "Mandarin extlang keeps its script");
@@ -308,6 +313,9 @@ void RequireHostResolution() {
     Require(notices[0] == "ANYPS5_LANGUAGE=auto: the host reports no locale, using English (United States), language number 1", notices[0]);
     notices.clear();
     Require(Resolve({"garbage!", "ja_JP"}, notices) == Japanese && notices.empty(), "malformed entry is skipped");
+    Require(Resolve({"bad\nline\r\t\x1f\""}, notices) == EnglishUs && notices.size() == 1, "control chars escaped");
+    Require(notices[0].find("\\nline\\r\\t\\x1f\\\"") != std::string::npos, notices[0]);
+    Require(notices[0].find('\n') == std::string::npos && notices[0].find('\r') == std::string::npos, "single-line notice");
 }
 
 void RequirePosixLanguageFallback() {
@@ -328,6 +336,22 @@ void RequirePosixLanguageFallback() {
     }
 }
 
+void RequireWindowsLanguagePreferences() {
+    using namespace SystemServiceLocale;
+    constexpr wchar_t preferred[] = L"lt-LT\0fr-CA\0en-US\0";
+    const auto locales = WindowsLocaleNames({preferred, std::size(preferred)}, L"de-DE");
+    Require(locales == std::vector<std::string>{"lt-LT", "fr-CA", "en-US", "de-DE"}, "Windows language preference order");
+
+    std::vector<std::string> notices;
+    Require(Resolve(locales, notices) == FrenchCanada && notices.empty(), "Windows preferred language before regional formats");
+    Require(Resolve(WindowsLocaleNames({}, L"de-DE"), notices) == German && notices.empty(), "Windows regional fallback without language preferences");
+
+    constexpr wchar_t unsupported[] = L"lt-LT\0lv-LV\0";
+    Require(Resolve(WindowsLocaleNames({unsupported, std::size(unsupported)}, L"es-MX"), notices) == SpanishLatinAmerica &&
+        notices.empty(), "Windows fallback when languages have no console match");
+    Require(WindowsLocaleNames({preferred, std::size(preferred)}, {}).size() == 3, "Windows preferences without a regional locale");
+}
+
 }
 
 int main() {
@@ -344,4 +368,5 @@ int main() {
     RequirePosixSource();
     RequireHostResolution();
     RequirePosixLanguageFallback();
+    RequireWindowsLanguagePreferences();
 }

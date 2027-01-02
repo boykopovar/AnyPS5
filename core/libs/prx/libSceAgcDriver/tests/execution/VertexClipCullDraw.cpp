@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -61,13 +63,18 @@ std::byte* AllocateWatched(std::size_t bytes) {
     return static_cast<std::byte*>(block);
 }
 
-alignas(256) constexpr std::array<std::uint32_t, 10> VertexCode{
+alignas(256) constexpr std::array<std::uint32_t, 12> VertexCode{
     0xe0382000, 0x80020005, 0xe0382010, 0x80020405, 0xbf8c3f70,
-    0xf80000cf, 0x03020100, 0xf80008df, 0x07060504, 0xbf810000,
+    0xf80000cf, 0x03020100, 0xf80008df, 0x07060504, 0xf800020f, 0x03020100, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 7> PixelCode{
     0x7e0002f2, 0x7e0202f2, 0x7e0402f2, 0x7e0602f2, 0xf800080f, 0x03020100, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 12> CornerPixelCode{
+    0xbefc0300, 0xc8120000, 0xc8160101, 0xd5410000, 0x03c90104, 0xd5410001,
+    0x03c90105, 0x7e0402f2, 0x7e0602f2, 0xf800180f, 0x03020100, 0xbf810000,
 };
 
 struct Vertex {
@@ -79,6 +86,11 @@ constexpr std::array<float, 3> PositionX{-3.0f, 1.0f, 1.0f};
 constexpr std::array<float, 3> PositionY{-1.0f, -1.0f, 3.0f};
 constexpr std::array<float, 3> Negative{-1.0f, -1.0f, -1.0f};
 constexpr std::array<float, 3> Mixed{-1.0f, 1.0f, -1.0f};
+constexpr std::array<float, 3> RectangleX{-1.0f, 1.0f, -1.0f};
+constexpr std::array<float, 3> RectangleY{-1.0f, -1.0f, 1.0f};
+constexpr std::array<float, 3> NegativeCorners{-3.0f, -1.0f, -1.0f};
+constexpr std::uint32_t TriangleList = 4u;
+constexpr std::uint32_t RectangleList = 17u;
 
 enum class Visible { All, None, X, Y };
 
@@ -89,13 +101,17 @@ struct Step {
     std::array<float, 3> component0;
     std::array<float, 3> component1;
     std::array<float, 3> component2;
+    std::uint32_t primitive = TriangleList;
 };
 
-const std::array<Step, 4> Steps{{
+const std::array<Step, 7> Steps{{
     {"no enable bits", DistanceVector, Visible::All, Negative, Negative, Negative},
     {"clip plane 0 from component 0", DistanceVector | 0x1u, Visible::X, PositionX, Negative, Negative},
     {"cull plane 0 from component 2, not every vertex negative", DistanceVector | 0x400u, Visible::All, Negative, Negative, Mixed},
     {"clip plane 1 alone, from component 1", DistanceVector | 0x2u, Visible::Y, Negative, PositionY, Negative},
+    {"cull plane 0 from component 0, every vertex negative", DistanceVector | 0x100u, Visible::None, Negative, Mixed, Mixed},
+    {"rectangle, cull plane 0 from component 0, every vertex negative and the fourth corner positive", DistanceVector | 0x100u, Visible::None, NegativeCorners, Mixed, Mixed, RectangleList},
+    {"rectangle, cull plane 0 from component 2, not every vertex negative", DistanceVector | 0x400u, Visible::All, Negative, Negative, Mixed, RectangleList},
 }};
 
 struct RegisteredShader {
@@ -142,12 +158,13 @@ void SetRegister(std::vector<std::uint32_t>& words, std::uint32_t opcode, std::u
     words.push_back(value);
 }
 
-std::vector<std::uint32_t> Frame(const Step& step, const std::array<Vertex, 3>& vertices) {
+std::vector<std::uint32_t> Frame(const Step& step, const std::array<Vertex, 3>& vertices, std::span<const std::uint32_t> pixelCode) {
     const auto colorAddress = reinterpret_cast<std::uintptr_t>(ColorMemory);
     const auto vertexAddress = reinterpret_cast<std::uintptr_t>(VertexCode.data());
-    const auto pixelAddress = reinterpret_cast<std::uintptr_t>(PixelCode.data());
+    const auto pixelAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
     std::vector<std::uint32_t> words;
     for (const auto& [offset, value] : ContextBaseline) SetRegister(words, SetContextReg, offset, value);
+    SetRegister(words, SetContextReg, 0x191, 0u);
     SetRegister(words, SetContextReg, 0x207, step.control);
     SetRegister(words, SetContextReg, 0x318, static_cast<std::uint32_t>(colorAddress >> 8u));
     SetRegister(words, SetContextReg, 0x390, static_cast<std::uint32_t>(colorAddress >> 40u));
@@ -161,7 +178,7 @@ std::vector<std::uint32_t> Frame(const Step& step, const std::array<Vertex, 3>& 
     SetRegister(words, SetContextReg, 0x82, extent);
     SetRegister(words, SetContextReg, 0x91, extent);
     SetRegister(words, SetContextReg, 0x95, extent);
-    SetRegister(words, SetUconfigReg, 0x242, 4u);
+    SetRegister(words, SetUconfigReg, 0x242, step.primitive);
     SetRegister(words, SetShReg, 0x008, static_cast<std::uint32_t>(pixelAddress >> 8u));
     SetRegister(words, SetShReg, 0x009, static_cast<std::uint32_t>(pixelAddress >> 40u));
     SetRegister(words, SetShReg, 0x00b, 0u);
@@ -196,7 +213,7 @@ void PositionExportLayoutTests() {
     using AgcDriver::DriverDetail::PositionExportLayout;
     constexpr std::array<std::uint32_t, 3> PositionOnly{0xf80008cfu, 0x03020100u, 0xbf810000u};
     Require(PositionExportLayout(nullptr, 0, VertexCode, 0x0040000fu) == 0x0040000fu, "a program exporting pos1 lost its position export bits");
-    Require(PositionExportLayout(nullptr, 0, VertexCode, 0x0144000fu) == 0x0040000fu, "bits outside the position export layout reached the vertex info");
+    Require(PositionExportLayout(nullptr, 0, VertexCode, 0x0144000fu) == 0x0140000fu, "bits outside the position export layout reached the vertex info");
     Require(PositionExportLayout(nullptr, 0, PositionOnly, 0x0040000fu) == 0u, "a program exporting only pos0 kept the position export bits");
     AgcDriver::DriverDetail::ShaderSnapshot snapshot{0x10000u, 0u, 1u, {PositionOnly.begin(), PositionOnly.end()}, {}};
     for (int use = 0; use < 2; ++use) Require(PositionExportLayout(&snapshot, 0, snapshot.code, 0x0040000fu) == 0u, "a cached pos0-only program kept the position export bits");
@@ -204,6 +221,24 @@ void PositionExportLayoutTests() {
     Require(PositionExportLayout(&snapshot, 2, std::span(snapshot.code).subspan(2), 0x0040000fu) == 0x0040000fu, "a program at an offset was answered from the cache of its snapshot");
     constexpr std::array<std::uint32_t, 1> PaddedTail{0u};
     Require(PositionExportLayout(nullptr, 0, PaddedTail, 0x0040000fu) == 0x0040000fu, "an undecodable registered tail lost the guest's position export bits");
+    constexpr std::array<std::uint32_t, 2> TrapTemporarySource{0x80008073u, 0xbf810000u};
+    bool undecodable = false;
+    try {
+        static_cast<void>(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(TrapTemporarySource));
+    } catch (const std::invalid_argument& error) {
+        undecodable = std::string(error.what()).find("operand code 115") != std::string::npos;
+    }
+    Require(undecodable, "the program reading ttmp7 decodes, so it no longer covers an undecodable operand");
+    Require(PositionExportLayout(nullptr, 0, TrapTemporarySource, 0x0040000fu) == 0x0040000fu, "a program with an undecodable operand lost the guest's position export bits instead of leaving its refusal to the recompile");
+    constexpr std::array<std::uint32_t, 3> UnknownVopcSdwa{0x7c8000f9u, 0x00000000u, 0xbf810000u};
+    bool unsupported = false;
+    try {
+        static_cast<void>(ShaderRecompiler::RdnaInstructionDecoder{}.Decode(UnknownVopcSdwa));
+    } catch (const ShaderRecompiler::UnsupportedInstructionError&) {
+        unsupported = true;
+    }
+    Require(unsupported, "VOPC opcode 0x40 under SDWA no longer throws UnsupportedInstructionError, so the program no longer covers an unimplemented VOPC SDWA opcode");
+    Require(PositionExportLayout(nullptr, 0, UnknownVopcSdwa, 0x0040000fu) == 0x0040000fu, "a program with an unimplemented VOPC SDWA opcode lost the guest's position export bits instead of leaving its refusal to the recompile");
 }
 
 }
@@ -212,26 +247,38 @@ int main(int argc, char** argv) {
     try {
         const bool noKey = argc > 1 && std::string(argv[1]) == "no-key";
         if (noKey) Require(std::getenv("APS5_NO_DRAW_KEY") != nullptr, "the no-key run must start with APS5_NO_DRAW_KEY set");
+        const bool corners = argc > 1 && std::string(argv[1]) == "corners";
+        if (corners) Require(std::getenv("APS5_NO_FRAGMENT_SHADER_BARYCENTRIC") != nullptr, "the corner run must start with APS5_NO_FRAGMENT_SHADER_BARYCENTRIC set");
+        const auto pixelCode = corners ? std::span<const std::uint32_t>(CornerPixelCode) : std::span<const std::uint32_t>(PixelCode);
         PositionExportLayoutTests();
         bool cullDistance = false;
+        bool tessellation = false;
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             cullDistance = TargetHasCapability(device->Target(), spv::CapabilityCullDistance);
+            tessellation = device->Target().tessellation.has_value() && TargetHasCapability(device->Target(), spv::CapabilityTessellation);
+            if (corners && !tessellation && !device->GeometryLimits()) {
+                std::puts("the corner run needs geometry or tessellation shaders");
+                return VulkanTestSkipped;
+            }
         }
         if (!cullDistance) std::puts("cull distance steps skipped, the device has no shaderCullDistance");
+        if (!tessellation) std::puts("rectangle steps skipped, the device has no tessellation");
         ColorMemory = AllocateWatched(2 * Block);
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
-        Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
+        Register(PixelShader, pixelCode.data(), static_cast<std::uint32_t>(pixelCode.size_bytes()), 1);
         for (const auto& step : Steps) {
             if (!cullDistance && (step.control & CullDistanceEnables) != 0u) continue;
+            if (!tessellation && step.primitive == RectangleList) continue;
             std::array<Vertex, 3> vertices{};
             for (std::size_t i = 0; i < vertices.size(); ++i) {
-                vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {step.component0[i], step.component1[i], step.component2[i], 0.0f}};
+                const bool rectangle = step.primitive == RectangleList;
+                vertices[i] = {{rectangle ? RectangleX[i] : PositionX[i], rectangle ? RectangleY[i] : PositionY[i], 0.5f, 1.0f}, {step.component0[i], step.component1[i], step.component2[i], 0.0f}};
             }
             std::fill_n(ColorMemory, ColorBytes, std::byte{0});
             EndOfPipe = 0;
-            auto words = Frame(step, vertices);
+            auto words = Frame(step, vertices, pixelCode);
             Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
             Require(sceAgcDriverSubmitDcb(&packet) == 0, std::string("DCB submission failed for ") + step.name);
             AgcDriverWaitIdle_nid_postfix();

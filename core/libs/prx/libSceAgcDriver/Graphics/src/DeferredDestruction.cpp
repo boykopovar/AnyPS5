@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -95,28 +96,33 @@ PFN_vkGetDeviceProcAddr DeferDestructionToIdle(VkDevice device, PFN_vkGetDeviceP
     return &deferringDeviceProc;
 }
 
-void DestroyDeferredAtIdle(const Context& context, std::chrono::steady_clock::time_point now) {
+VkResult DestroyDeferredAtIdle(const Context& context, std::chrono::steady_clock::time_point now) {
     auto& state = registry();
     {
         std::lock_guard lock(state.mutex);
         const auto found = state.devices.find(context.device);
-        if (found == state.devices.end()) return;
+        if (found == state.devices.end()) return VK_SUCCESS;
         const auto objects = found->second.buffers.size() + found->second.memory.size();
-        if (objects == 0 || (objects < DrainObjects && now - found->second.oldest < DrainAge)) return;
+        if (objects == 0 || (objects < DrainObjects && now - found->second.oldest < DrainAge)) return VK_SUCCESS;
     }
-    const auto idle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue);
+    VkResult idle;
+    {
+        const QueueAccess access(context.queue);
+        idle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue);
+    }
     if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) throw std::runtime_error("AGC graphics: vkQueueWaitIdle before destroying deferred objects: Vulkan result " + std::to_string(idle));
     Deferred taken;
     {
         std::lock_guard lock(state.mutex);
         const auto found = state.devices.find(context.device);
-        if (found == state.devices.end()) return;
+        if (found == state.devices.end()) return idle;
         taken.destroyBuffer = found->second.destroyBuffer;
         taken.freeMemory = found->second.freeMemory;
         taken.buffers.swap(found->second.buffers);
         taken.memory.swap(found->second.memory);
     }
     destroyAll(context.device, taken);
+    return idle;
 }
 
 void DestroyDeferredObjects(VkDevice device) noexcept {

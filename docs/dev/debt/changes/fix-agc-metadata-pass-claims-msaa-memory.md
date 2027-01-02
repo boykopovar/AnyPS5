@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [Multisampled color targets]
+
+- [Multisampled color targets](../../../core/libs/prx/libSceAgcDriver/Graphics/src/MultisampleTarget.cpp) keep samples on the host; guest access to live samples throws. Guarded access retires a target if its samples are not host-only (sampled before any draw, storage write or absorbed fill; rebuilt next use) or if its memory was reused since: a watched CPU write, a bind over a guarded range of another color target (not its sRGB twin), depth/stencil or HTILE, or a CB fast-clear eliminate or DCC decompress over an overlapping single-sample target. One-fragment FMASK guards are never claimed. Sampling after that loses the samples. A target made or cleared from DCC or CMASK keys retires the owners over them if driver stores to watched memory rewrote all keys since their last use, else refuses. Unmapping a whole guarded range (color plane or EQAA FMASK) retires the target and its guards; partial unmaps keep them. Retired owners drop on next lookup; recorded work and views keep images.

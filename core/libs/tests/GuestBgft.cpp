@@ -1,10 +1,12 @@
 #include "prx/libSceBgft/libSceBgft.hpp"
 #include "SceTypes.hpp"
+#include <barrier>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -16,6 +18,12 @@ public:
     const BgftStorageTaskParam* AsParams() const {
         return reinterpret_cast<const BgftStorageTaskParam*>(bytes);
     }
+    void SetU32(std::size_t offset, std::uint32_t value) {
+        std::memcpy(bytes + offset, &value, sizeof(value));
+    }
+    void SetU64(std::size_t offset, std::uint64_t value) {
+        std::memcpy(bytes + offset, &value, sizeof(value));
+    }
 private:
     std::byte bytes[sizeof(BgftStorageTaskParam)]{};
 };
@@ -23,6 +31,46 @@ private:
 static void Fill(char* text, std::size_t length) {
     std::memset(text, 'A', length);
     text[length] = 0;
+}
+
+static void CheckConcurrentTransitions(const BgftInitParam& params) {
+    constexpr int alreadyInitialized = static_cast<int>(0x80990001);
+    constexpr int notInitialized = static_cast<int>(0x80990002);
+    for (int iteration = 0; iteration < 32; ++iteration) {
+        int publicInit = -1;
+        int internalInit = -1;
+        std::barrier initGate(3);
+        std::thread publicInitializer([&] {
+            initGate.arrive_and_wait();
+            publicInit = sceBgftServiceInit(&params);
+        });
+        std::thread internalInitializer([&] {
+            initGate.arrive_and_wait();
+            internalInit = sceBgftServiceIntInit(&params);
+        });
+        initGate.arrive_and_wait();
+        publicInitializer.join();
+        internalInitializer.join();
+        Require((publicInit == 0 && internalInit == alreadyInitialized) ||
+                (internalInit == 0 && publicInit == alreadyInitialized));
+
+        int publicTerm = -1;
+        int internalTerm = -1;
+        std::barrier termGate(3);
+        std::thread publicTerminator([&] {
+            termGate.arrive_and_wait();
+            publicTerm = sceBgftServiceTerm();
+        });
+        std::thread internalTerminator([&] {
+            termGate.arrive_and_wait();
+            internalTerm = sceBgftServiceIntTerm();
+        });
+        termGate.arrive_and_wait();
+        publicTerminator.join();
+        internalTerminator.join();
+        Require((publicTerm == 0 && internalTerm == notInitialized) ||
+                (internalTerm == 0 && publicTerm == notInitialized));
+    }
 }
 
 int main() {
@@ -228,5 +276,45 @@ int main() {
     Require(sceBgftServiceTerm() == 0);
     Require(sceBgftServiceIntTerm() == notInitialized);
     Require(taskId == 0x5a5a5a5a);
+
+    Require(sceBgftServiceIntDownloadRegisterTaskByStorage(nullptr, &taskId) == invalidArgument);
+    errno = 71;
+    Require(sceBgftServiceIntDownloadRegisterTaskByStorage(reinterpret_cast<const BgftStorageTaskParam*>(0x10), &taskId) == notInitialized);
+    Require(errno == 71);
+    Require(taskId == 0x5a5a5a5a);
+
+    RawParams uncheckedStrings;
+    uncheckedStrings.SetPointer(0x8, "UP0001-CUSA00000_00-AAAAAAAAAAAAAAAA");
+    uncheckedStrings.SetPointer(0x30, reinterpret_cast<const char*>(0x10));
+    uncheckedStrings.SetPointer(0x40, reinterpret_cast<const char*>(0x10));
+    uncheckedStrings.SetPointer(0x48, reinterpret_cast<const char*>(0x10));
+    uncheckedStrings.SetPointer(0x50, reinterpret_cast<const char*>(0x10));
+    uncheckedStrings.SetPointer(0x58, reinterpret_cast<const char*>(0x10));
+    uncheckedStrings.SetU32(0x00, 0xffffffffu);
+    uncheckedStrings.SetU32(0x04, 0u);
+    uncheckedStrings.SetU32(0x38, 0x12345678u);
+    uncheckedStrings.SetU64(0x60, 0x0123456789abcdefull);
+    uncheckedStrings.SetU32(0x68, 0x0badf00du);
+
+    Require(sceBgftServiceIntInit(&initialized) == 0);
+    errno = 71;
+    Require(sceBgftServiceIntDownloadRegisterTaskByStorageEx(uncheckedStrings.AsParams(), &taskId) == notSupported);
+    Require(errno == 71);
+    Require(taskId == 0x5a5a5a5a);
+    errno = 71;
+    Require(sceBgftServiceIntDownloadRegisterTaskByStorage(uncheckedStrings.AsParams(), &taskId) == notSupported);
+    Require(errno == 71);
+    Require(taskId == 0x5a5a5a5a);
+
+    RawParams aliasText32 = valid;
+    aliasText32.SetPointer(0x20, reinterpret_cast<const char*>(0x10));
+    Require(sceBgftServiceIntDownloadRegisterTaskByStorageEx(aliasText32.AsParams(), &taskId) == invalidArgument);
+    Require(sceBgftServiceIntDownloadRegisterTaskByStorage(aliasText32.AsParams(), &taskId) == invalidArgument);
+    Require(taskId == 0x5a5a5a5a);
+
+    Require(sceBgftServiceIntDownloadRegisterTaskByStorage(valid.AsParams(), nullptr) == invalidArgument);
+    Require(taskId == 0x5a5a5a5a);
+    Require(sceBgftServiceIntTerm() == 0);
+    CheckConcurrentTransitions(initialized);
     return 0;
 }

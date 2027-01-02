@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/DeviceFault.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -6,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,7 +46,8 @@ VkDevice FakeDevice() {
 }
 
 std::string TempFile() {
-    return (std::filesystem::temp_directory_path() / "aps5-vendor-dump-test.bin").string();
+    static const std::string name = "aps5-vendor-dump-test-" + std::to_string(std::random_device{}()) + ".bin";
+    return (std::filesystem::temp_directory_path() / name).string();
 }
 
 std::vector<std::byte> ReadFile(const std::string& path) {
@@ -96,6 +99,8 @@ void Write() {
 int dumpCalls = 0;
 bool dumpFails = false;
 VkDeviceSize dumpSize = 0;
+VkDeviceSize dumpReportedSize = 0;
+VkResult dumpResult = VK_SUCCESS;
 std::vector<std::byte> dumpContents;
 
 VKAPI_ATTR VkResult VKAPI_CALL MockDumpInfo(VkDevice device, VkDeviceFaultCountsEXT* counts, VkDeviceFaultInfoEXT* info) {
@@ -109,9 +114,11 @@ VKAPI_ATTR VkResult VKAPI_CALL MockDumpInfo(VkDevice device, VkDeviceFaultCounts
         return VK_SUCCESS;
     }
     if (counts->addressInfoCount != 0 || counts->vendorInfoCount != 0) return VK_ERROR_UNKNOWN;
-    if (counts->vendorBinarySize != dumpContents.size() || info->pVendorBinaryData == nullptr) return VK_INCOMPLETE;
-    std::memcpy(info->pVendorBinaryData, dumpContents.data(), dumpContents.size());
-    return VK_SUCCESS;
+    if (info->pVendorBinaryData == nullptr) return VK_ERROR_UNKNOWN;
+    const auto copied = std::min({dumpContents.size(), static_cast<std::size_t>(counts->vendorBinarySize), static_cast<std::size_t>(dumpReportedSize)});
+    if (copied != 0) std::memcpy(info->pVendorBinaryData, dumpContents.data(), copied);
+    counts->vendorBinarySize = dumpReportedSize;
+    return dumpResult;
 }
 
 void DumpWrites() {
@@ -119,12 +126,40 @@ void DumpWrites() {
     dumpFails = false;
     dumpContents = {std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}};
     dumpSize = static_cast<VkDeviceSize>(dumpContents.size());
+    dumpReportedSize = dumpSize;
+    dumpResult = VK_SUCCESS;
     const std::string path = TempFile();
     std::filesystem::remove(path);
     AgcDriver::DumpDeviceFaultVendorBinary(FakeDevice(), MockDumpInfo, path.c_str());
     Require(dumpCalls == 2, "the vendor binary was not queried for size and then for data");
     const auto read = ReadFile(path);
     Require(read == dumpContents, "the dump file does not hold the queried vendor binary");
+    std::filesystem::remove(path);
+}
+
+void DumpZeroReturn() {
+    const std::string path = TempFile();
+    const std::byte previous[] = {std::byte{0x11}, std::byte{0x22}, std::byte{0x33}};
+    dumpFails = false;
+    dumpContents = {std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}};
+    dumpSize = static_cast<VkDeviceSize>(dumpContents.size());
+    for (const auto result : {VK_SUCCESS, VK_INCOMPLETE}) {
+        dumpCalls = 0;
+        dumpReportedSize = 0;
+        dumpResult = result;
+        Require(AgcDriver::WriteDeviceFaultVendorBinary(path.c_str(), previous, sizeof(previous)), "the prior dump was not seeded");
+        AgcDriver::DumpDeviceFaultVendorBinary(FakeDevice(), MockDumpInfo, path.c_str());
+        Require(dumpCalls == 2, "the zero-byte fill was not queried after the size query");
+        const auto read = ReadFile(path);
+        Require(read.size() == sizeof(previous) && std::memcmp(read.data(), previous, sizeof(previous)) == 0, "a successful or incomplete zero-byte fill truncated the prior dump");
+    }
+    dumpCalls = 0;
+    dumpReportedSize = 2;
+    dumpResult = VK_INCOMPLETE;
+    Require(AgcDriver::WriteDeviceFaultVendorBinary(path.c_str(), previous, sizeof(previous)), "the prior dump was not seeded before the short fill");
+    AgcDriver::DumpDeviceFaultVendorBinary(FakeDevice(), MockDumpInfo, path.c_str());
+    const auto shortRead = ReadFile(path);
+    Require(shortRead.size() == 2 && shortRead[0] == dumpContents[0] && shortRead[1] == dumpContents[1], "a shorter incomplete response did not replace the dump with exactly its returned bytes");
     std::filesystem::remove(path);
 }
 
@@ -155,6 +190,7 @@ int main() {
         DumpPath();
         Write();
         DumpWrites();
+        DumpZeroReturn();
         DumpSkips();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_vendor_dump: %s\n", error.what());

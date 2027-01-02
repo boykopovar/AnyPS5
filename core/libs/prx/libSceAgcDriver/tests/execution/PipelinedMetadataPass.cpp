@@ -54,6 +54,7 @@ std::byte* allocateMemory() {
 std::byte* const Memory = allocateMemory();
 const std::span<std::uint32_t, Width * Height> Surface{reinterpret_cast<std::uint32_t*>(Memory), Width * Height};
 const std::span<std::uint8_t, 4096> Cmask{reinterpret_cast<std::uint8_t*>(Memory + 4096), 4096};
+const std::span<std::uint32_t, 3> Indices{reinterpret_cast<std::uint32_t*>(Memory + 8192), 3};
 
 void check(bool condition, const std::string& what) {
     if (!condition) throw std::runtime_error("pipelined metadata pass: " + what);
@@ -68,7 +69,7 @@ void dmaFill(std::vector<std::uint32_t>& words, std::uint32_t data, const void* 
     words.insert(words.end(), {0xc0055000u, 2u << 29u, data, 0u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), bytes});
 }
 
-void eliminate(std::vector<std::uint32_t>& words) {
+void eliminateState(std::vector<std::uint32_t>& words) {
     const auto surface = reinterpret_cast<std::uintptr_t>(Surface.data());
     const auto cmask = reinterpret_cast<std::uintptr_t>(Cmask.data());
     words.insert(words.end(), {0xc0017900u, 0x242u, 4u});
@@ -96,8 +97,19 @@ void eliminate(std::vector<std::uint32_t>& words) {
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
     };
     for (const auto& [offset, value] : context) setContext(words, offset, value);
+}
+
+void eliminate(std::vector<std::uint32_t>& words) {
+    eliminateState(words);
     words.insert(words.end(), {0xc0002f00u, 1u});
     words.insert(words.end(), {0xc0012d00u, 3u, 2u});
+}
+
+void eliminateIndexed(std::vector<std::uint32_t>& words, std::uint32_t count, std::uint32_t instances) {
+    const auto indices = reinterpret_cast<std::uintptr_t>(Indices.data());
+    eliminateState(words);
+    words.insert(words.end(), {0xc0002f00u, instances, 0xc0002a00u, 1u});
+    words.insert(words.end(), {0xc0042700u, static_cast<std::uint32_t>(Indices.size()), static_cast<std::uint32_t>(indices), static_cast<std::uint32_t>(indices >> 32u), count, 0u});
 }
 
 void submit(std::vector<std::uint32_t>& words) {
@@ -106,14 +118,18 @@ void submit(std::vector<std::uint32_t>& words) {
     AgcDriverWaitIdle_nid_postfix();
 }
 
-void expectEliminated(const std::string& what) {
+void expectSurface(const std::string& what, std::uint32_t texel, std::uint8_t mask) {
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(Surface.data()), Surface.size_bytes(), nullptr, "test");
     }
-    for (std::size_t i = 0; i < Surface.size(); ++i) check(Surface[i] == Clear, what + ": texel " + std::to_string(i) + " holds " + std::to_string(Surface[i]));
+    for (std::size_t i = 0; i < Surface.size(); ++i) check(Surface[i] == texel, what + ": texel " + std::to_string(i) + " holds " + std::to_string(Surface[i]));
     const auto cmaskBytes = AgcDriver::Graphics::CmaskLayout(Width, Height).Bytes();
-    for (std::size_t i = 0; i < cmaskBytes; ++i) check(Cmask[i] == 0xffu, what + ": the CMASK was not left expanded");
+    for (std::size_t i = 0; i < cmaskBytes; ++i) check(Cmask[i] == mask, what + ": CMASK byte " + std::to_string(i) + " holds " + std::to_string(Cmask[i]));
+}
+
+void expectEliminated(const std::string& what) {
+    expectSurface(what, Clear, 0xffu);
 }
 
 }
@@ -135,6 +151,7 @@ int main() {
             GuestAllocations::Mutation mutation;
             mutation.Add(Surface.data(), Surface.size_bytes(), true, true, true);
             mutation.Add(Cmask.data(), Cmask.size(), true, true, true);
+            mutation.Add(Indices.data(), Indices.size_bytes(), true, true, true);
         }
         using AgcDriver::DriverDetail::DrawPipeline;
         std::fill(Surface.begin(), Surface.end(), Stale);
@@ -160,10 +177,22 @@ int main() {
         releaser.join();
         check(DrawPipeline::PipelinedMetadataPasses() == before + 1u, "the second eliminate was not ordered with the commits (" + std::to_string(DrawPipeline::PipelinedMetadataPasses() - before) + " pipelined)");
         expectEliminated("the eliminate after the queued stores");
+        for (std::uint32_t index = 0; index < Indices.size(); ++index) Indices[index] = index;
+        for (const auto& [count, instances] : {std::pair{0u, 1u}, {3u, 0u}, {3u, 1u}}) {
+            std::vector<std::uint32_t> indexed;
+            dmaFill(indexed, Stale, Surface.data(), static_cast<std::uint32_t>(Surface.size_bytes()));
+            dmaFill(indexed, 0, Cmask.data(), static_cast<std::uint32_t>(Cmask.size()));
+            eliminateIndexed(indexed, count, instances);
+            submit(indexed);
+            const auto what = "an indexed eliminate of " + std::to_string(count) + " indices and " + std::to_string(instances) + " instances";
+            if (count == 0 || instances == 0) expectSurface(what, Stale, 0);
+            else expectEliminated(what);
+        }
         {
             GuestAllocations::Mutation mutation;
             mutation.Remove(Surface.data());
             mutation.Remove(Cmask.data());
+            mutation.Remove(Indices.data());
         }
         LibcRunShutdown_nid_postfix();
         std::puts("pipelined metadata pass tests passed");

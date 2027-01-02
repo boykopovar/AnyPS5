@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
     constexpr int initialized = static_cast<int>(0x804E0905);
     constexpr int notInitialized = static_cast<int>(0x804E0901);
     constexpr int voiceNotInitialized = static_cast<int>(0x804E0801);
+    constexpr int limitReached = static_cast<int>(0x804E0907);
     const auto appType = static_cast<std::int32_t>(std::strtoul(argv[1], nullptr, 16));
     std::vector<std::uint8_t> memory(0x40000, 0xAA);
     Require(sceVoiceQoSEnd() == notInitialized);
@@ -248,9 +249,31 @@ int main(int argc, char** argv) {
     Require(errno == 71);
     std::int32_t duplicate = -1;
     Require(sceVoiceQoSConnect(&duplicate, local, remote) == 0 && duplicate > 0 && duplicate != connection);
-    Require(sceVoiceQoSDisconnect(duplicate) == 0);
+    std::vector<std::int32_t> connectionIds{connection, duplicate};
+    for (std::int32_t expected = 2; expected < connectionLimit; ++expected) {
+        std::int32_t created = -1;
+        Require(sceVoiceQoSConnect(&created, local, remote) == 0 && created == expected);
+        connectionIds.push_back(created);
+    }
+    std::int32_t exhaustedConnection = 123;
+    Require(sceVoiceQoSConnect(&exhaustedConnection, local, remote) == limitReached && exhaustedConnection == -1);
+    const std::int32_t highSlot = connectionLimit - 1;
+    constexpr std::int32_t lowSlot = 2;
+    Require(sceVoiceQoSDisconnect(highSlot) == 0);
+    Require(sceVoiceQoSDisconnect(lowSlot) == 0);
+    std::int32_t reusedLow = -1;
+    std::int32_t reusedHigh = -1;
+    Require(sceVoiceQoSConnect(&reusedLow, local, remote) == 0 && reusedLow == lowSlot);
+    Require(sceVoiceQoSConnect(&reusedHigh, local, remote) == 0 && reusedHigh == highSlot);
+    for (const std::int32_t id : connectionIds) {
+        std::int32_t existingLocal = -1;
+        std::int32_t existingRemote = -1;
+        Require(sceVoiceQoSGetLocalEndpoint(id, &existingLocal) == 0 && existingLocal == local);
+        Require(sceVoiceQoSGetRemoteEndpoint(id, &existingRemote) == 0 && existingRemote == remote);
+    }
+    exhaustedConnection = 123;
+    Require(sceVoiceQoSConnect(&exhaustedConnection, local, remote) == limitReached && exhaustedConnection == -1);
 
-    constexpr int limitReached = static_cast<int>(0x804E0907);
     std::int32_t otherLocal = 12;
     Require(sceVoiceQoSCreateLocalEndpoint(&otherLocal, 1, 0, 0) == limitReached && otherLocal == -1);
     Require(sceVoiceQoSCreateLocalEndpoint(&otherLocal, 2, 0, 0) == limitReached && otherLocal == -1);
@@ -267,6 +290,41 @@ int main(int argc, char** argv) {
     Require(sceVoiceQoSSetRemoteEndpointAttribute(remote, 3, &level, 0) == argumentInvalid);
     Require(sceVoiceQoSSetRemoteEndpointAttribute(remote, 3, &level, -1) == argumentInvalid);
     Require(sceVoiceQoSSetRemoteEndpointAttribute(remote + 100, 3, &level, sizeof(level)) == argumentInvalid);
+
+    std::uint8_t remoteMute = 0xFF;
+    std::uint8_t localMuteBefore = 0xFF;
+    Require(sceVoiceQoSGetLocalEndpointAttribute(local, 1, &localMuteBefore, sizeof(localMuteBefore)) == 0);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote, 3, &remoteMute, sizeof(remoteMute)) == argumentInvalid);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote, 3, nullptr, sizeof(remoteMute)) == argumentInvalid);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote, 3, &remoteMute, 0) == argumentInvalid);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote, 7, &remoteMute, -1) == argumentInvalid);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(-1, 7, &remoteMute, sizeof(remoteMute)) == argumentInvalid);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote + 100, 7, &remoteMute, sizeof(remoteMute)) == argumentInvalid);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote + 1, 7, &remoteMute, sizeof(remoteMute)) == argumentInvalid);
+    Require(sceVoiceQoSSetRemoteEndpointAttribute(remote + 1, 7, &remoteMute, sizeof(remoteMute)) == argumentInvalid);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote, 7, &remoteMute, sizeof(remoteMute)) == 0 && remoteMute == 0);
+    bool titleMuteBefore = true;
+    Require(sceVoiceGetMuteFlag(titlePort, &titleMuteBefore) == 0);
+    const std::uint8_t remoteMuted = 1;
+    Require(sceVoiceQoSSetRemoteEndpointAttribute(remote, 7, &remoteMuted, sizeof(remoteMuted)) == 0);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote, 7, &remoteMute, sizeof(remoteMute)) == 0 && remoteMute != 0);
+    std::uint8_t localMuteAfter = 0xFF;
+    Require(sceVoiceQoSGetLocalEndpointAttribute(local, 1, &localMuteAfter, sizeof(localMuteAfter)) == 0 && localMuteAfter == localMuteBefore);
+    bool titleMuteAfter = true;
+    Require(sceVoiceGetMuteFlag(titlePort, &titleMuteAfter) == 0 && titleMuteAfter == titleMuteBefore);
+    const std::uint8_t remoteUnmuted = 0;
+    Require(sceVoiceQoSSetRemoteEndpointAttribute(remote, 7, &remoteUnmuted, sizeof(remoteUnmuted)) == 0);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote, 7, &remoteMute, sizeof(remoteMute)) == 0 && remoteMute == 0);
+
+    std::int32_t statusBefore = -1;
+    Require(sceVoiceQoSGetStatus(connection, 2, &statusBefore, 4) == 0);
+    std::vector<std::uint8_t> rejectedPacket(1024, 0);
+    std::uint32_t rejectedSize = static_cast<std::uint32_t>(rejectedPacket.size());
+    Require(sceVoiceQoSReadPacket(connection, nullptr, &rejectedSize) == argumentInvalid);
+    Require(sceVoiceQoSWritePacket(connection, nullptr, &rejectedSize) == argumentInvalid);
+    Require(sceVoiceQoSReadPacket(connection + 100, rejectedPacket.data(), &rejectedSize) == argumentInvalid);
+    Require(sceVoiceQoSGetStatus(connection, 2, &statusBefore, 4) == 0);
+    Require(sceVoiceQoSDebugGetStatus(connection, 200, &statusBefore, 4) == 0);
 
     std::vector<std::uint8_t> packet(1024, 0);
     std::uint32_t packetSize = static_cast<std::uint32_t>(packet.size());
@@ -290,7 +348,6 @@ int main(int argc, char** argv) {
     Require(sceVoiceQoSGetStatus(connection, 5, &statusOut, 4) == argumentInvalid);
     Require(sceVoiceQoSDebugGetStatus(connection, 211, &statusOut, 4) == argumentInvalid);
 
-    Require(NotImplemented([&] { sceVoiceQoSSetRemoteEndpointAttribute(remote, 7, &level, 1); }));
     Require(sceVoiceQoSDisconnect(connection) == 0);
     Require(sceVoiceQoSDisconnect(connection) == 0);
     Require(sceVoiceQoSGetLocalEndpoint(connection, &queriedLocal) == 0 && queriedLocal == -1);
@@ -323,6 +380,8 @@ int main(int argc, char** argv) {
     Require(sceVoiceQoSDeleteRemoteEndpoint(remote) == notInitialized);
     Require(sceVoiceQoSCreateLocalEndpoint(&local, 1, 0, 0) == notInitialized);
     Require(sceVoiceQoSSetRemoteEndpointAttribute(remote, 3, &level, sizeof(level)) == notInitialized);
+    Require(sceVoiceQoSSetRemoteEndpointAttribute(remote, 7, &remoteMute, sizeof(remoteMute)) == notInitialized);
+    Require(sceVoiceQoSGetRemoteEndpointAttribute(remote, 7, &remoteMute, sizeof(remoteMute)) == notInitialized);
     Require(sceVoiceQoSReadPacket(connection, packet.data(), &packetSize) == notInitialized);
     Require(sceVoiceQoSWritePacket(connection, packet.data(), &packetSize) == notInitialized);
     Require(sceVoiceQoSInit(memory.data(), 0x40000, appType) == 0);
@@ -348,7 +407,6 @@ int main(int argc, char** argv) {
     Require(sceVoiceQoSInit(nullptr, 0x40000, appType) == argumentInvalid);
 
     Require(sceVoiceQoSGetLocalEndpointAttribute(0, 0, nullptr, 0) == notInitialized);
-    Require(NotImplemented([] { sceVoiceQoSGetRemoteEndpointAttribute(1, 1, nullptr, 0); }));
     Require(sceVoiceQoSGetConnectionAttribute(1, 9, &bitrateOut, 4) == notInitialized);
     Require(setBitrate(1, 9, 5000) == notInitialized);
     Require(sceVoiceQoSGetStatus(1, 1, nullptr, 0) == notInitialized);

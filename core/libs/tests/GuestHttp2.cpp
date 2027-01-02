@@ -1,3 +1,5 @@
+#include "SslCertificateFixture.hpp"
+#include "prx/libSceSsl/include/Ssl.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 #include "prx/libSceHttp2/Transport.hpp"
@@ -65,7 +67,9 @@ static void RequireNotWebSocket(int id) {
 }
 
 static void TestWebSockets() {
-    const int context = sceHttp2Init(1, 1, 0x10000, 4);
+    const int ssl = sceSslInit_nid_postfix(0x80000);
+    Require(ssl > 0);
+    const int context = sceHttp2Init(1, ssl, 0x80000, 4);
     const int tmpl = sceHttp2CreateTemplate(context, "agent", 2, 0);
     Require(context > 0 && tmpl > 0);
     const char* url = "ws://example.com/socket";
@@ -129,6 +133,7 @@ static void TestWebSockets() {
     RequireNotWebSocket(orphan);
     Require(CreateWebSocket(tmpl, url) == InvalidId);
     Require(sceHttp2Term(context) == 0);
+    Require(sceSslTerm_nid_postfix(ssl) == 0);
 }
 
 static int callbackCalls = 0;
@@ -158,7 +163,9 @@ static int TestOfflineRequest(bool asynchronous, bool queued) {
 #endif
     Http2SetLookupHook_nid_no_patch(OfflineLookup);
     const int networkError = static_cast<int>(0x80431063);
-    const int context = sceHttp2Init(1, 1, 0x10000, 4);
+    const int ssl = sceSslInit_nid_postfix(0x80000);
+    Require(ssl > 0);
+    const int context = sceHttp2Init(1, ssl, 0x80000, 4);
     const int tmpl = sceHttp2CreateTemplate(context, "offline-test", 3, 0);
     const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", "https://example.invalid/offline", 0);
     Require(context > 0 && tmpl > 0 && request > 0);
@@ -175,6 +182,8 @@ static int TestOfflineRequest(bool asynchronous, bool queued) {
         Require(sceHttp2GetStatusCode(invalid, &status) == InvalidId && status == 123);
     }
     if (asynchronous) {
+        auto* const unreadable = reinterpret_cast<Http2AsyncOption*>(std::uintptr_t{0x1000});
+        Require(sceHttp2SendRequestAsync(request, nullptr, 0, unreadable, nullptr) == InvalidValue);
         Require(sceHttp2SendRequestAsync(request, nullptr, 0, queued ? &option : nullptr, nullptr) == 0);
         if (queued) {
             KernelEvent event{};
@@ -185,6 +194,7 @@ static int TestOfflineRequest(bool asynchronous, bool queued) {
         Http2AsyncResult result{};
         Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == 0);
         Require(result.req_id == request && result.event_type == 0 && result.result == networkError);
+        Require(sceHttp2ReadDataAsync(request, nullptr, 0, unreadable, nullptr) == InvalidValue);
     } else {
         Require(sceHttp2SendRequest(request, nullptr, 0) == networkError);
     }
@@ -224,6 +234,7 @@ static int TestOfflineRequest(bool asynchronous, bool queued) {
     Require(sceHttp2DeleteTemplate(tmpl) == 0);
     Require(sceHttp2GetStatusCode(orphan, &status) == InvalidId && status == 123);
     Require(sceHttp2Term(context) == 0);
+    Require(sceSslTerm_nid_postfix(ssl) == 0);
     Require(sceHttp2GetStatusCode(child, &status) == InvalidId && status == 123);
     Require(offlineLookups == 0);
     Http2SetLookupHook_nid_no_patch(nullptr);
@@ -232,12 +243,18 @@ static int TestOfflineRequest(bool asynchronous, bool queued) {
 
 static int TestOfflineDeclaredLength() {
     const int networkError = static_cast<int>(0x80431063);
-    const int context = sceHttp2Init(1, 1, 0x10000, 4);
+    const int ssl = sceSslInit_nid_postfix(0x80000);
+    Require(ssl > 0);
+    const int context = sceHttp2Init(1, ssl, 0x80000, 4);
     const int tmpl = sceHttp2CreateTemplate(context, "offline-test", 3, 0);
     const std::array<char, 4> body{'b', 'o', 'd', 'y'};
     const int online = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://example.invalid/online", 64);
     Require(context > 0 && tmpl > 0 && online > 0);
-    Require(Throws([&] { sceHttp2SendRequest(online, body.data(), 0); }));
+    Require(sceHttp2SendRequest(online, body.data(), 0) == 0);
+    const int excess = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://example.invalid/excess", 2);
+    Require(excess > 0);
+    Require(Throws([&] { sceHttp2SendRequest(excess, body.data(), body.size()); }));
+    Require(sceHttp2DeleteRequest(excess) == 0);
     Require(sceHttp2DeleteRequest(online) == 0);
 #ifdef _WIN32
     _putenv("APS5_NET_DISCONNECTED=1");
@@ -265,9 +282,31 @@ static int TestOfflineDeclaredLength() {
 #endif
     Require(sceHttp2DeleteTemplate(tmpl) == 0);
     Require(sceHttp2Term(context) == 0);
+    Require(sceSslTerm_nid_postfix(ssl) == 0);
     Require(offlineLookups == 0);
     Http2SetLookupHook_nid_no_patch(nullptr);
     return 0;
+}
+
+static void TestSslPoolCapacity() {
+    constexpr int sslPoolTooSmall = static_cast<int>(0x817B121C);
+    constexpr std::size_t minimumSslPool = 0x40000 - 0x1da0;
+    const int below = sceSslInit_nid_postfix(minimumSslPool - 1);
+    Require(below > 0);
+    Require(sceHttp2Init(1, below, 0x40000, 3) == sslPoolTooSmall);
+    Require(sceSslTerm_nid_postfix(below) == 0);
+
+    const int ssl = sceSslInit_nid_postfix(minimumSslPool);
+    Require(ssl > 0);
+    const int context = sceHttp2Init(1, ssl, 0x40000, 3);
+    Require(context > 0 && sceHttp2Term(context) == 0);
+
+    auto der = RootDer;
+    SceSsl::Data certificate{der.data(), der.size()};
+    SceSsl::Data* authorities[] = {&certificate};
+    Require(sceSslLoadCert(ssl, 1, authorities, nullptr, nullptr) == 0);
+    Require(sceHttp2Init(1, ssl, 0x40000, 3) == sslPoolTooSmall);
+    Require(sceSslTerm_nid_postfix(ssl) == 0);
 }
 
 int main(int argc, char** argv) {
@@ -275,16 +314,43 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--offline-sync") == 0) return TestOfflineRequest(false, false);
     if (argc == 2 && std::strcmp(argv[1], "--offline-async") == 0) return TestOfflineRequest(true, false);
     if (argc == 2 && std::strcmp(argv[1], "--offline-queued") == 0) return TestOfflineRequest(true, true);
+    TestSslPoolCapacity();
     TestWebSockets();
     Require(sceHttp2CreateCookieBox(0xffff) == static_cast<int>(0x817b121du));
     const int box = sceHttp2CreateCookieBox(0x10000);
     Require(sceHttp2Init(1, 1, 0x10000, 0) == static_cast<int>(0x817B11FE));
-    Require(Throws([] { sceHttp2Init(1, 1, 0x10000, -1); }));
     Require(sceHttp2Init(1, 0, 0x40000, 1) == static_cast<int>(0x8095F006));
-    const int context = sceHttp2Init(1, 1, 0x10000, 4);
+    const int ssl = sceSslInit_nid_postfix(0x80000);
+    Require(ssl > 0);
+    const int context = sceHttp2Init(1, ssl, 0x80000, 4);
+    constexpr int poolTooSmall = static_cast<int>(0x817B121D);
+    constexpr int sslPoolTooSmall = static_cast<int>(0x817B121C);
+    Require(sceHttp2Init(1, ssl, 0x10000, 1) == poolTooSmall);
+    Require(sceHttp2Init(1, ssl, 0x3c000, 3) == poolTooSmall);
+    Require(sceHttp2Init(1, ssl, 0x40000, 4) == poolTooSmall);
+    Require(sceHttp2Init(1, ssl, 0x10000, 7) == sslPoolTooSmall);
+    Require(sceHttp2Init(1, -1, 0, -1) == static_cast<int>(0x8095F006));
+    const int rounded = sceHttp2Init(1, ssl, 0x3c001, 3);
+    Http2MemoryPoolStats roundedStats{};
+    Require(rounded > 0 && sceHttp2GetMemoryPoolStats(rounded, &roundedStats) == 0);
+    Require(roundedStats.pool_size == 0x40000 && sceHttp2Term(rounded) == 0);
+    const int negative = sceHttp2Init(1, ssl, 0x10000, -1);
+    Require(negative > 0);
+    const int negativeTemplate = sceHttp2CreateTemplate(negative, "agent", 3, 0);
+    Require(negativeTemplate > 0);
+    const int negativeRequest = sceHttp2CreateRequestWithURL(negativeTemplate, "GET", "https://127.0.0.1/", 0);
+    Require(negativeRequest > 0);
+    Require(Throws([&] { sceHttp2SendRequest(negativeRequest, nullptr, 0); }));
+    Require(sceHttp2Term(negative) == 0);
+    const int smallestMapping = sceHttp2Init(1, ssl, 1, INT32_MIN);
+    Require(smallestMapping > 0 && sceHttp2Term(smallestMapping) == 0);
+    Require(sceHttp2Init(1, ssl, 0, -1) == static_cast<int>(0x80020016));
+    Require(sceHttp2Init(1, ssl, SIZE_MAX, 1) == poolTooSmall);
     const int tmpl = sceHttp2CreateTemplate(context, "agent", 3, 0);
     const int proxyTemplate = sceHttp2CreateTemplate(context, "agent", 3, 1);
     Require(proxyTemplate > 0 && sceHttp2DeleteTemplate(proxyTemplate) == 0);
+    const int nullAgentTemplate = sceHttp2CreateTemplate(context, nullptr, 3, 0);
+    Require(nullAgentTemplate > 0 && sceHttp2DeleteTemplate(nullAgentTemplate) == 0);
     Require(Throws([&] { sceHttp2CreateTemplate(context, "agent", 3, 2); }));
     Require(Throws([&] { sceHttp2CreateTemplate(context, "agent", 3, -1); }));
     const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", "https://localhost/", 0);
@@ -374,7 +440,7 @@ int main(int argc, char** argv) {
     Http2MemoryPoolStats stats{1, 2, 3, 4};
     std::memset(reinterpret_cast<unsigned char*>(&stats) + 28, 0x5a, 4);
     Require(sceHttp2GetMemoryPoolStats(context, &stats) == 0);
-    Require(stats.pool_size == 0x10000 && stats.max_inuse_size == 0 && stats.current_inuse_size == 0 && stats.reserved == 0);
+    Require(stats.pool_size == 0x80000 && stats.max_inuse_size == 0x1640 && stats.current_inuse_size == 0x1640 && stats.reserved == 0);
     const auto* statBytes = reinterpret_cast<const unsigned char*>(&stats);
     Require(statBytes[28] == 0 && statBytes[29] == 0 && statBytes[30] == 0 && statBytes[31] == 0);
     Http2MemoryPoolStats missing{1, 2, 3, 4};
@@ -383,74 +449,89 @@ int main(int argc, char** argv) {
     const auto* missingBytes = reinterpret_cast<const unsigned char*>(&missing);
     Require(missingBytes[28] == 0 && missingBytes[29] == 0 && missingBytes[30] == 0 && missingBytes[31] == 0);
     KernelEqueue eq = 0;
-    Require(sceKernelCreateEqueue(&eq, "http2-unsupported-async") == 0);
-    Require(sceKernelAddUserEventEdge(eq, request) == 0);
+    Require(sceKernelCreateEqueue(&eq, "http2-async") == 0);
+    const int failed = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://localhost/", 0);
+    Require(failed > 0);
+    Require(sceKernelAddUserEventEdge(eq, failed) == 0);
+    int tag = 0;
     Http2AsyncOption option{};
     option.equeue = eq;
-    option.user_event_id = request;
-    Require(Throws([&] { sceHttp2SendRequestAsync(request, nullptr, 0, &option, nullptr); }));
-    Http2AsyncResult result{};
-    result.req_id = 123;
-    std::uint32_t timeout = 500;
-    Require(Throws([&] { sceHttp2WaitAsync(request, &result, &timeout, nullptr); }));
-    Require(result.req_id == 123 && timeout == 500);
-    Require(sceHttp2WaitAsync(request, nullptr, &timeout, nullptr) == static_cast<int>(0x817B1225));
-    Require(sceHttp2WaitAsync(request, &result, &timeout, reinterpret_cast<void*>(0x10)) == static_cast<int>(0x817B11FE));
-    Require(sceHttp2WaitAsync(-1, &result, &timeout, nullptr) == InvalidId);
-    Require(sceHttp2ReadDataAsync(request, nullptr, 0, nullptr, nullptr) == static_cast<int>(0x80436063));
+    option.user_event_id = failed;
+    option.user_data = &tag;
+    const char body = 'x';
+    Require(sceHttp2SendRequestAsync(failed, &body, 1, &option, nullptr) == 0);
     KernelEvent event{};
-    int count = 123;
-    const KernelUseconds poll = 0;
-    Require(sceKernelWaitEqueue(eq, &event, 1, &count, &poll) != 0);
+    int count = 0;
+    const KernelUseconds timeout = 2000000;
+    Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == 0 && count == 1);
+    Require(event.ident == static_cast<std::uintptr_t>(failed) && event.udata == &tag);
+    Http2AsyncResult result{};
+    Require(Throws([&] { sceHttp2WaitAsync(failed, &result, nullptr, nullptr); }));
+    Require(sceHttp2WaitAsync(0, &result, nullptr, nullptr) == InvalidId);
+    Require(sceHttp2WaitAsync(failed, nullptr, nullptr, nullptr) == static_cast<int>(0x817B1225));
+    Http2AsyncResult reserved{};
+    reserved.reserved = &tag;
+    Require(sceHttp2WaitAsync(failed, &reserved, nullptr, nullptr) == static_cast<int>(0x817B11FE));
+    Http2AsyncResult clean{};
+    Require(sceHttp2WaitAsync(failed, &clean, nullptr, &tag) == static_cast<int>(0x817B11FE));
     {
 #ifdef _WIN32
         _putenv("APS5_NET_DISCONNECTED=1");
 #else
         setenv("APS5_NET_DISCONNECTED", "1", 1);
 #endif
+        const KernelUseconds poll = 0;
         Http2AsyncOption bad_option = option;
         bad_option.equeue = -1;
-        std::atomic<bool> thread_started{false};
+        Require(sceHttp2SendRequestAsync(failed, nullptr, 0, &bad_option, nullptr) == 0);
+        Require(sceHttp2WaitAsync(failed, &result, nullptr, nullptr) == 0);
+        Require(result.req_id == failed && result.result == static_cast<int>(0x80431063));
+        Require(sceHttp2SendRequestAsync(failed, nullptr, 0, nullptr, nullptr) == 0);
+        std::uint32_t zero_timeout = 0;
+        Http2AsyncResult polled{};
+        Require(sceHttp2WaitAsync(failed, &polled, &zero_timeout, nullptr) == 0);
+        Require(polled.req_id == failed && polled.result == static_cast<int>(0x80431063) && zero_timeout == 0);
+        KernelEvent extra{};
+        int extra_count = 123;
+        Require(sceKernelWaitEqueue(eq, &extra, 1, &extra_count, &poll) != 0);
         std::atomic<bool> waiter_consumed{false};
         std::thread waiter([&] {
-            thread_started = true;
             KernelEvent event_wait{};
             int count_wait = 0;
             const KernelUseconds poll_wait = 1000000;
             if (sceKernelWaitEqueue(eq, &event_wait, 1, &count_wait, &poll_wait) == 0 && count_wait == 1) {
                 Http2AsyncResult result_wait{};
                 std::uint32_t timeout_wait = 500;
-                if (sceHttp2WaitAsync(request, &result_wait, &timeout_wait, nullptr) == 0) {
-                    if (result_wait.req_id == request && result_wait.result == static_cast<int>(0x80431063)) {
+                if (sceHttp2WaitAsync(failed, &result_wait, &timeout_wait, nullptr) == 0) {
+                    if (result_wait.req_id == failed && result_wait.result == static_cast<int>(0x80431063)) {
                         waiter_consumed = true;
                     }
                 }
             }
         });
-        while (!thread_started) std::this_thread::yield();
-        Require(Throws([&] { sceHttp2SendRequestAsync(request, nullptr, 0, &bad_option, nullptr); }));
-        Require(sceHttp2SendRequestAsync(request, nullptr, 0, &option, nullptr) == 0);
+        Require(sceHttp2SendRequestAsync(failed, nullptr, 0, &option, nullptr) == 0);
         waiter.join();
         Require(waiter_consumed);
-        KernelEvent extra{};
-        int extra_count = 123;
         Require(sceKernelWaitEqueue(eq, &extra, 1, &extra_count, &poll) != 0);
-        Require(sceHttp2SendRequest(request, nullptr, 0) == static_cast<int>(0x80431063));
-        Require(sceHttp2SendRequest(request + 1000, nullptr, 0) == InvalidId);
+        Require(sceHttp2SendRequest(failed, nullptr, 0) == static_cast<int>(0x80431063));
+        Require(sceHttp2SendRequest(failed + 1000, nullptr, 0) == InvalidId);
 #ifdef _WIN32
         _putenv("APS5_NET_DISCONNECTED=");
 #else
         unsetenv("APS5_NET_DISCONNECTED");
 #endif
     }
+    Require(sceKernelDeleteUserEvent(eq, failed) == 0);
     Require(sceKernelDeleteEqueue(eq) == 0);
     const int sibling = sceHttp2CreateTemplate(context, "other", 2, 0);
     const int child = sceHttp2CreateRequestWithURL(sibling, "CONNECT", "https://localhost/", 0);
     Require(sceHttp2DeleteTemplate(tmpl) == 0);
     Require(sceHttp2SslEnableOption(sibling, 0) == 0);
+    Require(sceHttp2WaitAsync(request, &result, nullptr, nullptr) == InvalidId);
     Require(sceHttp2DeleteRequest(request) == InvalidId);
     Require(sceHttp2SendRequest(request, nullptr, 0) == InvalidId);
     Require(sceHttp2Term(context) == 0);
+    Require(sceSslTerm_nid_postfix(ssl) == 0);
     Require(sceHttp2DeleteRequest(child) == InvalidId);
     Require(sceHttp2DeleteTemplate(sibling) == InvalidId);
     Require(sceHttp2SetMinSslVersion(context, 0) == InvalidId);

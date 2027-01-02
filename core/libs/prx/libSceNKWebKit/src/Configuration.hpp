@@ -1,20 +1,61 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
+#include "prx/libSceNKWebKit/src/SessionCookieJar.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace NKWebKit {
 
+class PageLoader;
+struct WebProcess;
+
+class PageConfiguration final : public ObjectOf<ObjectType::PageConfiguration> {
+public:
+    Retained<Object> context;
+    Retained<Object> pageGroup;
+    Retained<Object> userContentController;
+    Retained<Object> preferences;
+    Retained<Object> relatedPage;
+    Retained<Object> websiteDataStore;
+    bool initialCapitalizationEnabled = false;
+    double cpuLimit = 0.0;
+
+    Retained<PageConfiguration> Duplicate() const {
+        auto copy = Make<PageConfiguration>();
+        copy->context = context;
+        copy->pageGroup = pageGroup;
+        copy->userContentController = userContentController;
+        copy->preferences = preferences;
+        copy->relatedPage = relatedPage;
+        copy->websiteDataStore = websiteDataStore;
+        copy->initialCapitalizationEnabled = initialCapitalizationEnabled;
+        copy->cpuLimit = cpuLimit;
+        return copy;
+    }
+};
+
 class Page : public ObjectOf<ObjectType::Page> {
 public:
-    bool canGoBack = false;
-    bool canGoForward = false;
+    bool isSuspended = false;
+    bool isControlledByAutomation = false;
+    bool mediaCaptureEnabled = true;
+    bool isContentEditable = false;
+    bool selectionIsRange = false;
+    bool isPlayingAudio = false;
+    Retained<Frame> mainFrame;
     mutable Retained<Inspector> inspector;
     bool suppressScrollbarAnimations = false;
     bool hasHorizontalScrollbar = false;
@@ -25,7 +66,6 @@ public:
     SizeValue fixedLayoutSize{ 0.0, 0.0 };
     std::uint32_t paginationMode = 0;
     bool paginationBehavesLikeColumns = false;
-    bool paginationLineGridEnabled = false;
     double gapBetweenPages = 0.0;
     double pageLength = 0.0;
     bool isPinnedToLeftSide = true;
@@ -41,8 +81,11 @@ public:
     bool rubberBandsAtTop = true;
     double pageZoomFactor = 1.0;
     double textZoomFactor = 1.0;
-    bool supportsTextZoom = true;
+    double pageScaleFactor = 1.0;
+    std::optional<float> customDeviceScaleFactor;
     bool isClosed = false;
+    bool activeDOMObjectsAndAnimationsSuspended = false;
+    mutable std::mutex loadStateMutex;
     std::optional<std::u16string> title;
     Retained<URL> activeURL;
     Retained<URL> provisionalURL;
@@ -51,7 +94,7 @@ public:
     std::optional<std::u16string> applicationNameForUserAgent;
     std::optional<std::u16string> customUserAgent;
     std::optional<std::u16string> customTextEncodingName;
-    bool backgroundExtendsBeyondPage = false;
+    bool backgroundExtendsBeyondPage = true;
     std::vector<std::string> loadedSubresourceDomains;
     bool userMediaStateCleared = false;
     bool wheelEventTestMonitorCleared = false;
@@ -66,8 +109,51 @@ public:
     std::uint32_t mutedState = 0;
     bool mayStartMediaWhenInWindow = true;
     std::uint32_t mediaState = 0;
+    bool allowsRemoteInspection = true;
+    Retained<URL> pendingAPIRequestURL;
+    Retained<PageConfiguration> configuration;
+    Retained<Object> preferences;
+    Retained<Frame> focusedFrame;
+    Retained<Object> backForwardList;
+    View* view = nullptr;
+    std::shared_ptr<PageLoader> loader;
+    InstanceCounter<Page> counter;
 };
-class WebsiteDataStore : public ObjectOf<ObjectType::WebsiteDataStore> {};
+class WebsiteDataStore : public ObjectOf<ObjectType::WebsiteDataStore> {
+public:
+    bool resourceLoadStatisticsEnabled = false;
+    bool resourceLoadStatisticsDebugMode = false;
+    std::vector<std::string> debugPrevalentResources;
+    bool blockThirdPartyCookies = false;
+    std::uint32_t thirdPartyCookieBlockingPolicy = 0;
+    bool downgradeReferrer = false;
+    std::map<std::string, std::string> firstPartyHostCNAMEDomains;
+    std::vector<std::string> thirdPartyCNAMEDomains;
+    std::vector<std::string> sameSiteStrictCookiesHosts;
+    bool firstPartyWebsiteDataRemovalMode = false;
+    double minimumTimeBetweenDataRecordsRemoval = 0.0;
+    bool notifyPagesWhenDataRecordsWereScanned = false;
+    std::unordered_set<std::string> prevalentResourceHosts;
+    unsigned pruneEntriesDownTo = 0;
+    bool shouldClassifyResourcesBeforeDataRecordsRemoval = false;
+    std::set<std::pair<std::string, std::string>> subframeUnderTopFrameOriginPairs;
+    std::set<std::pair<std::string, std::string>> subresourceUnderTopFrameOriginPairs;
+    std::set<std::pair<std::string, std::string>> subresourceUniqueRedirectFromPairs;
+    std::set<std::pair<std::string, std::string>> subresourceUniqueRedirectToPairs;
+    double timeToLiveUserInteraction = 0.0;
+    std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectFromPairs;
+    std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
+    std::unordered_set<std::string> veryPrevalentResourceHosts;
+    WebCoreAbi::SessionCookieJar cookies;
+};
+const Retained<Object>& DefaultWebsiteDataStore();
+
+inline Page* MutablePage(const void* pageRef, const char* function) {
+    auto* page = Cast<Page>(pageRef, function);
+    if (page->isSuspended) throw std::logic_error(std::string(function) + ": WKPageRef API called on a suspended page");
+    return page;
+}
+
 class ContentRuleList : public ObjectOf<ObjectType::ContentRuleList> {};
 
 inline std::optional<std::u16string> OptionalString(const void* ref, const char* function) {
@@ -125,6 +211,7 @@ public:
     explicit ProcessPool(Retained<ProcessPoolConfiguration> config) : configuration(std::move(config)) {}
 
     Retained<ProcessPoolConfiguration> configuration;
+    mutable Retained<GeolocationManager> geolocationManager;
     bool usesSingleWebProcess = false;
     bool accessibilityEnabled = false;
     bool processTerminationEnabled = true;
@@ -146,18 +233,22 @@ public:
     bool initialProcessWarmed = false;
     bool useSeparateServiceWorkerProcess = false;
     bool currentModifierStateCleared = false;
-};
-
-class PageConfiguration final : public ObjectOf<ObjectType::PageConfiguration> {
-public:
-    Retained<Object> context;
-    Retained<Object> pageGroup;
-    Retained<Object> userContentController;
-    Retained<Object> preferences;
-    Retained<Object> relatedPage;
-    Retained<Object> websiteDataStore;
-    bool initialCapitalizationEnabled = false;
-    double cpuLimit = 0.0;
+std::uint32_t maximumNumberOfProcesses = 0xffffffffu;
+    std::uint32_t processModel = 0;
+    bool usesNetworkProcess = true;
+    bool diskCacheSpeculativeValidationEnabled = false;
+    bool canHandleHTTPSServerTrustEvaluation = true;
+    Retained<String> customWebContentServiceBundleIdentifier;
+    std::uint32_t terminatedNetworkProcessesCount = 0;
+mutable Retained<IconDatabase> iconDatabase;
+    std::optional<std::u16string> iconDatabasePath;
+    Retained<Object> defaultPageGroup;
+    std::shared_ptr<WebProcess> unlaunchedProcess;
+    std::vector<std::weak_ptr<WebProcess>> webProcesses;
+    WKContextConnectionClientV0 connectionClient{};
+    WKContextHistoryClientV0 historyClient{};
+    WKContextInjectedBundleClientV2 injectedBundleClient{};
+    bool visitedLinksPopulated = false;
 };
 
 class WebsiteDataStoreConfiguration final : public ObjectOf<ObjectType::WebsiteDataStoreConfiguration> {
@@ -198,6 +289,7 @@ public:
     std::string baseURL = "about:blank";
     std::vector<std::u16string> allowedURLPatterns;
     std::vector<std::u16string> blockedURLPatterns;
+    Retained<BundleScriptWorld> scriptWorld;
 };
 
 class UserStyleSheet final : public ObjectOf<ObjectType::UserStyleSheet> {
@@ -209,11 +301,13 @@ public:
     std::string baseURL = "about:blank";
     std::vector<std::u16string> allowedURLPatterns;
     std::vector<std::u16string> blockedURLPatterns;
+    Retained<BundleScriptWorld> scriptWorld;
 };
 
 class UserContentController final : public ObjectOf<ObjectType::UserContentController> {
 public:
     std::vector<Retained<UserScript>> userScripts;
+    std::vector<Retained<UserStyleSheet>> userStyleSheets;
     std::vector<Retained<Object>> contentRuleLists;
 };
 
@@ -268,7 +362,8 @@ public:
     std::u16string identifier;
     Retained<Object> preferences;
     Retained<UserContentController> userContentController;
-    std::vector<Retained<Object>> userStyleSheets;
+    std::vector<Page*> pages;
+    std::u16string userStyleSheetLocation;
 };
 
 }  // namespace NKWebKit

@@ -1,18 +1,71 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libkernel/File/include/KernelStatfs.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
+#include <string>
+
+extern "C" std::uint64_t FileSynchronousWritesForTest_nid_no_patch();
 
 static void Require(bool value) { if (!value) std::abort(); }
+static int Error() { return *__error_nid_postfix(); }
 static const char* const anonymous = reinterpret_cast<const char*>(1);
+static void VnodeCalls(int d) {
+    Require(fsync_nid_postfix(d) == -1 && Error() == 22);
+    Require(fdatasync_nid_postfix(d) == -1 && Error() == 22);
+    Require(sceKernelFsync(d) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelFdatasync(d) == SCE_KERNEL_ERROR_EINVAL);
+    KernelStatfs statistics{};
+    Require(_fstatfs_nid_postfix(d, &statistics) == -1 && Error() == 22);
+    for (const int operation : {1, 2, 8, 0})
+        Require(flock_nid_postfix(d, operation) == -1 && Error() == 45);
+    Require(futimes_nid_postfix(d, nullptr) == -1 && Error() == 22);
+    const KernelTimeval times[2] = {{1, 0}, {2, 0}};
+    Require(sceKernelFutimes(d, times) == SCE_KERNEL_ERROR_EINVAL);
+}
+static void RegularFileVnodeCalls() {
+    const auto path = "guest-shm-open-vnode-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin";
+    const int file = open_nid_postfix(path.c_str(), 0x202, 0600);
+    Require(file >= 0);
+    Require(fsync_nid_postfix(file) == 0 && fdatasync_nid_postfix(file) == 0);
+    Require(sceKernelFsync(file) == 0 && sceKernelFdatasync(file) == 0);
+    KernelStatfs statistics{};
+    Require(_fstatfs_nid_postfix(file, &statistics) == 0);
+    for (const int operation : {1, 2, 8})
+        Require(flock_nid_postfix(file, operation) == 0);
+    Require(futimes_nid_postfix(file, nullptr) == 0);
+    const KernelTimeval times[2] = {{1, 0}, {2, 0}};
+    Require(sceKernelFutimes(file, times) == 0);
+    Require(close_nid_postfix(file) == 0);
+    std::filesystem::remove(path);
+}
 static void RequireInvalid(const char* path, int flags) {
     *__error_nid_postfix() = 0;
     Require(shm_open_nid_postfix(path, flags, 0600) == -1);
     Require(*__error_nid_postfix() == 22);
+}
+static void CloseOnExecFlag() {
+    constexpr int GetDescriptorFlags = 1;
+    constexpr int SetDescriptorFlags = 2;
+    const auto name = "/guest-shm-open-flags-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    for (const char* const path : {anonymous, name.c_str()}) {
+        const int d = shm_open_nid_postfix(path, 0x202, 0600);
+        Require(d >= 0 && fcntl_nid_postfix(d, GetDescriptorFlags) == 1);
+        const int copy = dup_nid_postfix(d);
+        Require(copy >= 0 && fcntl_nid_postfix(copy, GetDescriptorFlags) == 0);
+        Require(fcntl_nid_postfix(d, SetDescriptorFlags, 0) == 0 && fcntl_nid_postfix(d, GetDescriptorFlags) == 0);
+        Require(close_nid_postfix(copy) == 0 && close_nid_postfix(d) == 0);
+    }
+    const int reopened = shm_open_nid_postfix(name.c_str(), 0x0, 0);
+    Require(reopened >= 0 && fcntl_nid_postfix(reopened, GetDescriptorFlags) == 1);
+    Require(close_nid_postfix(reopened) == 0 && shm_unlink_nid_postfix(name.c_str()) == 0);
 }
 int main() {
     *__error_nid_postfix() = 13;
@@ -70,6 +123,16 @@ int main() {
     Require(munmap_nid_postfix(privateExecutable, 0x4000) == 0);
     Require(ftruncate_nid_postfix(third, 0x4000) == 0);
     Require(pwrite_nid_disambig1_nid_postfix(third, text, sizeof(text), 0) == static_cast<std::int64_t>(sizeof(text)));
+    VnodeCalls(first);
+    CloseOnExecFlag();
+    VnodeCalls(second);
+    RegularFileVnodeCalls();
+    const auto synced = FileSynchronousWritesForTest_nid_no_patch();
+    (void)fcntl_nid_postfix(first, 4, 0x80);
+    Require((fcntl_nid_postfix(first, 3) & 0x80) != 0);
+    Require(pwrite_nid_disambig1_nid_postfix(first, text, sizeof(text), 0x1000) == static_cast<std::int64_t>(sizeof(text)));
+    Require(FileSynchronousWritesForTest_nid_no_patch() == synced);
+    (void)fcntl_nid_postfix(first, 4, 0);
     Require(close_nid_postfix(first) == 0 && close_nid_postfix(second) == 0 && close_nid_postfix(third) == 0);
     RequireInvalid(anonymous, 0x0);
     RequireInvalid(anonymous, 0x200);

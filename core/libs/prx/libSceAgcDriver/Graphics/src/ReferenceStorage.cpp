@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 
 #include <utility>
 
@@ -12,6 +13,7 @@ std::size_t ReferenceStorage::releaseIdle(Clock::time_point now, std::array<std:
         if (idle[slot].capacity() == 0 || now - returnedAt[slot] < IdleLimit) continue;
         freed += idle[slot].capacity();
         bytes -= idle[slot].capacity();
+        PerformanceTrace::Freed(AllocationPool::ReferenceStorage, idle[slot].capacity());
         released[slot] = std::move(idle[slot]);
         idle[slot] = std::vector<std::byte>();
     }
@@ -41,10 +43,22 @@ std::vector<std::byte> ReferenceStorage::Take(std::size_t requested, Clock::time
     return storage;
 }
 
+std::vector<std::byte> ReferenceStorage::Copy(std::span<const std::byte> bytes, Clock::time_point now) {
+    auto storage = Take(bytes.size(), now);
+    const bool allocated = storage.capacity() == 0;
+    storage.assign(bytes.begin(), bytes.end());
+    if (allocated) PerformanceTrace::Allocated(AllocationPool::ReferenceStorage, storage.capacity());
+    return storage;
+}
+
 void ReferenceStorage::Return(std::vector<std::byte>&& storage, Clock::time_point now) noexcept {
     auto kept = std::move(storage);
     const auto capacity = kept.capacity();
-    if (capacity == 0 || capacity > capacityBytes) return;
+    if (capacity == 0) return;
+    if (capacity > capacityBytes) {
+        PerformanceTrace::Freed(AllocationPool::ReferenceStorage, capacity);
+        return;
+    }
     std::array<std::vector<std::byte>, Slots> evicted;
     std::array<std::vector<std::byte>, Slots> released;
     std::lock_guard lock(mutex);
@@ -59,6 +73,7 @@ void ReferenceStorage::Return(std::vector<std::byte>&& storage, Clock::time_poin
             if (idle[slot].capacity() != 0 && (oldest == Slots || returned[slot] < returned[oldest])) oldest = slot;
         }
         bytes -= idle[oldest].capacity();
+        PerformanceTrace::Freed(AllocationPool::ReferenceStorage, idle[oldest].capacity());
         evicted[oldest] = std::move(idle[oldest]);
         idle[oldest] = std::vector<std::byte>();
         free = oldest;

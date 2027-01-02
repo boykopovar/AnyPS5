@@ -3,6 +3,7 @@
 
 #include <hb.h>
 
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
@@ -29,6 +30,20 @@ struct CallbackData {
 void DestroyFontData(void* opaque) {
     const std::unique_ptr<FontData> data(static_cast<FontData*>(opaque));
     if (data->destroy) data->destroy(data->data);
+}
+
+struct GlyphData {
+    HarfBuzz::VariationGlyph callback;
+    void* data;
+    HarfBuzz::Destroy destroy;
+    std::atomic<unsigned> references;
+};
+
+void ReleaseGlyphData(void* opaque) {
+    auto* data = static_cast<GlyphData*>(opaque);
+    if (data->references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    const std::unique_ptr<GlyphData> owner(data);
+    if (owner->destroy) owner->destroy(owner->data);
 }
 
 template <typename TCallback>
@@ -62,6 +77,16 @@ int VariationGlyph(hb_font_t* font, void* fontData, std::uint32_t unicode, std::
 int GlyphExtents(hb_font_t* font, void* fontData, std::uint32_t glyph, hb_glyph_extents_t* extents, void* opaque) {
     const auto& data = *static_cast<CallbackData<HarfBuzz::GlyphExtents>*>(opaque);
     return data.callback(font, UnwrapFontData(fontData), glyph, extents, data.data);
+}
+
+int GlyphNominal(hb_font_t* font, void* fontData, std::uint32_t unicode, std::uint32_t* glyph, void* opaque) {
+    const auto& data = *static_cast<GlyphData*>(opaque);
+    return data.callback(font, UnwrapFontData(fontData), unicode, 0, glyph, data.data);
+}
+
+int GlyphVariation(hb_font_t* font, void* fontData, std::uint32_t unicode, std::uint32_t selector, std::uint32_t* glyph, void* opaque) {
+    const auto& data = *static_cast<GlyphData*>(opaque);
+    return data.callback(font, UnwrapFontData(fontData), unicode, selector, glyph, data.data);
 }
 
 std::int32_t GlyphAdvance(hb_font_t* font, void* fontData, std::uint32_t glyph, void* opaque) {
@@ -100,8 +125,14 @@ void APS5_VABI hb_font_funcs_set_glyph_extents_func_nid_postfix(hb_font_funcs_t*
 }
 
 void APS5_VABI hb_font_funcs_set_glyph_func_nid_postfix(hb_font_funcs_t* functions, HarfBuzz::VariationGlyph callback, void* data, HarfBuzz::Destroy destroy) {
-    if (!callback) throw std::runtime_error(__func__);
-    SetCallback(functions, callback, data, destroy, VariationGlyph, hb_font_funcs_set_glyph_func);
+    if (!callback || !functions) throw std::runtime_error(__func__);
+    if (hb_font_funcs_is_immutable(functions)) {
+        if (destroy) destroy(data);
+        return;
+    }
+    auto* payload = std::make_unique<GlyphData>(callback, data, destroy, 2).release();
+    hb_font_funcs_set_nominal_glyph_func(functions, GlyphNominal, payload, ReleaseGlyphData);
+    hb_font_funcs_set_variation_glyph_func(functions, GlyphVariation, payload, ReleaseGlyphData);
 }
 
 void APS5_VABI hb_font_funcs_set_glyph_h_advance_func_nid_postfix(hb_font_funcs_t* functions, HarfBuzz::GlyphAdvance callback, void* data, HarfBuzz::Destroy destroy) {

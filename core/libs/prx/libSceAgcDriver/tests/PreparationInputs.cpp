@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderRequestJournal.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
@@ -26,6 +28,7 @@
 namespace {
 
 std::string mode;
+std::uint64_t clockAtEntry = 0;
 std::atomic<unsigned> entered{0};
 
 void Require(bool condition, const char* message) {
@@ -86,6 +89,31 @@ void Invoke(unsigned index, std::uint64_t address = 0x12340000u) {
     Require(handle == nullptr, "compiler return value was changed");
 }
 
+void CheckPreparationClock() {
+    using ShaderRecompiler::ShaderStage;
+    ShaderRecompiler::RecompileRequest request{};
+    const auto prepare = [&](ShaderStage stage, bool blocking, bool fail) {
+        request.shader.stage = stage;
+        const auto before = KernelGuestClockPauseGeneration_nid_no_patch();
+        const bool hold = mode == "clock-on" && blocking && stage != ShaderStage::Compute;
+        const auto expected = before + hold;
+        clockAtEntry = ~expected;
+        try {
+            AgcDriver::DriverDetail::PrepareShaderWithDiagnostics(request);
+            Require(!fail, "compiler failure was swallowed");
+        } catch (const std::runtime_error& error) {
+            Require(fail && std::string(error.what()).ends_with("compiler sentinel"), "unexpected compiler failure");
+        }
+        Require(clockAtEntry == expected && KernelGuestClockPauseGeneration_nid_no_patch() == expected, "wrong clock hold count during preparation");
+    };
+    prepare(ShaderStage::Vertex, false, false);
+    AgcDriver::HostStall::MarkGuestBlockingThread();
+    prepare(ShaderStage::Compute, true, false);
+    prepare(ShaderStage::Fragment, true, true);
+    prepare(ShaderStage::Mesh, true, false);
+    prepare(ShaderStage::Vertex, true, false);
+}
+
 void WriteFailure() {
     const std::array<std::uint32_t, 1> code{0xbf810000u};
     ShaderRecompiler::RecompileRequest request{};
@@ -130,10 +158,19 @@ struct Directory {
 
 namespace ShaderRecompiler {
 
+bool DebugProbeActive() {
+    return false;
+}
+
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request, ShaderPreparationContext*) {
     ++entered;
+    if (mode.starts_with("clock-")) {
+        clockAtEntry = KernelGuestClockPauseGeneration_nid_no_patch();
+        if (request.shader.stage == ShaderStage::Fragment) throw std::runtime_error("compiler sentinel");
+        return {};
+    }
     const auto inputs = Inputs(request.shader.codeAddress);
-    const bool expected = mode != "disabled" && (mode != "selected" || request.shader.codeAddress == 0x12340000u);
+    const bool expected = mode != "disabled" && mode != "failure-only" && (mode != "selected" || request.shader.codeAddress == 0x12340000u);
     bool found = false;
     for (const auto& path : inputs) {
         try {
@@ -143,9 +180,27 @@ std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& reques
     }
     const bool blocked = mode == "capture-write-failure" && request.context.userData[0] == 2u;
     Require(found == (expected && !blocked), "capture state at compiler entry is wrong");
-    if (mode == "failure") throw std::runtime_error("compiler sentinel");
+    if (mode == "failure" || mode == "failure-only") throw std::runtime_error("compiler sentinel");
     return {};
 }
+
+}
+
+namespace AgcDriver::DriverDetail {
+
+bool DriverOwnedProgram(std::uint64_t) {
+    return false;
+}
+
+}
+
+namespace AgcDriver::Graphics {
+
+bool ShaderRequestJournalEnabled() {
+    return false;
+}
+
+void RecordShaderRequest(const ShaderRecompiler::RecompileRequest&) {}
 
 }
 
@@ -153,12 +208,16 @@ int main(int argc, char** argv) {
     try {
         Require(argc == 2, "expected one test mode");
         mode = argv[1];
+        if (mode.starts_with("clock-")) {
+            CheckPreparationClock();
+            return 0;
+        }
         Directory directory;
         SetEnvironment("APS5_DUMP_PREPARE_INPUTS", mode == "disabled" ? "" : "1");
-        SetEnvironment("APS5_DUMP_SHADERS", mode == "selected" ? "12340000" : mode == "failure" ? "1" : "");
+        SetEnvironment("APS5_DUMP_SHADERS", mode == "selected" ? "12340000" : mode == "failure" ? "1" : mode == "failure-only" ? "failed" : "");
 #ifndef _WIN32
         if (mode == "disabled") SetEnvironment("APS5_DUMP_PREPARE_INPUTS", nullptr);
-        if (mode != "selected" && mode != "failure") SetEnvironment("APS5_DUMP_SHADERS", nullptr);
+        if (mode != "selected" && mode != "failure" && mode != "failure-only") SetEnvironment("APS5_DUMP_SHADERS", nullptr);
 #endif
         unsigned expected = 0;
         if (mode == "write-failure") {
@@ -176,7 +235,7 @@ int main(int argc, char** argv) {
             Require(std::filesystem::remove(blocked), "cannot unblock next capture");
             Invoke(3);
             expected = 2;
-        } else if (mode == "failure") {
+        } else if (mode == "failure" || mode == "failure-only") {
             try {
                 Invoke(1);
                 throw std::runtime_error("compiler failure was swallowed");
@@ -184,8 +243,15 @@ int main(int argc, char** argv) {
                 Require(std::string(error.what()).find("compiler sentinel") != std::string::npos, "compiler error was changed");
                 Require(std::string(error.what()).find("shader_12340000.prepare.req") != std::string::npos, "existing failure dump context was lost");
                 Require(Read("shader_12340000.prepare.req").request.context.userData[0] == 1u, "existing failure dump changed");
+                if (mode == "failure-only") {
+                    auto saved = Read("shader_12340000.prepare.req");
+                    Require(AgcDriver::DriverDetail::Driver::dumpRequest(0x12340000u, saved.request).empty(), "failure-only mode wrote a normal request");
+                    Require(!std::filesystem::exists("shader_12340000.req"), "failure-only mode created a normal file");
+                    Require(AgcDriver::DriverDetail::Driver::dumpRequest(0x12340000u, saved.request, "_failed") == "shader_12340000_failed.req", "failure-only mode lost a resource-capture failure");
+                    Require(Read("shader_12340000_failed.req").request.context.userData[0] == 1u, "failure-only capture lost its input");
+                }
             }
-            expected = 1;
+            expected = mode == "failure" ? 1 : 0;
         } else if (mode == "concurrent") {
             std::vector<std::future<void>> futures;
             for (unsigned i = 1; i <= 8; ++i) futures.push_back(std::async(std::launch::async, [i] { Invoke(i); }));
@@ -209,7 +275,7 @@ int main(int argc, char** argv) {
             Require(saved.request.context.userData.size() == 2, "saved user data missing");
             Require(ids.insert(saved.request.context.userData[0]).second, "concurrent capture input was overwritten");
         }
-        Require(entered == (mode == "write-failure" ? 0u : mode == "capture-write-failure" ? 3u : mode == "concurrent" ? 8u : mode == "failure" ? 1u : 2u), "compiler invocation count changed");
+        Require(entered == (mode == "write-failure" ? 0u : mode == "capture-write-failure" ? 3u : mode == "concurrent" ? 8u : (mode == "failure" || mode == "failure-only") ? 1u : 2u), "compiler invocation count changed");
         std::printf("preparation input %s: passed\n", mode.c_str());
         return 0;
     } catch (const std::exception& error) {

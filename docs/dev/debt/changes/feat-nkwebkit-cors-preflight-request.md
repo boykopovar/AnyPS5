@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## add Functional
+
+- [WebCore::createAccessControlPreflightRequest](../../../core/libs/prx/libSceNKWebKit/src/CrossOriginAccessControl.cpp) (libSceNKWebKit) - not compared with a console module. Only in the 3.20 inventory; follows [CrossOriginAccessControl.cpp at WebKit 610.2.8](https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/loader/CrossOriginAccessControl.cpp#L82-L121). Both requests use the `LegacyResourceRequestBase` layout, to which the curl `ResourceRequest` adds nothing. From 6.00 on the first party and the app-initiated flag are copied, as in [613.1.17](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WebCore/loader/CrossOriginAccessControl.cpp). A referrer over 4096 units is cut to its origin as in `ResourceRequestBase::setHTTPReferrer`, below 6.00 without the final `/`; a long `blob:` referrer throws, as `SecurityOrigin::create` does. Closes when: compared with a console module.

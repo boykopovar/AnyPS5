@@ -22,9 +22,7 @@ static void Require(bool value, const char* message) {
 static bool Equal(const GuestTm& left, const GuestTm& right) {
     return left.tm_sec == right.tm_sec && left.tm_min == right.tm_min && left.tm_hour == right.tm_hour
         && left.tm_mday == right.tm_mday && left.tm_mon == right.tm_mon && left.tm_year == right.tm_year
-        && left.tm_wday == right.tm_wday && left.tm_yday == right.tm_yday && left.tm_isdst == right.tm_isdst
-        && left.tm_gmtoff == right.tm_gmtoff && left.tm_zone != nullptr && right.tm_zone != nullptr
-        && std::strcmp(left.tm_zone, right.tm_zone) == 0;
+        && left.tm_wday == right.tm_wday && left.tm_yday == right.tm_yday && left.tm_isdst == right.tm_isdst;
 }
 
 static void CheckNormalization(Converter convert, std::int64_t timer) {
@@ -36,8 +34,6 @@ static void CheckNormalization(Converter convert, std::int64_t timer) {
     input.tm_wday = -1;
     input.tm_yday = -1;
     input.tm_isdst = -1;
-    input.tm_gmtoff = -1;
-    input.tm_zone = nullptr;
     errno = EOVERFLOW;
     Require(convert(&input) == timer, "mktime returned the wrong timestamp");
     Require(Equal(input, expected), "mktime did not normalize a valid timestamp");
@@ -132,8 +128,6 @@ static void CheckFailure(Converter convert, int hint = -1) {
     input.tm_wday = 4;
     input.tm_yday = 12;
     input.tm_isdst = hint;
-    input.tm_gmtoff = 123;
-    input.tm_zone = "unchanged";
     const GuestTm original = input;
     GuestTm expected = original;
     GuestTm reference = original;
@@ -148,6 +142,22 @@ static void CheckFailure(Converter convert, int hint = -1) {
     Require(convert(&input) == -1, "mktime accepted an unrepresentable calendar");
     Require(Equal(input, expected), "Failed conversion changed fields beyond its daylight-hint rule");
     Require(errno == expectedError, "Failed conversion changed the underlying mktime error");
+}
+
+static void CheckUnmappedTime() {
+    constexpr std::array<Converter, 3> converters{libc_mktime_nid_postfix, mktime_nid_postfix, timelocal_nid_postfix};
+    auto* const unmapped = reinterpret_cast<GuestTm*>(std::uintptr_t{0x10});
+    for (const auto convert : converters) {
+        errno = 0;
+        Require(convert(unmapped) == -1 && errno == EFAULT, "a conversion of an unmapped struct tm did not fail with EFAULT");
+        errno = 0;
+        Require(convert(nullptr) == -1 && errno == EFAULT, "a conversion of a null struct tm did not fail with EFAULT");
+    }
+    GuestTm valid{};
+    valid.tm_year = 120;
+    valid.tm_mday = 1;
+    valid.tm_isdst = 0;
+    Require(libc_mktime_nid_postfix(&valid) != -1 && valid.tm_yday == 0, "mktime no longer converts a valid struct tm after the failures");
 }
 
 static void CheckEarlyYearNormalization(Converter convert) {
@@ -255,8 +265,6 @@ static void CheckTimelocalDst() {
     failure.tm_wday = 4;
     failure.tm_yday = 12;
     failure.tm_isdst = 5;
-    failure.tm_gmtoff = 123;
-    failure.tm_zone = "unchanged";
 
     GuestTm expectedFailure = failure;
     expectedFailure.tm_isdst = -1;
@@ -317,6 +325,7 @@ int main() {
     CheckZone("UTC0");
     CheckZone("UTC-2");
     CheckZone("UTC5");
+    CheckUnmappedTime();
     CheckEquivalentFutureCalendars("EST5EDT");
 #ifndef _WIN32
     CheckEquivalentFutureCalendars("America/New_York");

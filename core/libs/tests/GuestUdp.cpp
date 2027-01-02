@@ -100,6 +100,53 @@ static void CheckAddressLengths(int family) {
     Require(close_nid_postfix(sender) == 0 && close_nid_postfix(receiver) == 0);
 }
 
+static void CheckConnectedSendTo(int family) {
+    constexpr int AlreadyConnected = 56;
+    const std::uint32_t addressSize = family == 2 ? 16 : 28;
+    const int receiver = socket_nid_postfix(family, 2 | 0x20000000, 0);
+    if (receiver < 0 && family == 28 && *__error_nid_postfix() == 47) return;
+    const int other = socket_nid_postfix(family, 2 | 0x20000000, 0);
+    const int sender = socket_nid_postfix(family, 2, 0);
+    Require(receiver >= 0 && other >= 0 && sender >= 0);
+    std::array<unsigned char, 28> destination{};
+    destination[0] = static_cast<unsigned char>(addressSize);
+    destination[1] = static_cast<unsigned char>(family);
+    if (family == 2) { destination[4] = 127; destination[7] = 1; }
+    else destination[23] = 1;
+    std::array<unsigned char, 28> elsewhere = destination;
+    const int bound = bind_nid_postfix(receiver, destination.data(), addressSize);
+    if (bound < 0 && family == 28 && *__error_nid_postfix() == 49) {
+        Require(close_nid_postfix(sender) == 0 && close_nid_postfix(other) == 0 && close_nid_postfix(receiver) == 0);
+        return;
+    }
+    Require(bound == 0 && bind_nid_postfix(other, elsewhere.data(), addressSize) == 0);
+    std::uint32_t size = destination.size();
+    Require(getsockname_nid_postfix(receiver, destination.data(), &size) == 0 && size == addressSize);
+    size = elsewhere.size();
+    Require(getsockname_nid_postfix(other, elsewhere.data(), &size) == 0 && size == addressSize);
+    Require(connect_nid_postfix(sender, destination.data(), addressSize) == 0);
+    const char payload[] = "connected";
+    char received[sizeof(payload)]{};
+    for (const auto* target : {&destination, &elsewhere}) {
+        Require(sendto_nid_postfix(sender, payload, sizeof(payload), 0, target->data(), addressSize) == -1 && *__error_nid_postfix() == AlreadyConnected);
+        KernelIovec vector{const_cast<char*>(payload), sizeof(payload)};
+        GuestMsghdr message{const_cast<unsigned char*>(target->data()), addressSize, &vector, 1, nullptr, 0, 0};
+        Require(sendmsg_nid_postfix(sender, &message, 0) == -1 && *__error_nid_postfix() == AlreadyConnected);
+    }
+    Require(sendto_nid_postfix(sender, reinterpret_cast<void*>(0x10), 1, 0, destination.data(), addressSize) == -1 && *__error_nid_postfix() == 14);
+    Require(sendto_nid_postfix(sender, payload, sizeof(payload), 0, nullptr, 0) == sizeof(payload));
+    std::int64_t got = -1;
+    for (int attempt = 0; attempt < 200 && got < 0; ++attempt) {
+        got = recvfrom_nid_postfix(receiver, received, sizeof(received), 0, nullptr, nullptr);
+        if (got < 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Require(got == sizeof(payload) && std::memcmp(received, payload, sizeof(payload)) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(recvfrom_nid_postfix(receiver, received, sizeof(received), 0, nullptr, nullptr) == -1 && *__error_nid_postfix() == 35);
+    Require(recvfrom_nid_postfix(other, received, sizeof(received), 0, nullptr, nullptr) == -1 && *__error_nid_postfix() == 35);
+    Require(close_nid_postfix(sender) == 0 && close_nid_postfix(other) == 0 && close_nid_postfix(receiver) == 0);
+}
+
 static void CheckDissolvedName(int family, int binding) {
     const std::uint32_t addressSize = family == 2 ? 16 : 28;
     const int peer = socket_nid_postfix(family, 2, 0);
@@ -201,6 +248,66 @@ static void CheckSendToPortZero() {
     std::array<unsigned char, 16> anyDestination{16, 2, 0, 0, 0, 0, 0, 0};
     Require(sendto_nid_postfix(bound, "x", 1, 0, anyDestination.data(), anyDestination.size()) == -1 && *__error_nid_postfix() == 49);
     Require(close_nid_postfix(bound) == 0 && close_nid_postfix(receiver) == 0 && close_nid_postfix(sender) == 0);
+}
+
+static void CheckSendToPortZeroIpv6() {
+    const int receiver = socket_nid_postfix(28, 2, 0);
+    if (receiver < 0 && *__error_nid_postfix() == 47) return;
+    Require(receiver >= 0);
+    std::array<unsigned char, 28> address{28, 28};
+    address[23] = 1;
+    if (bind_nid_postfix(receiver, address.data(), address.size()) != 0) {
+        Require(*__error_nid_postfix() == 49 && close_nid_postfix(receiver) == 0);
+        return;
+    }
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(receiver, address.data(), &size) == 0 && size == 28);
+    const int unbound = socket_nid_postfix(28, 2, 0);
+    const int bound = socket_nid_postfix(28, 2, 0);
+    const int connected = socket_nid_postfix(28, 2, 0);
+    Require(unbound >= 0 && bound >= 0 && connected >= 0);
+    std::array<unsigned char, 28> local{28, 28};
+    local[23] = 1;
+    Require(bind_nid_postfix(bound, local.data(), local.size()) == 0);
+    Require(connect_nid_postfix(connected, address.data(), address.size()) == 0);
+    std::array<unsigned char, 28> portZero{28, 28};
+    portZero[23] = 1;
+    std::array<unsigned char, 28> mappedPortZero{28, 28};
+    mappedPortZero[18] = 0xff;
+    mappedPortZero[19] = 0xff;
+    mappedPortZero[20] = 127;
+    mappedPortZero[23] = 1;
+    char payload[] = "x";
+    KernelIovec part{payload, 1};
+    for (const int sender : {unbound, bound, connected}) {
+        for (auto* destination : {&portZero, &mappedPortZero}) {
+            *__error_nid_postfix() = 0;
+            Require(sendto_nid_postfix(sender, payload, 1, 0, destination->data(), destination->size()) == -1 && *__error_nid_postfix() == 49);
+            GuestMsghdr message{destination->data(), static_cast<std::uint32_t>(destination->size()), &part, 1, nullptr, 0, 0};
+            *__error_nid_postfix() = 0;
+            Require(sendmsg_nid_postfix(sender, &message, 0) == -1 && *__error_nid_postfix() == 49);
+        }
+    }
+    for (const unsigned char prefix : {0x80, 0x01, 0x02}) {
+        std::array<unsigned char, 28> scoped{28, 28};
+        scoped[8] = prefix == 0x80 ? 0xfe : 0xff;
+        scoped[9] = prefix;
+        scoped[23] = 1;
+        for (const std::uint32_t scope : {0u, 0x7fffffffu}) {
+            std::memcpy(scoped.data() + 24, &scope, sizeof(scope));
+            const int expected = scope == 0 ? 49 : 6;
+            *__error_nid_postfix() = 0;
+            Require(sendto_nid_postfix(unbound, payload, 1, 0, scoped.data(), scoped.size()) == -1 && *__error_nid_postfix() == expected);
+            GuestMsghdr message{scoped.data(), static_cast<std::uint32_t>(scoped.size()), &part, 1, nullptr, 0, 0};
+            *__error_nid_postfix() = 0;
+            Require(sendmsg_nid_postfix(unbound, &message, 0) == -1 && *__error_nid_postfix() == expected);
+        }
+    }
+    char buffer[4];
+    Require(recv_nid_postfix(receiver, buffer, sizeof(buffer), 0x80) == -1 && *__error_nid_postfix() == 35);
+    Require(sendto_nid_postfix(unbound, payload, 1, 0, address.data(), address.size()) == 1);
+    Require(recv_nid_postfix(receiver, buffer, sizeof(buffer), 0) == 1);
+    Require(close_nid_postfix(connected) == 0 && close_nid_postfix(bound) == 0 && close_nid_postfix(unbound) == 0 && close_nid_postfix(receiver) == 0);
 }
 
 static void CheckShutReadUnconnected() {
@@ -673,11 +780,76 @@ static void CheckSendReceiveFaults() {
     }
 }
 
+static void CheckReceiveBeforeFirstSend(int family) {
+    const auto failsWithAgain = [](std::int64_t result) { return result == -1 && *__error_nid_postfix() == 35; };
+    char buffer[16]{};
+    const int polled = socket_nid_postfix(family, 2 | 0x20000000, 0);
+    if (polled < 0 && family == 28 && *__error_nid_postfix() == 47) return;
+    Require(polled >= 0);
+    Require(failsWithAgain(recv_nid_postfix(polled, buffer, sizeof(buffer), 0)));
+    Require(failsWithAgain(recvfrom_nid_postfix(polled, buffer, sizeof(buffer), 0, nullptr, nullptr)));
+    Require(failsWithAgain(read_nid_postfix(polled, buffer, sizeof(buffer))));
+    Require(close_nid_postfix(polled) == 0);
+
+    const int peer = socket_nid_postfix(family, 2, 0);
+    const int waiting = socket_nid_postfix(family, 2, 0);
+    Require(peer >= 0 && waiting >= 0);
+    std::array<unsigned char, 28> address{};
+    const std::uint32_t length = family == 2 ? 16 : 28;
+    address[0] = static_cast<unsigned char>(length);
+    address[1] = static_cast<unsigned char>(family);
+    if (family == 2) address[4] = 127, address[7] = 1;
+    else address[23] = 1;
+    const int bound = bind_nid_postfix(peer, address.data(), length);
+    if (bound < 0 && family == 28 && *__error_nid_postfix() == 49) {
+        Require(close_nid_postfix(waiting) == 0 && close_nid_postfix(peer) == 0);
+        return;
+    }
+    Require(bound == 0);
+    std::uint32_t size = length;
+    Require(getsockname_nid_postfix(peer, address.data(), &size) == 0);
+    std::atomic<bool> finished = false;
+    std::int64_t received = 0;
+    char answer[16]{};
+    std::thread receiver([&] {
+        received = recvfrom_nid_postfix(waiting, answer, sizeof(answer), 0, nullptr, nullptr);
+        finished = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(!finished);
+    Require(sendto_nid_postfix(waiting, "ping", 5, 0, address.data(), length) == 5);
+    std::array<unsigned char, 28> source{};
+    size = length;
+    Require(recvfrom_nid_postfix(peer, buffer, sizeof(buffer), 0, source.data(), &size) == 5);
+    Require(sendto_nid_postfix(peer, "pong", 5, 0, source.data(), size) == 5);
+    receiver.join();
+    Require(received == 5 && std::strcmp(answer, "pong") == 0);
+    Require(close_nid_postfix(waiting) == 0 && close_nid_postfix(peer) == 0);
+
+    const int ended = socket_nid_postfix(family, 2, 0);
+    Require(ended >= 0);
+    finished = false;
+    std::thread blocked([&] {
+        char ignored[4];
+        received = recvfrom_nid_postfix(ended, ignored, sizeof(ignored), 0, nullptr, nullptr);
+        finished = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(!finished);
+    static_cast<void>(shutdown_nid_postfix(ended, 0));
+    blocked.join();
+    Require(received == 0 && close_nid_postfix(ended) == 0);
+}
+
 int main() {
+    CheckReceiveBeforeFirstSend(2);
+    CheckReceiveBeforeFirstSend(28);
     CheckPointerFaults();
     CheckSendReceiveFaults();
     CheckAddressLengths(2);
     CheckAddressLengths(28);
+    CheckConnectedSendTo(2);
+    CheckConnectedSendTo(28);
     for (const int family : {2, 28})
         for (int binding = 0; binding < 3; ++binding) CheckDissolvedName(family, binding);
     CheckArrivalTimestamps(2);
@@ -686,6 +858,7 @@ int main() {
     CheckTcpStreamNoTimestamps();
     CheckDontWait();
     CheckSendToPortZero();
+    CheckSendToPortZeroIpv6();
     CheckShutReadUnconnected();
 #ifndef __APPLE__
     CheckShutReadEndsBlockedReceive();
@@ -740,7 +913,7 @@ int main() {
     Require(fcntl_nid_postfix(receiver, 3) == 2);
     Require(fcntl_nid_postfix(receiver, 4, 6) == 0);
     Require(fcntl_nid_postfix(receiver, 3) == 6);
-    Require(fcntl_nid_postfix(receiver, 4, 0x8000) == -1);
+    Require(fcntl_nid_postfix(receiver, 4, 0x8000 | 6) == 0);
     Require(fcntl_nid_postfix(receiver, 3) == 6);
     char buffer[64]{};
     Require(recvfrom_nid_postfix(receiver, buffer, sizeof(buffer), 0, nullptr, nullptr) == -1);

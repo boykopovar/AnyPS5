@@ -353,12 +353,14 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -542,14 +544,11 @@ Asn1String* NewString(int type) {
 }
 
 bool DecodeInteger(Asn1String*& slot, const unsigned char* content, std::int64_t length, int type) {
-    Asn1String* target = slot;
-    if (!target && !(target = NewString(IntegerType))) return false;
+    GuestOwned<Asn1String> created(slot ? nullptr : NewString(IntegerType));
+    Asn1String* const target = slot ? slot : created.get();
+    if (!target) return false;
     auto* data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(length) + 1));
-    if (!data) {
-        Fail(MallocFailure);
-        if (target != slot) free_nid_postfix(target);
-        return false;
-    }
+    if (!data) return Fail(MallocFailure);
     if (!length) {
         target->type = IntegerType;
     } else if (content[0] & 0x80) {
@@ -585,6 +584,7 @@ bool DecodeInteger(Asn1String*& slot, const unsigned char* content, std::int64_t
     target->data = data;
     target->length = static_cast<int>(length);
     target->type = type | (target->type & NegativeType);
+    created.release();
     slot = target;
     return true;
 }
@@ -594,9 +594,11 @@ bool DecodeObject(LibreSslAsn1Object*& slot, const unsigned char* content, std::
     for (std::int64_t index = 0; index < length; ++index)
         if (content[index] == 0x80 && (!index || !(content[index - 1] & 0x80))) return Fail(InvalidObjectEncoding);
     LibreSslAsn1Object* target = slot;
+    GuestOwned<LibreSslAsn1Object> created;
     if (!target || !(target->flags & ObjectDynamic)) {
-        target = static_cast<LibreSslAsn1Object*>(malloc_nid_postfix(sizeof(LibreSslAsn1Object)));
-        if (!target) return Fail(MallocFailure);
+        created.reset(static_cast<LibreSslAsn1Object*>(malloc_nid_postfix(sizeof(LibreSslAsn1Object))));
+        if (!created) return Fail(MallocFailure);
+        target = created.get();
         *target = {nullptr, nullptr, 0, 0, nullptr, ObjectDynamic};
     }
     if (target->data) {
@@ -607,12 +609,9 @@ bool DecodeObject(LibreSslAsn1Object*& slot, const unsigned char* content, std::
     free_nid_postfix(const_cast<unsigned char*>(target->data));
     target->data = nullptr;
     auto* data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(length)));
-    if (!data) {
-        Fail(MallocFailure);
-        if (target != slot) free_nid_postfix(target);
-        return false;
-    }
+    if (!data) return Fail(MallocFailure);
     std::memcpy(data, content, static_cast<std::size_t>(length));
+    created.release();
     target->data = data;
     target->length = static_cast<int>(length);
     target->shortName = nullptr;
@@ -622,18 +621,15 @@ bool DecodeObject(LibreSslAsn1Object*& slot, const unsigned char* content, std::
     return true;
 }
 
-bool DecodeOctetString(Asn1String*& slot, const unsigned char* content, std::int64_t length, unsigned char* collected, int type) {
+bool DecodeOctetString(Asn1String*& slot, const unsigned char* content, std::int64_t length, GuestOwned<unsigned char>& collected, int type) {
     if (!slot) {
-        if (!(slot = NewString(type))) {
-            free_nid_postfix(collected);
-            return Fail(MallocFailure);
-        }
+        if (!(slot = NewString(type))) return Fail(MallocFailure);
     } else {
         slot->type = type;
     }
     if (collected) {
         free_nid_postfix(slot->data);
-        slot->data = collected;
+        slot->data = collected.release();
         slot->length = static_cast<int>(length);
         return true;
     }
@@ -667,18 +663,18 @@ template<typename TValue> bool DecodePrimitive(TValue*& slot, const unsigned cha
     std::vector<unsigned char> buffer;
     const unsigned char* content = p;
     std::int64_t length = header.length;
-    unsigned char* collected = nullptr;
+    GuestOwned<unsigned char> collected;
     if (header.constructed) {
         if (!Collect(buffer, p, header.length, header.indefinite, 0)) return false;
         length = static_cast<std::int64_t>(buffer.size());
         if (length > INT_MAX) throw std::length_error("d2i_OCSP_RESPONSE: content longer than INT_MAX bytes");
         content = buffer.data();
         if (type == OctetStringType) {
-            collected = static_cast<unsigned char*>(malloc_nid_postfix(buffer.size() + 1));
+            collected.reset(static_cast<unsigned char*>(malloc_nid_postfix(buffer.size() + 1)));
             if (!collected) return Fail(MallocFailure);
-            if (!buffer.empty()) std::memcpy(collected, buffer.data(), buffer.size());
-            collected[buffer.size()] = 0;
-            content = collected;
+            if (!buffer.empty()) std::memcpy(collected.get(), buffer.data(), buffer.size());
+            collected.get()[buffer.size()] = 0;
+            content = collected.get();
         }
     } else {
         if (length > INT_MAX) throw std::length_error("d2i_OCSP_RESPONSE: content longer than INT_MAX bytes");
@@ -804,6 +800,11 @@ bool DecodeResponseFields(LibreSslOcspResponse*& response, const unsigned char*&
     return true;
 }
 
+bool ResponseSlotWritable(LibreSslOcspResponse** response) {
+    const GuestArena::HostWrite write(response, sizeof(*response));
+    return write.Open() && GuestWritable_nid_no_patch(response, sizeof(*response));
+}
+
 }
 
 extern "C" {
@@ -811,17 +812,28 @@ extern "C" {
 LibreSslOcspResponse* APS5_VABI d2i_OCSP_RESPONSE_nid_postfix(LibreSslOcspResponse** response, const unsigned char** input, std::int64_t length) {
     if (!input) throw std::invalid_argument(std::string(__func__) + ": null input pointer");
     const unsigned char* cursor = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&cursor, input, sizeof(cursor))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&cursor, input, sizeof(cursor))) GuestFault_nid_no_patch(__func__);
     if (!cursor && length) throw std::invalid_argument(std::string(__func__) + ": null input");
     LibreSslOcspResponse* target = nullptr;
-    if (response && !GuestCopyIn_nid_no_patch(&target, response, sizeof(target))) NotImplemented_nid_no_patch(__func__);
+    if (response && !GuestCopyIn_nid_no_patch(&target, response, sizeof(target))) GuestFault_nid_no_patch(__func__);
+    LibreSslOcspResponse* const original = target;
     const bool decodedOk = DecodeResponseFields(target, cursor, length);
+    const bool replaced = decodedOk ? !original : target != nullptr;
     if (!decodedOk) {
         OCSP_RESPONSE_free_nid_postfix(target);
         target = nullptr;
     }
-    if (response && !GuestCopyOut_nid_no_patch(response, &target, sizeof(target))) NotImplemented_nid_no_patch(__func__);
-    if (decodedOk && !GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor))) NotImplemented_nid_no_patch(__func__);
+    if (response && replaced) {
+        if (!ResponseSlotWritable(response)) {
+            OCSP_RESPONSE_free_nid_postfix(target);
+            GuestFault_nid_no_patch(__func__);
+        }
+        if (!GuestCopyOut_nid_no_patch(response, &target, sizeof(target))) GuestFault_nid_no_patch(__func__);
+    }
+    if (decodedOk && !GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor))) {
+        if (!response) OCSP_RESPONSE_free_nid_postfix(target);
+        GuestFault_nid_no_patch(__func__);
+    }
     return target;
 }
 

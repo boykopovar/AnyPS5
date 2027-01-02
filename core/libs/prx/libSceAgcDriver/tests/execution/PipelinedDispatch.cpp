@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -46,6 +48,7 @@ using AgcDriver::DriverDetail::DrawPipeline;
 constexpr std::uint32_t Lanes = 32;
 constexpr std::uint32_t BufferBytes = Lanes * 4u;
 constexpr std::uint32_t DispatchOpcode = 0x15;
+constexpr std::uint32_t IndirectDispatchOpcode = 0x16;
 
 constexpr std::size_t BlockBytes = 65536;
 
@@ -122,7 +125,7 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::vector<std::uint32_t> Round(const void* destination, std::uint32_t value, const void* code) {
+std::vector<std::uint32_t> Round(const void* destination, std::uint32_t value, const void* code, const void* indirectArguments = nullptr) {
     const auto fill = FillPacket(value, destination, BufferBytes);
     std::vector<std::uint32_t> words(fill.begin(), fill.end());
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(code);
@@ -133,9 +136,11 @@ std::vector<std::uint32_t> Round(const void* destination, std::uint32_t value, c
         0xc0037600u, 0x207u, Lanes, 1u, 1u,
         0xc0017600u, 0x213u, 8u << 1u,
         0xc0087600u, 0x240u, input[0], input[1], input[2], input[3], output[0], output[1], output[2], output[3],
-        0xc0031500u, 1u, 1u, 1u, 0x8041u,
     };
     words.insert(words.end(), commands.begin(), commands.end());
+    const auto arguments = reinterpret_cast<std::uintptr_t>(indirectArguments);
+    if (indirectArguments != nullptr) words.insert(words.end(), {0xc0021600u, static_cast<std::uint32_t>(arguments), static_cast<std::uint32_t>(arguments >> 32u), 0x8041u});
+    else words.insert(words.end(), {0xc0031500u, 1u, 1u, 1u, 0x8041u});
     return words;
 }
 
@@ -145,6 +150,19 @@ std::vector<std::uint32_t> TableFills(const void* target, std::uint32_t value) {
     std::vector<std::uint32_t> words(targetFill.begin(), targetFill.end());
     words.insert(words.end(), tableFill.begin(), tableFill.end());
     return words;
+}
+
+std::vector<std::uint32_t> TableDispatchAt(const void* table, const void* output, std::uint32_t unusedWord) {
+    const auto codeAddress = reinterpret_cast<std::uintptr_t>(TableCode.data());
+    const auto tableAddress = reinterpret_cast<std::uintptr_t>(table);
+    const auto outputDescriptor = BufferDescriptor(output, BufferBytes);
+    return {
+        0xc0027600u, 0x20cu, static_cast<std::uint32_t>(codeAddress >> 8u), static_cast<std::uint32_t>(codeAddress >> 40u),
+        0xc0037600u, 0x207u, Lanes, 1u, 1u,
+        0xc0017600u, 0x213u, 8u << 1u,
+        0xc0087600u, 0x240u, static_cast<std::uint32_t>(tableAddress), static_cast<std::uint32_t>(tableAddress >> 32u), unusedWord, 0u, outputDescriptor[0], outputDescriptor[1], outputDescriptor[2], outputDescriptor[3],
+        0xc0031500u, 1u, 1u, 1u, 0x8041u,
+    };
 }
 
 std::vector<std::uint32_t> TableDispatch(const void* code, std::uint32_t unusedWord = 0u) {
@@ -246,17 +264,51 @@ Handling SubmitBehindHeldCommitter(std::vector<std::uint32_t>& words, const void
     return handling;
 }
 
+std::atomic<std::uint64_t> stalePromisedSnapshots{0};
+std::atomic<std::uint64_t> itemHookCalls{0};
+std::atomic<std::uint32_t> itemHookOpcode{AgcDriver::GuestMemory::NoPacket};
+std::atomic<std::uint32_t> itemHookQueue{0xffffffffu};
+
+void RecordItemPacket(std::span<const AgcDriver::Graphics::GuestMemorySnapshot>) {
+    const auto packet = AgcDriver::GuestMemory::CurrentPacket();
+    itemHookOpcode.store(packet.opcode, std::memory_order_relaxed);
+    itemHookQueue.store(packet.queue, std::memory_order_relaxed);
+    itemHookCalls.fetch_add(1, std::memory_order_release);
+}
+
+std::atomic<bool> pipelinePrebuilt{false};
+std::uint64_t buildsBeforeCommit = 0;
+
+void ObservePrebuildWhileCommitting(std::span<const AgcDriver::Graphics::GuestMemorySnapshot>) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (AgcDriver::VulkanDevice::ComputePipelineCounts().ahead > buildsBeforeCommit) {
+            pipelinePrebuilt.store(true);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void CompareItemSnapshots(std::span<const AgcDriver::Graphics::GuestMemorySnapshot> snapshots) {
+    for (const auto& snapshot : snapshots) {
+        if (std::memcmp(snapshot.bytes.data(), reinterpret_cast<const void*>(snapshot.address), snapshot.bytes.size()) != 0) stalePromisedSnapshots.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 std::string Describe(const Handling& handling) {
     return std::to_string(handling.drains) + " drains (" + std::to_string(handling.packetDrains) + " at the dispatch packet), " + (handling.queued ? "queued" : "not queued");
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIPELINED_DRAWS", "1");
+    _putenv_s("APS5_NO_GPU_INDIRECT", "1");
 #else
     setenv("APS5_PIPELINED_DRAWS", "1", 1);
+    setenv("APS5_NO_GPU_INDIRECT", "1", 1);
 #endif
     try {
         {
@@ -297,6 +349,22 @@ int main() {
         check((reinterpret_cast<std::uintptr_t>(TargetA) >> 32u) == (reinterpret_cast<std::uintptr_t>(TargetB) >> 32u), "the two targets do not share their high address dword");
         const auto initialDescriptor = BufferDescriptor(TargetA, BufferBytes);
         std::copy(initialDescriptor.begin(), initialDescriptor.end(), Table);
+        if (argc == 2 && std::string(argv[1]) == "--prebuild") {
+            const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+            buildsBeforeCommit = before.ahead;
+            AgcDriver::DriverDetail::Driver::SetDispatchItemHook(&ObservePrebuildWhileCommitting);
+            constexpr std::uint32_t input = 0x1234;
+            auto words = Round(Input, input, Code.data());
+            Submit(words);
+            AgcDriverWaitIdle_nid_postfix();
+            AgcDriver::DriverDetail::Driver::SetDispatchItemHook(nullptr);
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output), BufferBytes);
+            check(pipelinePrebuilt.load(), "the queued dispatch pipeline was not built by a worker before recording");
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) check(Output[lane] == input + 1, "the queued dispatch wrote the wrong output");
+            check(AgcDriver::VulkanDevice::ComputePipelineCounts().created == before.created + 1, "the worker and committer created duplicate pipelines");
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         const std::array<std::uint32_t, 5> values{0x0a0b0c0du, 0x11112222u, 0x33334444u, 0x55556666u, 0x77778888u};
         for (std::size_t round = 0; round < values.size(); ++round) {
             const auto value = values[round];
@@ -313,6 +381,29 @@ int main() {
             std::printf("pipelined dispatch: input fill round %zu, fill 0x%08x, dispatch drains %llu\n", round, value, static_cast<unsigned long long>(drains));
             if (!pipelinedDispatch) check(drains >= 1, "a dispatch did not drain the pipeline, and APS5_PIPELINE_DISPATCH is off");
             if (pipelinedDispatch) check(drains <= 1, "a dispatch drained the pipeline more than once (" + std::to_string(drains) + ")");
+        }
+        if (pipelinedDispatch) {
+            auto* indirectArgs = NewBlock();
+            indirectArgs[0] = indirectArgs[1] = indirectArgs[2] = 1u;
+            struct ResetHook { ~ResetHook() { AgcDriver::DriverDetail::Driver::SetDispatchItemHook(nullptr); } } resetHook;
+            AgcDriver::DriverDetail::Driver::SetDispatchItemHook(&RecordItemPacket);
+            const std::array<std::uint32_t, 2> tagValues{0x88889999u, 0x9999aaaau};
+            for (std::size_t round = 0; round < tagValues.size(); ++round) {
+                const auto value = tagValues[round];
+                const auto expectedOpcode = round == 0 ? DispatchOpcode : IndirectDispatchOpcode;
+                itemHookCalls.store(0, std::memory_order_relaxed);
+                itemHookOpcode.store(AgcDriver::GuestMemory::NoPacket, std::memory_order_relaxed);
+                itemHookQueue.store(0xffffffffu, std::memory_order_relaxed);
+                auto words = Round(Input, value, Code.data(), round == 0 ? nullptr : indirectArgs);
+                Submit(words);
+                AgcDriverWaitIdle_nid_postfix();
+                AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Output), BufferBytes);
+                for (std::uint32_t lane = 0; lane < Lanes; ++lane) check(Output[lane] == value + 1u, "packet tag round " + std::to_string(round) + ": lane " + std::to_string(lane) + " of the output is " + std::to_string(Output[lane]) + ", expected " + std::to_string(value + 1u));
+                check(itemHookCalls.load(std::memory_order_acquire) == 1u, "packet tag round " + std::to_string(round) + ": dispatch commit item hook ran " + std::to_string(itemHookCalls.load(std::memory_order_acquire)) + " times, expected 1");
+                check(itemHookOpcode.load(std::memory_order_relaxed) == expectedOpcode, "packet tag round " + std::to_string(round) + ": hook saw opcode " + std::to_string(itemHookOpcode.load(std::memory_order_relaxed)) + ", expected " + std::to_string(expectedOpcode));
+                check(itemHookQueue.load(std::memory_order_relaxed) == 0u, "packet tag round " + std::to_string(round) + ": hook saw queue " + std::to_string(itemHookQueue.load(std::memory_order_relaxed)) + ", expected 0");
+            }
+            std::puts("pipelined dispatch: commit item packet tags verified for direct 0x15 and indirect 0x16");
         }
         for (std::size_t round = 0; round < 3; ++round) {
             const auto value = 0xc0de0000u + static_cast<std::uint32_t>(round);
@@ -417,6 +508,50 @@ int main() {
             check(!overlapHandling.queued && overlapHandling.drains >= 1, "a missed plain dispatch whose table has a queued write did not drain the pipeline: " + Describe(overlapHandling));
         }
 
+        auto* otherTable = NewBlock();
+        auto* otherOutput = NewBlock();
+        const auto otherDescriptor = BufferDescriptor(TargetB, BufferBytes);
+        std::copy(otherDescriptor.begin(), otherDescriptor.end(), otherTable);
+        const std::array<std::uint32_t, 3> keptValues{0x4c4c0001u, 0x4d4d0002u, 0x4e4e0003u};
+        for (std::size_t round = 0; dispatchMisses && round < keptValues.size(); ++round) {
+            const auto value = keptValues[round];
+            auto targets = TableFills(TargetA, value);
+            const auto otherFill = FillPacket(value ^ 0xffffffffu, TargetB, BufferBytes);
+            targets.insert(targets.end(), otherFill.begin(), otherFill.end());
+            Settle(targets);
+            WaitUntil([] { return DrawPipeline::QueuedItems() == 0; }, "the pipeline to empty before kept capture round " + std::to_string(round));
+            std::atomic<bool> released{false};
+            struct Release {
+                std::atomic<bool>& flag;
+                ~Release() { flag.store(true, std::memory_order_release); }
+            } release{released};
+            DrawPipeline::Queue0().Enqueue([&released] {
+                while (!released.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }, {});
+            stalePromisedSnapshots.store(0, std::memory_order_relaxed);
+            AgcDriver::DriverDetail::Driver::SetDispatchItemHook(&CompareItemSnapshots);
+            auto first = TableDispatchAt(Table, Output, ++missKey);
+            Submit(first);
+            const auto output = reinterpret_cast<std::uintptr_t>(Output);
+            WaitUntil([output] { return DrawPipeline::Queue0().Overlaps(output, BufferBytes); }, "the first missed dispatch to queue in kept capture round " + std::to_string(round));
+            auto second = TableDispatchAt(otherTable, otherOutput, ++missKey);
+            Submit(second);
+            const auto secondOutput = reinterpret_cast<std::uintptr_t>(otherOutput);
+            WaitUntil([secondOutput] { return DrawPipeline::Queue0().Overlaps(secondOutput, BufferBytes); }, "the second missed dispatch to capture and queue behind the first in kept capture round " + std::to_string(round));
+            released.store(true, std::memory_order_release);
+            AgcDriverWaitIdle_nid_postfix();
+            AgcDriver::DriverDetail::Driver::SetDispatchItemHook(nullptr);
+            const auto stale = stalePromisedSnapshots.load(std::memory_order_relaxed);
+            check(stale == 0, "kept capture round " + std::to_string(round) + ": " + std::to_string(stale) + " snapshots of the queued dispatches no longer held the guest words they captured when the committer recorded them");
+            AgcDriver::GuestMemory::FlushGpuWrites(output, BufferBytes);
+            AgcDriver::GuestMemory::FlushGpuWrites(secondOutput, BufferBytes);
+            for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+                check(Output[lane] == value + 1u, "kept capture round " + std::to_string(round) + ": lane " + std::to_string(lane) + " of the first output is " + std::to_string(Output[lane]) + ", expected " + std::to_string(value + 1u));
+                check(otherOutput[lane] == (value ^ 0xffffffffu) + 1u, "kept capture round " + std::to_string(round) + ": lane " + std::to_string(lane) + " of the second output is " + std::to_string(otherOutput[lane]) + ", expected " + std::to_string((value ^ 0xffffffffu) + 1u));
+            }
+            std::printf("pipelined dispatch: kept capture round %zu: the first queued missed dispatch kept its captured table while the second captured another\n", round);
+        }
+
         Shader htileShader = ComputeShader(HtileMaskCode.data(), sizeof(HtileMaskCode));
         AgcDriverRegisterShader_nid_postfix(&htileShader);
         Shader keyFillShader = ComputeShader(KeyFillCode.data(), sizeof(KeyFillCode));
@@ -443,7 +578,29 @@ int main() {
                 check(htile[word] == expected, "HTILE round " + std::to_string(round) + ": word " + std::to_string(word) + " is " + std::to_string(htile[word]) + ", expected " + std::to_string(expected));
             }
             std::printf("pipelined dispatch: HTILE mask round %zu: %s\n", round, Describe(handling).c_str());
-            if (expectInline(round)) check(!handling.queued && handling.drains >= 1, "an HTILE mask dispatch did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
+            check(!handling.queued && handling.drains >= 1, "an HTILE mask dispatch, which notes an HTILE fill, did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
+            check(!AgcDriver::Graphics::HtileFillPendingOver(htileAddress, htileRecords * 16u), "HTILE round " + std::to_string(round) + ": the fill the recorded mask dispatch noted is still pending");
+        }
+        {
+            Settle(FillPacket(htileSeeds[0], htile, htileRecords * 32u));
+            auto words = ComputeDispatch(HtileMaskCode.data(), {64u, 1u, 1u}, (12u << 1u) | 0x80u, htileData, {1u, 1u, 1u});
+            WaitUntil([] { return DrawPipeline::QueuedItems() == 0; }, "the pipeline to empty before the earlier queued item of the HTILE ordering check");
+            const auto released = std::make_shared<std::atomic<bool>>(false);
+            const auto sawPending = std::make_shared<std::atomic<int>>(-1);
+            struct Release {
+                std::atomic<bool>& flag;
+                ~Release() { flag.store(true, std::memory_order_release); }
+            } release{*released};
+            const auto drainsBefore = DrainRequests();
+            DrawPipeline::Queue0().Enqueue([released, sawPending, htileAddress] {
+                while (!released->load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                sawPending->store(AgcDriver::Graphics::HtileFillPendingOver(htileAddress, htileRecords * 16u) ? 1 : 0, std::memory_order_release);
+            }, {});
+            Submit(words);
+            WaitUntil([&] { return DrainRequests() != drainsBefore; }, "the HTILE mask dispatch to drain the earlier queued item");
+            released->store(true, std::memory_order_release);
+            AgcDriverWaitIdle_nid_postfix();
+            check(sawPending->load(std::memory_order_acquire) == 0, "an item queued before an HTILE mask dispatch saw that dispatch's fill as pending while it ran (" + std::to_string(sawPending->load(std::memory_order_acquire)) + ")");
         }
 
         auto* keys = NewBlock();
@@ -490,6 +647,7 @@ int main() {
             const auto handling = SubmitBehindHeldCommitter(words, plane, planeBytes, "a depth plane clear dispatch");
             const auto matched = AgcDriver::Graphics::DepthClearCounts().matched - before.matched;
             std::printf("pipelined dispatch: depth plane clear round %zu: %s, %llu depth plane clears matched\n", round, Describe(handling).c_str(), static_cast<unsigned long long>(matched));
+            check(matched == 1u, "depth plane round " + std::to_string(round) + ": " + (handling.queued ? "the queued" : "the inline") + " dispatch matched " + std::to_string(matched) + " depth plane clears, expected 1");
             if (expectInline(round)) {
                 check(!handling.queued && handling.drains >= 1, "a depth plane clear dispatch did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
                 check(matched == 1u, "depth plane round " + std::to_string(round) + ": the inline path matched " + std::to_string(matched) + " depth plane clears, expected 1");

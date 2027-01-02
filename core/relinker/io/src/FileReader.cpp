@@ -34,6 +34,10 @@ std::vector<std::uint8_t> FileReader::ReadPrefix(const std::string& path, const 
 }
 
 std::vector<std::uint8_t> FileReader::Read(const std::string& path) {
+    return ReadLimited(path, std::numeric_limits<std::size_t>::max());
+}
+
+std::vector<std::uint8_t> FileReader::ReadLimited(const std::string& path, const std::size_t limit) const {
     const auto native = NativePath(path);
     std::error_code error;
     if (!std::filesystem::is_regular_file(native, error))
@@ -44,6 +48,7 @@ std::vector<std::uint8_t> FileReader::Read(const std::string& path) {
     const std::streamsize size = f.tellg();
     if (size < 0)
         throw Domain::RelinkerException("Cannot read file: " + path);
+    if (static_cast<std::uintmax_t>(size) > limit) throw Domain::RelinkerException("File exceeds input limit: " + path);
     f.seekg(0);
     std::vector<std::uint8_t> buf(static_cast<std::size_t>(size));
     if (!f.read(reinterpret_cast<char*>(buf.data()), size))

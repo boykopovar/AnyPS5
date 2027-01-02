@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## add Functional
+
+- [X509_NAME_get_index_by_NID and X509_NAME_get_text_by_NID](../../../core/libs/prx/libSceLibreSsl3/src/X509NameText.cpp) (libSceLibreSsl3) - not checked on a console. They follow [LibreSSL 4.0.0 `x509name.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509name.c#L72-L165): the NID goes through the module table up to 1055, with `OBJ_R_UNKNOWN_NID` queued for an unknown one, and entries are compared by libSceLibreSsl's `X509_NAME` reader. The text comes from the module's `ASN1_STRING_to_UTF8`, and -1 is returned when it cannot be converted, contains a zero byte or does not fit with its terminator; 3.7.3 still copied the raw bytes and cut them to the buffer. An object the forwarded `OBJ_create` numbered from 956 to 1055 is searched as the built-in object of that NID. Unreadable names throw as in libSceLibreSsl, an unwritable buffer throws `invalid_argument`. Closes when: compared with the console.

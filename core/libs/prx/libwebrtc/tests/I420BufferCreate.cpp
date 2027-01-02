@@ -2,6 +2,7 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -162,8 +164,9 @@ void TestVirtuals() {
     const std::int32_t types[] = {1};
     RequireRuntimeError([&] { CallIndirect<void*, 10>(buffer, &mapped, WebRtcVideoFrameBufferTypes{types, 1}); }, "GetMappedFrameBuffer");
     void* cropped = nullptr;
-    RequireRuntimeError([&] { CallIndirect<void*, 9>(buffer, &cropped, 0, 0, 6, 5, 3, 2); }, "CropAndScale");
-    Require(mapped == nullptr && cropped == nullptr && buffer->refCount.load() == 1);
+    Require(CallIndirect<void*, 9>(buffer, &cropped, 0, 0, 6, 5, 3, 2) == &cropped && cropped != nullptr && cropped != buffer);
+    Require(Call<int, 5>(cropped) == 3 && Call<int, 6>(cropped) == 2 && Call<std::int32_t, 1>(cropped) == 0);
+    Require(mapped == nullptr && buffer->refCount.load() == 1);
     WebRtcGuestString representation;
     std::memset(&representation, 0xcc, sizeof(representation));
     Require(CallIndirect<WebRtcGuestString, 11>(buffer, &representation) == &representation);
@@ -222,8 +225,14 @@ void TestInvalid() {
     RequireThrows<std::invalid_argument>([] { _ZN6webrtc10I420Buffer6CreateEiiiii_nid_postfix(nullptr, 2, 2, 2, 1, 1); });
     {
         GuardedPage guarded;
+        errno = EAGAIN;
         RequireThrows<std::invalid_argument>([&] { _ZN6webrtc10I420Buffer6CreateEiiiii_nid_postfix(guarded.As<WebRtcRefCountedI420Buffer*>(), 2, 2, 2, 1, 1); });
-        Require(allocations.empty());
+        Require(allocations.empty() && errno == EAGAIN);
+        auto* valid = Create(2, 2, 2, 1, 1);
+        RequireThrows<std::invalid_argument>([&] { CallIndirect<WebRtcGuestString, 11>(valid, nullptr); });
+        RequireThrows<std::invalid_argument>([&] { CallIndirect<WebRtcGuestString, 11>(valid, guarded.As<WebRtcGuestString>()); });
+        Require(Call<std::int32_t, 1>(valid) == 0);
+        Require(allocations.empty() && errno == EAGAIN);
     }
     const int cases[][5] = {
         {0, 2, 2, 1, 1}, {-1, 2, 2, 1, 1}, {2, 0, 2, 1, 1}, {2, -3, 2, 1, 1}, {4, 2, 3, 2, 2},

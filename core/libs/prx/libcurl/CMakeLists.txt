@@ -14,9 +14,19 @@ if(NOT curlMbedDefinitions)
     set(curlMbedDefinitions "")
 endif()
 get_target_property(curlNgBinaryDir nghttp2_static BINARY_DIR)
-set(curlSocketDefinitions "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\n")
+set(curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\ninclude([=[${CMAKE_CURRENT_SOURCE_DIR}/src/FileBackend.cmake]=])\n")
+if(DEFINED CMAKE_C_COMPILER_LAUNCHER)
+    file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/CompilerLauncher.cmake
+        CONTENT "set(CMAKE_C_COMPILER_LAUNCHER [=[@CMAKE_C_COMPILER_LAUNCHER@]=])\n" @ONLY)
+    string(APPEND curlProjectSetup "include([=[${CMAKE_CURRENT_BINARY_DIR}/CompilerLauncher.cmake]=])\n")
+endif()
+string(APPEND curlProjectSetup "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/TlsBackend.cmake]=])\n")
+set(curlEnvironmentDefinitions "")
+if(NOT WIN32)
+    set(curlEnvironmentDefinitions "add_compile_definitions(getenv=CurlGuestGetenv_nid_no_patch)\n")
+endif()
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/BackendOptions.cmake CONTENT
-    "${curlSocketDefinitions}add_compile_definitions([=[${curlMbedDefinitions}]=] MBEDTLS_ALLOW_PRIVATE_ACCESS NGHTTP2_STATICLIB curl_strequal=host_curl_strequal curl_strnequal=host_curl_strnequal curl_slist_append=host_curl_slist_append curl_slist_free_all=host_curl_slist_free_all curl_easy_escape=host_curl_easy_escape curl_escape=host_curl_escape curl_unescape=host_curl_unescape curl_easy_unescape=host_curl_easy_unescape curl_free=host_curl_free)\ninclude_directories([=[${curlNgBinaryDir}/includes]=])\nset(CMAKE_POSITION_INDEPENDENT_CODE ON)\nif(CMAKE_C_COMPILER_ID MATCHES \"GNU|Clang\")\n    string(APPEND CMAKE_C_FLAGS \" -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration\")\nendif()\n")
+    "${curlProjectSetup}${curlEnvironmentDefinitions}add_compile_definitions([=[${curlMbedDefinitions}]=] MBEDTLS_ALLOW_PRIVATE_ACCESS NGHTTP2_STATICLIB curl_strequal=host_curl_strequal curl_strnequal=host_curl_strnequal curl_slist_append=host_curl_slist_append curl_slist_free_all=host_curl_slist_free_all curl_easy_escape=host_curl_easy_escape curl_escape=host_curl_escape curl_unescape=host_curl_unescape curl_easy_unescape=host_curl_easy_unescape curl_free=host_curl_free)\ninclude_directories([=[${curlNgBinaryDir}/includes]=])\nset(CMAKE_POSITION_INDEPENDENT_CODE ON)\nif(CMAKE_C_COMPILER_ID MATCHES \"GNU|Clang\")\n    string(APPEND CMAKE_C_FLAGS \" -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration\")\nendif()\n")
 
 set(curlBackendOptions
     -DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}
@@ -58,6 +68,10 @@ endforeach()
 if(CMAKE_TOOLCHAIN_FILE)
     list(APPEND curlBackendOptions -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE})
 endif()
+if(APPLE)
+    string(REPLACE ";" "|" curlBackendArchitectures "${CMAKE_OSX_ARCHITECTURES}")
+    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures} -DHAVE_POLL_FINE:BOOL=ON)
+endif()
 
 ExternalProject_Add(anyps5_curl_build
     SOURCE_DIR ${curlSourceDir}
@@ -66,28 +80,38 @@ ExternalProject_Add(anyps5_curl_build
     UPDATE_COMMAND ""
     PATCH_COMMAND ""
     INSTALL_COMMAND ""
+    LIST_SEPARATOR |
     CMAKE_ARGS ${curlBackendOptions}
     BUILD_ALWAYS TRUE
     BUILD_BYPRODUCTS ${curlBackendArchive}
     DEPENDS mbedtls mbedx509 mbedcrypto nghttp2_static
     EXCLUDE_FROM_ALL TRUE
 )
+add_library(anyps5_curl_tls STATIC EXCLUDE_FROM_ALL src/CurlTls.cpp)
+set_target_properties(anyps5_curl_tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(anyps5_curl_tls PUBLIC mbedtls)
 add_library(anyps5_curl_backend STATIC IMPORTED)
 set_target_properties(anyps5_curl_backend PROPERTIES
     IMPORTED_LOCATION ${curlBackendArchive}
-    INTERFACE_LINK_LIBRARIES "mbedtls;mbedx509;mbedcrypto;nghttp2_static;${CMAKE_DL_LIBS}"
+    INTERFACE_LINK_LIBRARIES "anyps5_curl_tls;mbedtls;mbedx509;mbedcrypto;nghttp2_static;${CMAKE_DL_LIBS}"
 )
 add_dependencies(anyps5_curl_backend anyps5_curl_build)
 if(WIN32)
     set_property(TARGET anyps5_curl_backend APPEND PROPERTY INTERFACE_LINK_LIBRARIES ws2_32 winmm crypt32 bcrypt)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_property(TARGET anyps5_curl_backend APPEND PROPERTY INTERFACE_LINK_LIBRARIES pthread)
+elseif(APPLE)
+    set_property(TARGET anyps5_curl_backend APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-framework CoreFoundation" "-framework SystemConfiguration")
 endif()
 
 add_library(libcurl SHARED EXCLUDE_FROM_ALL
     Export.cpp
+    src/CurlFiles.cpp
+    src/CurlFormat.cpp
+    src/CurlResolve.cpp
     src/CurlSockets.cpp
     src/FormFree.cpp
+    ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp
 )
 if(WIN32)
     target_compile_definitions(libcurl PRIVATE FD_SETSIZE=1024)
@@ -123,7 +147,7 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
     endif()
 
-    set(curlTestTopics Utility Url SlistMime Options Handles Transfers MimeCallback Allocators Sockets)
+    set(curlTestTopics Utility Url SlistMime Options Handles HandleReuse Transfers MimeCallback Allocators Sockets Format FormatStreams Https DnsOverride)
     foreach(test_topic IN LISTS curlTestTopics)
         set(test_name guest_curl_${test_topic}_tests)
         string(TOLOWER "${test_topic}" test_slug)
@@ -133,8 +157,20 @@ if(BUILD_TESTING)
         if(test_topic MATCHES "^(Transfers|MimeCallback)$")
             target_link_libraries(${test_name} PRIVATE anyps5_curl_backend)
         endif()
-        if(test_topic STREQUAL "Sockets" AND WIN32)
+        if(test_topic STREQUAL "MimeCallback")
+            target_link_libraries(${test_name} PRIVATE zarchive)
+        endif()
+        if(test_topic STREQUAL "Transfers" AND WIN32)
+            target_sources(${test_name} PRIVATE src/CurlFiles.cpp)
+        endif()
+        if(test_topic MATCHES "^(Sockets|DnsOverride)$" AND WIN32)
             target_link_libraries(${test_name} PRIVATE ws2_32)
+        endif()
+        if(test_topic STREQUAL "Https")
+            target_link_libraries(${test_name} PRIVATE anyps5_curl_tls mbedtls mbedx509 mbedcrypto)
+            if(WIN32)
+                target_link_libraries(${test_name} PRIVATE bcrypt ws2_32)
+            endif()
         endif()
         configure_windows_unwind(${test_name})
         add_test(NAME guest_curl_${test_slug} COMMAND ${test_name})
@@ -144,4 +180,15 @@ if(BUILD_TESTING)
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
         endif()
     endforeach()
+
+    add_test_executable(guest_curl_Escape_tests tests/CurlEscape.cpp)
+    target_include_directories(guest_curl_Escape_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_curl_Escape_tests PRIVATE libcurl libkernel libc)
+    configure_windows_unwind(guest_curl_Escape_tests)
+    add_test(NAME guest_curl_escape COMMAND guest_curl_Escape_tests)
+    set_tests_properties(guest_curl_escape PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_curl_escape PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcurl>")
+    endif()
 endif()

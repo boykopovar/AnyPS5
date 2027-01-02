@@ -68,5 +68,6 @@ static_assert(offsetof(BioBuffer, capacity) == 16);
 }  // namespace LibreSsl
 
 extern "C" int LibreSslBioWrite_nid_no_patch(LibreSsl::Bio* bio, const void* source, int size);
+extern "C" bool LibreSslIsNewSocketBio_nid_no_patch(const LibreSsl::Bio* bio);
 
 #endif

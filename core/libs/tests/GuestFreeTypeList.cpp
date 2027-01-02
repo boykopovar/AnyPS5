@@ -1,11 +1,16 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestList.hpp"
 
 #include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <random>
+#include <stdexcept>
 #include <vector>
 #include <type_traits>
 #include <ft2build.h>
@@ -65,8 +70,28 @@ struct Lists {
     }
 };
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 static void Mutations() {
-    Lists lists;
+    auto listsPtr = std::make_unique<Lists>();
+    auto& lists = *listsPtr;
     std::array<bool, Count> active{};
     std::array<unsigned, 4> operations{};
     std::mt19937 random(0x7157);
@@ -150,7 +175,8 @@ static int APS5_VABI GuestIterator(GuestListNodeRec* node, void* user) { return 
 static void IterationCases() {
     for (const bool remove : {false, true}) {
         for (const std::size_t stop : {0u, 1u, 3u, 16u}) {
-            Lists lists;
+            auto listsPtr = std::make_unique<Lists>();
+            auto& lists = *listsPtr;
             lists.Fill();
             const int error = stop == 3 ? -29 : 73;
             Walk guest{&lists.guest, &lists.actual, true, remove, stop, error, {}};
@@ -226,7 +252,8 @@ static void APS5_VABI GuestDestroy(GuestMemoryRec* memory, void* data, void* use
 static void FinalizationCases() {
     for (const bool destroy : {false, true}) {
         for (const unsigned count : {0u, 1u, 8u}) {
-            GuestListRec guestList{};
+            auto guestListPtr = std::make_unique<GuestListRec>();
+            auto& guestList = *guestListPtr;
             FT_ListRec nativeList{};
             std::array<int, 8> ids{0, 1, 2, 3, 4, 5, 6, 7};
             int token = 9;
@@ -265,8 +292,94 @@ static void FinalizationCases() {
     std::printf("list finalization: 6 allocator/destructor/order cases compared\n");
 }
 
+static void CheckGuestPointers() {
+    auto rejectsRuntime = [](auto&& call) {
+        errno = 71;
+        bool threw = false;
+        try {
+            call();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw && errno == 71);
+    };
+
+    auto* badList = reinterpret_cast<GuestListRec*>(std::uintptr_t{0x10});
+    auto* badNode = reinterpret_cast<GuestListNodeRec*>(std::uintptr_t{0x10});
+    auto* badMemory = reinterpret_cast<GuestMemoryRec*>(std::uintptr_t{0x10});
+    static const GuestListRec readOnlyList{};
+    static const GuestListNodeRec readOnlyNode{};
+    int token = 5;
+    auto listsPtr = std::make_unique<Lists>();
+    auto& lists = *listsPtr;
+    lists.Fill();
+
+    rejectsRuntime([&] { FT_List_Find_nid_postfix(badList, &token); });
+    rejectsRuntime([&] { FT_List_Add_nid_postfix(badList, &lists.actual[0]); });
+    rejectsRuntime([&] { FT_List_Insert_nid_postfix(badList, &lists.actual[0]); });
+    rejectsRuntime([&] { FT_List_Remove_nid_postfix(badList, &lists.actual[3]); });
+    rejectsRuntime([&] { FT_List_Up_nid_postfix(badList, &lists.actual[3]); });
+    rejectsRuntime([&] { FT_List_Iterate_nid_postfix(badList, GuestIterator, &token); });
+    rejectsRuntime([&] { FT_List_Finalize_nid_postfix(badList, nullptr, badMemory, &token); });
+    lists.Match();
+
+    rejectsRuntime([&] { FT_List_Add_nid_postfix(&lists.guest, badNode); });
+    rejectsRuntime([&] { FT_List_Insert_nid_postfix(&lists.guest, badNode); });
+    rejectsRuntime([&] { FT_List_Remove_nid_postfix(&lists.guest, badNode); });
+    rejectsRuntime([&] { FT_List_Up_nid_postfix(&lists.guest, badNode); });
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&readOnlyList);
+        g_expectedHostWriteSize = sizeof(readOnlyList);
+        g_expectedHostWriteHits = 0;
+        rejectsRuntime([&] { FT_List_Add_nid_postfix(const_cast<GuestListRec*>(&readOnlyList), &lists.actual[0]); });
+        Require(g_expectedHostWriteHits == 1);
+    }
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&readOnlyNode);
+        g_expectedHostWriteSize = sizeof(readOnlyNode);
+        g_expectedHostWriteHits = 0;
+        rejectsRuntime([&] { FT_List_Add_nid_postfix(&lists.guest, const_cast<GuestListNodeRec*>(&readOnlyNode)); });
+        Require(g_expectedHostWriteHits == 1);
+    }
+    rejectsRuntime([&] { FT_List_Insert_nid_postfix(&lists.guest, const_cast<GuestListNodeRec*>(&readOnlyNode)); });
+    Require(readOnlyList.head == nullptr && readOnlyList.tail == nullptr && readOnlyNode.prev == nullptr && readOnlyNode.next == nullptr);
+    lists.Match();
+
+    auto brokenPtr = std::make_unique<GuestListRec>(GuestListRec{badNode, badNode});
+    auto& broken = *brokenPtr;
+    rejectsRuntime([&] { FT_List_Find_nid_postfix(&broken, &token); });
+    rejectsRuntime([&] { FT_List_Iterate_nid_postfix(&broken, GuestIterator, &token); });
+    rejectsRuntime([&] { FT_List_Add_nid_postfix(&broken, &lists.actual[0]); });
+    rejectsRuntime([&] { FT_List_Insert_nid_postfix(&broken, &lists.actual[0]); });
+    auto linkedPtr = std::make_unique<GuestListNodeRec>(GuestListNodeRec{badNode, badNode, nullptr});
+    auto& linked = *linkedPtr;
+    rejectsRuntime([&] { FT_List_Remove_nid_postfix(&broken, &linked); });
+    rejectsRuntime([&] { FT_List_Up_nid_postfix(&broken, &linked); });
+    Require(broken.head == badNode && broken.tail == badNode && linked.prev == badNode && linked.next == badNode);
+    lists.Match();
+
+    auto* readOnly = const_cast<GuestListNodeRec*>(&readOnlyNode);
+    auto readOnlyEndsPtr = std::make_unique<GuestListRec>(GuestListRec{readOnly, readOnly});
+    auto& readOnlyEnds = *readOnlyEndsPtr;
+    auto freshPtr = std::make_unique<GuestListNodeRec>(GuestListNodeRec{&lists.actual[1], &lists.actual[2], &token});
+    auto& fresh = *freshPtr;
+    rejectsRuntime([&] { FT_List_Add_nid_postfix(&readOnlyEnds, &fresh); });
+    rejectsRuntime([&] { FT_List_Insert_nid_postfix(&readOnlyEnds, &fresh); });
+    Require(fresh.prev == &lists.actual[1] && fresh.next == &lists.actual[2] && fresh.data == &token);
+    Require(readOnlyEnds.head == readOnly && readOnlyEnds.tail == readOnly);
+    lists.Match();
+
+    rejectsRuntime([&] { FT_List_Finalize_nid_postfix(&lists.guest, nullptr, badMemory, &token); });
+    rejectsRuntime([&] { FT_List_Finalize_nid_postfix(const_cast<GuestListRec*>(&readOnlyList), nullptr, badMemory, &token); });
+    lists.Match();
+    std::printf("list guest pointers: unreadable and unwritable records rejected\n");
+}
+
 int main() {
     Mutations();
     IterationCases();
     FinalizationCases();
+    CheckGuestPointers();
 }
