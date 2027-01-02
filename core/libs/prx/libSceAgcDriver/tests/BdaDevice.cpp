@@ -164,6 +164,15 @@ public:
             Check(extensions(context.physical, nullptr, &count, available.data()), "vkEnumerateDeviceExtensionProperties");
             auto bytes = AgcDriver::QueryBdaByteFeatures(context.physical, function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2"), available);
             auto address = AgcDriver::QueryBdaFeatures(context.physical, function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2"), available);
+            VkPhysicalDevice16BitStorageFeatures storage16Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+            {
+                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &storage16Features};
+                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &features);
+            }
+            storage16 = storage16Features.storageBuffer16BitAccess == VK_TRUE;
+            storage16Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+            storage16Features.storageBuffer16BitAccess = storage16 ? VK_TRUE : VK_FALSE;
+            context.storageBuffer16BitAccess = storage16;
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
             queues(context.physical, &count, nullptr);
             std::vector<VkQueueFamilyProperties> families(count);
@@ -183,6 +192,10 @@ public:
             if (bytePointers) {
                 address.pNext = &bytes;
                 extensionsEnabled.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+            }
+            if (storage16) {
+                storage16Features.pNext = address.pNext;
+                address.pNext = &storage16Features;
             }
             const bool externalHost = importHostMemory && std::any_of(available.begin(), available.end(), [](const auto& item) { return std::strcmp(item.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0; });
             if (externalHost) extensionsEnabled.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
@@ -221,6 +234,7 @@ public:
     ~Device() { release(); }
     const Context& GetContext() const { return context; }
     bool RunsOnCpu() const { return cpu; }
+    bool Storage16() const { return storage16; }
     bool HasBytePointers() const { return bytePointers; }
 
 private:
@@ -245,6 +259,7 @@ private:
     Context context{};
     bool cpu = false;
     bool bytePointers = false;
+    bool storage16 = false;
 };
 
 }
@@ -288,12 +303,18 @@ int main(int argc, char** argv) {
         for (const bool bytePointers : {true, false}) {
             if (bytePointers && !device->HasBytePointers()) {
                 std::cout << "no storageBuffer8BitAccess: BDA accesses through 8-bit pointers not tested\n";
-                continue;
+            } else {
+                SetBdaTestBytePointers(bytePointers);
+                for (const bool storage16 : {false, true}) {
+                    if (storage16 && !device->Storage16()) {
+                        std::cout << "no storageBuffer16BitAccess: BDA accesses through 16-bit pointers not tested\n";
+                        continue;
+                    }
+                    if (!device->RunsOnCpu()) RunBdaExecutionTests(device->GetContext(), storage16);
+                    RunBdaStoreExecutionTests(device->GetContext(), storage16);
+                    std::cout << (bytePointers ? "BDA store boundary tests passed with 8-bit pointers" : "BDA store boundary tests passed with 32-bit word byte access") << (storage16 ? " and 16-bit storage\n" : "\n");
+                }
             }
-            SetBdaTestBytePointers(bytePointers);
-            if (!device->RunsOnCpu()) RunBdaExecutionTests(device->GetContext());
-            RunBdaStoreExecutionTests(device->GetContext());
-            std::cout << (bytePointers ? "BDA store boundary tests passed with 8-bit pointers\n" : "BDA store boundary tests passed with 32-bit word byte access\n");
         }
         SetBdaTestBytePointers(device->HasBytePointers());
         RunBdaFaultSlotExecutionTests(device->GetContext());

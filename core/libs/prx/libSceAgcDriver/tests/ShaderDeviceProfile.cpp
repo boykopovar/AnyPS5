@@ -93,6 +93,26 @@ void CheckProfile() {
     withoutBytes.bda.pNext = &withoutBytes.indexing;
     const AgcDriver::ShaderDeviceProfile wordAccess(withoutBytes.Target(), withoutBytes.device, withoutBytes.limits);
     Require(std::ranges::find(wordAccess.Target().supportedCapabilities, spv::CapabilityStorageBuffer8BitAccess) == wordAccess.Target().supportedCapabilities.end(), "a device without storageBuffer8BitAccess was profiled with 8-bit storage");
+    static constexpr std::array<std::string_view, 3> storage16Extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_16bit_storage"};
+    ProfileInput storage16Disabled;
+    storage16Disabled.capabilities.push_back(spv::CapabilityStorageBuffer16BitAccess);
+    storage16Disabled.extensions.assign(storage16Extensions.begin(), storage16Extensions.end());
+    Reject([&] { AgcDriver::ShaderDeviceProfile rejected(storage16Disabled.Target(), storage16Disabled.device, storage16Disabled.limits); }, "storageBuffer16BitAccess");
+    ProfileInput storage16Enabled;
+    storage16Enabled.capabilities.push_back(spv::CapabilityStorageBuffer16BitAccess);
+    storage16Enabled.extensions.assign(storage16Extensions.begin(), storage16Extensions.end());
+    VkPhysicalDevice16BitStorageFeatures storage16Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &storage16Enabled.bda, VK_TRUE};
+    storage16Enabled.device.pNext = &storage16Features;
+    const AgcDriver::ShaderDeviceProfile storage16Profile(storage16Enabled.Target(), storage16Enabled.device, storage16Enabled.limits);
+    Require(std::ranges::find(storage16Profile.Target().supportedCapabilities, spv::CapabilityStorageBuffer16BitAccess) != storage16Profile.Target().supportedCapabilities.end() &&
+            std::ranges::find(storage16Profile.Target().supportedExtensions, "SPV_KHR_16bit_storage") != storage16Profile.Target().supportedExtensions.end(), "enabled storageBuffer16BitAccess was rejected");
+    ProfileInput storage16WithoutExtension;
+    storage16WithoutExtension.capabilities.push_back(spv::CapabilityStorageBuffer16BitAccess);
+    static constexpr std::array<std::string_view, 2> withoutHalfExtension{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    storage16WithoutExtension.extensions.assign(withoutHalfExtension.begin(), withoutHalfExtension.end());
+    VkPhysicalDevice16BitStorageFeatures storage16NoExtFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &storage16WithoutExtension.bda, VK_TRUE};
+    storage16WithoutExtension.device.pNext = &storage16NoExtFeatures;
+    Reject([&] { AgcDriver::ShaderDeviceProfile rejected(storage16WithoutExtension.Target(), storage16WithoutExtension.device, storage16WithoutExtension.limits); }, "missing runtime extensions");
     ProfileInput withoutNull;
     withoutNull.robustness.nullDescriptor = VK_FALSE;
     Require(!AgcDriver::ShaderDeviceProfile(withoutNull.Target(), withoutNull.device, withoutNull.limits).NullDescriptors(), "a device without nullDescriptor was profiled with it");

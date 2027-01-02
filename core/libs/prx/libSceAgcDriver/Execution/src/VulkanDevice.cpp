@@ -1057,6 +1057,7 @@ struct VulkanDevice::State {
     bool imageViewFormatReinterpretation = true;
     bool fmaFloat16 = false;
     bool fmaFloat32 = false;
+    bool storageBuffer16BitAccess = false;
     bool primitiveListRestart = false;
     bool depthClipControl = false;
     bool depthClipEnable = false;
@@ -2248,6 +2249,19 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     auto byteFeatures = QueryBdaByteFeatures(selected, state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2"), availableExtensions);
     auto bdaFeatures = QueryBdaFeatures(selected, state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2"), availableExtensions);
+    VkPhysicalDevice16BitStorageFeatures storage16Features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &storage16Features};
+        state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
+    }
+    const bool storage16 = storage16Features.storageBuffer16BitAccess == VK_TRUE;
+    storage16Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    storage16Features.storageBuffer16BitAccess = storage16 ? VK_TRUE : VK_FALSE;
+    state->storageBuffer16BitAccess = storage16;
+    if (storage16) {
+        state->capabilities.push_back(spv::CapabilityStorageBuffer16BitAccess);
+        state->spirvExtensions.push_back("SPV_KHR_16bit_storage");
+    }
     require(hasExtension(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME), "VK_KHR_shader_float_controls is unavailable");
     VkPhysicalDeviceFloatControlsProperties floatControls{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
     VkPhysicalDeviceProperties2 floatProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &floatControls};
@@ -3255,6 +3269,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         std::fprintf(stderr, "[gpu] APS5_NV_DIAGNOSTICS: the device does not support VK_NV_device_diagnostics_config\n");
     }
     const bool diagnosticCheckpoints = diagnostics.config && diagnostics.checkpoints;
+    if (storage16) {
+        storage16Features.pNext = byteFeatures.pNext;
+        byteFeatures.pNext = &storage16Features;
+    }
     bdaFeatures.pNext = byteFeatures.storageBuffer8BitAccess == VK_TRUE ? &byteFeatures : byteFeatures.pNext;
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
     if (hasExtension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) {
@@ -6888,6 +6906,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.staticSampleMaskStopsShading = state->driverId != VK_DRIVER_ID_MOLTENVK;
     context.fmaFloat16 = state->fmaFloat16;
     context.fmaFloat32 = state->fmaFloat32;
+    context.storageBuffer16BitAccess = state->storageBuffer16BitAccess;
     context.primitiveListRestart = state->primitiveListRestart;
     context.imageViewMinLod = state->imageViewMinLod;
     context.imageViewMinLodExtension = state->imageViewMinLodExtension;

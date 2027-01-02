@@ -334,7 +334,7 @@ static void RunBdaDwordWriteTests(const Context& context) {
     write(guest + 0x7c, 2, 8, static_cast<Abi::FaultReason>(0), 64);
 }
 
-static void RunBdaAnchorTests(const Context& context) {
+static void RunBdaAnchorTests(const Context& context, bool storage16) {
     namespace Abi = ShaderRecompiler::BdaAbi;
     constexpr std::uint64_t guest = 0x7fff12340001ULL;
     constexpr std::uint64_t limit = 0xffffffff00000000ULL;
@@ -440,16 +440,29 @@ static void RunBdaAnchorTests(const Context& context) {
     compare(*coherent, anchors, lows);
     auto stopping = build({reads, true, true, false, 1});
     compare(*stopping, anchors, {0u, 0x80000000u, 0xfffffffcu});
+    if (storage16) {
+        auto narrowContinuing = build({reads, false, false, false, lanes, false, true});
+        compare(*narrowContinuing, anchors, lows);
+        auto narrowStopping = build({reads, true, true, false, 1, false, true});
+        compare(*narrowStopping, anchors, {0u, 0x80000000u, 0xfffffffcu});
+        auto narrowHalf = build({{{-1, 16, 1, 1}}, false, false, false, lanes, false, true});
+        compare(*narrowHalf, {guest + 0x100, guest + 0x200}, {0u, 1u});
+    }
     const auto check = [&](std::uint32_t read, std::uint64_t anchor, std::uint32_t low) { return run(stopping->anchored, read, anchor, {low}); };
     auto direct = std::make_unique<Pipeline>(context, MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, true}, true), std::array<Buffer*, 3>{&table, &fault, &output});
+    std::unique_ptr<Pipeline> direct16;
+    if (storage16) direct16 = std::make_unique<Pipeline>(context, MakeBdaAnchoredReadTestShader({reads, true, false, false, 1, true, true}, true), std::array<Buffer*, 3>{&table, &fault, &output});
     const auto dword = [](Buffer& buffer, std::size_t offset) {
         std::uint32_t value = 0;
         std::memcpy(&value, buffer.Bytes().data() + offset, sizeof(value));
         return value;
     };
-    const auto loads = [&](std::uint32_t read, std::uint64_t anchor, std::uint32_t low, std::initializer_list<std::uint32_t> values) {
-        const auto outcome = run(*direct, read, anchor, {low});
+    const auto checkLoads = [&](Pipeline& pipeline, std::uint32_t read, std::uint64_t anchor, std::uint32_t low, std::initializer_list<std::uint32_t> values) {
+        const auto outcome = run(pipeline, read, anchor, {low});
         Require(outcome.fault.state == Abi::FaultState::Empty && std::equal(values.begin(), values.end(), outcome.values.begin()), "a read the anchor holds did not load directly at anchor " + Hex(anchor) + " + " + std::to_string(low) + ", read " + std::to_string(read));
+    };
+    const auto loads = [&](std::uint32_t read, std::uint64_t anchor, std::uint32_t low, std::initializer_list<std::uint32_t> values) {
+        checkLoads(*direct, read, anchor, low, values);
     };
     const auto misses = [&](std::uint32_t read, std::uint64_t anchor, std::uint32_t low) {
         const auto outcome = run(*direct, read, anchor, {low});
@@ -461,6 +474,10 @@ static void RunBdaAnchorTests(const Context& context) {
     loads(0, guest + 0x200, 0xd, {0xceu});
     loads(0, guest + 3, 1, {static_cast<std::uint32_t>(second.Bytes()[1])});
     loads(1, guest, 1, {static_cast<std::uint32_t>(first.Bytes()[1]) | static_cast<std::uint32_t>(first.Bytes()[2]) << 8u});
+    if (direct16) {
+        checkLoads(*direct16, 1, guest + 0x100, 0, {static_cast<std::uint32_t>(words.Bytes()[0]) | static_cast<std::uint32_t>(words.Bytes()[1]) << 8u});
+        checkLoads(*direct16, 1, guest + 0x100, 1, {static_cast<std::uint32_t>(words.Bytes()[1]) | static_cast<std::uint32_t>(words.Bytes()[2]) << 8u});
+    }
     loads(2, guest + 0x400, 0x2fc, {dword(large, 0x2fc)});
     loads(2, guest + 0x700, 0x1fc, {dword(overlap, 0x1fc)});
     loads(2, limit - 0x10, 0xc, {dword(top, 0xc)});
@@ -553,7 +570,7 @@ static void RunBdaRangeTailTests(const Context& context, bool store) {
     }
 }
 
-void RunBdaExecutionTests(const Context& context) {
+void RunBdaExecutionTests(const Context& context, bool storage16) {
     namespace Abi = ShaderRecompiler::BdaAbi;
     RunBdaRangeTailTests(context, false);
     Buffer first(context, 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
@@ -568,14 +585,14 @@ void RunBdaExecutionTests(const Context& context) {
     Buffer table(context, sizeof(Abi::Header) + sizeof(ranges), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer fault(context, sizeof(Abi::Fault), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    const auto run = [&](std::uint64_t address, std::uint32_t bits, std::uint32_t expected, Abi::FaultReason reason, std::uint32_t count = 2, std::uint32_t groups = 1, std::int64_t offset = 0) {
+    const auto runOne = [&](bool half, std::uint64_t address, std::uint32_t bits, std::uint32_t expected, Abi::FaultReason reason, std::uint32_t count, std::uint32_t groups, std::int64_t offset) {
         const Abi::Header header{Abi::Version, count, sizeof(Abi::Range), 0};
         std::memcpy(table.Bytes().data(), &header, sizeof(header));
         std::memcpy(table.Bytes().data() + sizeof(header), ranges.data(), sizeof(ranges));
         std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
         const std::uint32_t sentinel = 0xdeadbeef;
         std::memcpy(output.Bytes().data(), &sentinel, sizeof(sentinel));
-        Pipeline pipeline(context, MakeBdaTestShader(address, bits, offset), {&table, &fault, &output});
+        Pipeline pipeline(context, MakeBdaTestShader(address, bits, offset, half), {&table, &fault, &output});
         pipeline.Run(groups);
         Abi::Fault report{};
         std::uint32_t result = 0;
@@ -588,7 +605,12 @@ void RunBdaExecutionTests(const Context& context) {
             Require(result == sentinel, "faulting BDA shader continued to output a substitute value");
         }
     };
+    const auto run = [&](std::uint64_t address, std::uint32_t bits, std::uint32_t expected, Abi::FaultReason reason, std::uint32_t count = 2, std::uint32_t groups = 1, std::int64_t offset = 0) {
+        runOne(false, address, bits, expected, reason, count, groups, offset);
+        if (storage16) runOne(true, address, bits, expected, reason, count, groups, offset);
+    };
     run(guest, 8, 0x11, static_cast<Abi::FaultReason>(0));
+    run(guest, 16, 0x2211, static_cast<Abi::FaultReason>(0));
     run(guest + 1, 16, 0x3322, static_cast<Abi::FaultReason>(0));
     run(guest + 1, 32, 0x55443322, static_cast<Abi::FaultReason>(0));
     run(guest + 5, 8, 0, Abi::FaultReason::Unmapped, 2, 64);
@@ -688,7 +710,7 @@ void RunBdaExecutionTests(const Context& context) {
     sequence({Abi::FaultReason::Unaligned, Abi::FaultReason::Unmapped}, Abi::FaultReason::Unaligned, 1);
     sequence({Abi::FaultReason::Unmapped, Abi::FaultReason::Unaligned}, Abi::FaultReason::Unmapped, 1);
     RunBdaDwordWriteTests(context);
-    RunBdaAnchorTests(context);
+    RunBdaAnchorTests(context, storage16);
 }
 
 static void RunBdaPackedStoreTests(const Context& context) {
@@ -1024,7 +1046,83 @@ static void RunBdaExtendedStoreTests(const Context& context) {
     Require(recorded == std::set<std::uint64_t>{stored.begin >> Abi::WrittenPageShift}, "BDA store past the initial pool: the page map did not identify only the stored page (" + std::to_string(recorded.size()) + " pages)");
 }
 
-void RunBdaStoreExecutionTests(const Context& context) {
+static void RunBdaAlignedHalfwordTests(const Context& context, bool storage16) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    Buffer target(context, 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer table(context, sizeof(Abi::Header) + sizeof(Abi::Range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    constexpr std::uint64_t base = 0x7fff12360000ULL;
+    const std::array<Abi::Range, 1> ranges{{{base, base + 16, target.DeviceAddress(), Abi::Read | Abi::Write, 0}}};
+    const auto expectedBytes = [](std::initializer_list<std::pair<std::size_t, std::uint8_t>> bytes) {
+        std::array<std::uint8_t, 16> result{};
+        result.fill(0xcd);
+        for (const auto& [offset, value] : bytes) result[offset] = value;
+        return result;
+    };
+    const auto check = [&](bool half, bool runtime, bool coherent, std::uint64_t address, std::uint32_t bits, const std::array<std::uint8_t, 16>& expected) {
+        const std::string label = std::string("BDA 16-bit storage path (") + (half ? "16-bit" : "byte") + ", " + (runtime ? "runtime" : "store") + ", " + (coherent ? "coherent" : "relaxed") + "): ";
+        auto annotated = ranges;
+        Require(Abi::AssignWrittenBlocks(annotated.data(), annotated.size()), label + "range did not fit the written-page pool");
+        const Abi::Header header{Abi::Version, 1, sizeof(Abi::Range), 0};
+        std::memcpy(table.Bytes().data(), &header, sizeof(header));
+        std::memcpy(table.Bytes().data() + sizeof(header), annotated.data(), sizeof(annotated));
+        std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+        std::memset(output.Bytes().data(), 0, output.Bytes().size());
+        std::memset(target.Bytes().data(), 0xcd, target.Bytes().size());
+        Pipeline pipeline(context, runtime ? MakeBdaWriteTestShader(address, 0xa1b2c3d4u, bits, coherent, half) : MakeBdaStoreTestShader(address, 0xa1b2c3d4u, bits, coherent, half), {&table, &fault, &output});
+        pipeline.Run(1);
+        Require(std::memcmp(target.Bytes().data(), expected.data(), expected.size()) == 0, label + "stored bytes differ");
+        Abi::Fault report{};
+        std::memcpy(&report, fault.Bytes().data(), sizeof(report));
+        Require(report.state == Abi::FaultState::Empty, label + "a mapped store published a fault");
+        std::vector<std::uint32_t> words(Abi::FaultBufferBytes / sizeof(std::uint32_t));
+        std::memcpy(words.data(), fault.Bytes().data(), words.size() * sizeof(std::uint32_t));
+        std::set<std::uint64_t> pages;
+        Require(Abi::ForEachWrittenPage(words.data(), words.size(), annotated[0], [&](std::uint64_t at, std::size_t bytes) {
+            for (auto page = at >> Abi::WrittenPageShift; page <= (at + bytes - 1u) >> Abi::WrittenPageShift; ++page) pages.insert(page);
+        }, [](std::uint64_t, std::size_t) {}), label + "invalid written-page record");
+        Require(pages == std::set<std::uint64_t>{base >> Abi::WrittenPageShift}, label + "written pages differ");
+        std::uint32_t completed = 0;
+        std::memcpy(&completed, output.Bytes().data(), sizeof(completed));
+        Require(completed == 1, label + "store shader did not finish");
+    };
+    for (const bool half : storage16 ? std::initializer_list<bool>{false, true} : std::initializer_list<bool>{false}) {
+        for (const bool runtime : {false, true}) {
+            for (const bool coherent : {false, true}) {
+                check(half, runtime, coherent, base + 4, 16, expectedBytes({{4, 0xd4}, {5, 0xc3}}));
+                check(half, runtime, coherent, base + 3, 16, expectedBytes({{3, 0xd4}, {4, 0xc3}}));
+                check(half, runtime, coherent, base + 2, 32, expectedBytes({{2, 0xd4}, {3, 0xc3}, {4, 0xb2}, {5, 0xa1}}));
+                check(half, runtime, coherent, base + 1, 32, expectedBytes({{1, 0xd4}, {2, 0xc3}, {3, 0xb2}, {4, 0xa1}}));
+                check(half, runtime, coherent, base + 8, 32, expectedBytes({{8, 0xd4}, {9, 0xc3}, {10, 0xb2}, {11, 0xa1}}));
+            }
+        }
+        const auto checkRead = [&](std::uint64_t address, std::uint32_t expected, std::uint64_t deviceOffset) {
+            auto annotated = ranges;
+            annotated[0].deviceAddress += deviceOffset;
+            Require(Abi::AssignWrittenBlocks(annotated.data(), annotated.size()), "BDA 16-bit read range did not fit the written-page pool");
+            const Abi::Header header{Abi::Version, 1, sizeof(Abi::Range), 0};
+            std::memcpy(table.Bytes().data(), &header, sizeof(header));
+            std::memcpy(table.Bytes().data() + sizeof(header), annotated.data(), sizeof(annotated));
+            std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+            for (std::size_t index = 0; index < target.Bytes().size(); ++index) target.Bytes()[index] = std::byte(static_cast<std::uint8_t>(0xa0u + index));
+            const std::uint32_t sentinel = 0xdeadbeefu;
+            std::memcpy(output.Bytes().data(), &sentinel, sizeof(sentinel));
+            Pipeline pipeline(context, MakeBdaTestShader(address, 16, 0, half), {&table, &fault, &output});
+            pipeline.Run(1);
+            Abi::Fault report{};
+            std::uint32_t result = sentinel;
+            std::memcpy(&report, fault.Bytes().data(), sizeof(report));
+            std::memcpy(&result, output.Bytes().data(), sizeof(result));
+            Require(report.state == Abi::FaultState::Empty && result == expected, std::string("BDA 16-bit storage read path (") + (half ? "16-bit" : "byte") + ") returned " + Hex(result) + " instead of " + Hex(expected));
+        };
+        checkRead(base + 4, 0xa5a4u, 0u);
+        checkRead(base + 3, 0xa4a3u, 0u);
+        checkRead(base + 4, 0xa6a5u, 1u);
+    }
+}
+
+void RunBdaStoreExecutionTests(const Context& context, bool storage16) {
     RunBdaStorePageTests(context);
     RunStorePageGatherTests(context);
     RunBdaRangeTailTests(context, true);
@@ -1039,7 +1137,7 @@ void RunBdaStoreExecutionTests(const Context& context) {
     const Abi::Header header{Abi::Version, 2, sizeof(Abi::Range), 0};
     std::array<Abi::Range, 2> ranges{};
     bool runtime = false;
-    const auto run = [&](const char* name, std::uint64_t address, std::uint32_t bits, bool coherent, const std::array<std::uint8_t, 5>& expected, std::initializer_list<std::uint64_t> writtenAddresses, Abi::FaultReason reason = {}, std::uint64_t faultAddress = 0, std::uint32_t faultBytes = 0) {
+    const auto runOne = [&](bool half, const char* name, std::uint64_t address, std::uint32_t bits, bool coherent, const std::array<std::uint8_t, 5>& expected, std::initializer_list<std::uint64_t> writtenAddresses, Abi::FaultReason reason, std::uint64_t faultAddress, std::uint32_t faultBytes) {
         const std::string label = std::string(runtime ? "BDA runtime write " : "BDA store ") + name + (coherent ? " coherent: " : ": ");
         std::memset(first.Bytes().data(), 0xcd, first.Bytes().size());
         std::memset(second.Bytes().data(), 0xcd, second.Bytes().size());
@@ -1049,7 +1147,7 @@ void RunBdaStoreExecutionTests(const Context& context) {
         std::memcpy(table.Bytes().data() + sizeof(header), annotated.data(), sizeof(annotated));
         std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
         std::memset(output.Bytes().data(), 0, output.Bytes().size());
-        Pipeline pipeline(context, runtime ? MakeBdaWriteTestShader(address, 0xa1b2c3d4u, bits, coherent) : MakeBdaStoreTestShader(address, 0xa1b2c3d4u, bits, coherent), {&table, &fault, &output});
+        Pipeline pipeline(context, runtime ? MakeBdaWriteTestShader(address, 0xa1b2c3d4u, bits, coherent, half) : MakeBdaStoreTestShader(address, 0xa1b2c3d4u, bits, coherent, half), {&table, &fault, &output});
         pipeline.Run(1);
         std::array<std::uint8_t, 5> actual{};
         std::memcpy(actual.data(), first.Bytes().data(), 2);
@@ -1078,10 +1176,15 @@ void RunBdaStoreExecutionTests(const Context& context) {
         std::memcpy(&completed, output.Bytes().data(), sizeof(completed));
         Require(completed == 1, label + "store did not finish its per-byte accesses");
     };
+    const auto run = [&](const char* name, std::uint64_t address, std::uint32_t bits, bool coherent, const std::array<std::uint8_t, 5>& expected, std::initializer_list<std::uint64_t> writtenAddresses, Abi::FaultReason reason = {}, std::uint64_t faultAddress = 0, std::uint32_t faultBytes = 0) {
+        runOne(false, name, address, bits, coherent, expected, writtenAddresses, reason, faultAddress, faultBytes);
+        if (storage16) runOne(true, name, address, bits, coherent, expected, writtenAddresses, reason, faultAddress, faultBytes);
+    };
     for (const auto& [coherent, writes] : std::initializer_list<std::pair<bool, bool>>{{false, false}, {false, true}, {true, false}, {true, true}}) {
         runtime = writes;
         ranges = {{{guest, guest + 2, first.DeviceAddress(), writable, 0}, {guest + 2, guest + 5, second.DeviceAddress(), writable, 0}}};
         run("byte", guest + 1, 8, coherent, {0xcd, 0xd4, 0xcd, 0xcd, 0xcd}, {guest + 1});
+        run("aligned half", guest + 3, 16, coherent, {0xcd, 0xcd, 0xcd, 0xd4, 0xc3}, {guest + 3});
         run("split short", guest + 1, 16, coherent, {0xcd, 0xd4, 0xc3, 0xcd, 0xcd}, {guest + 1, guest + 2});
         run("split unaligned dword", guest, 32, coherent, {0xd4, 0xc3, 0xb2, 0xa1, 0xcd}, {guest, guest + 3});
         ranges[1].permissions = Abi::Read;
@@ -1094,6 +1197,7 @@ void RunBdaStoreExecutionTests(const Context& context) {
         ranges = {{{guest + 3, guest + 5, first.DeviceAddress(), writable, 0}, {guest + 5, guest + 8, second.DeviceAddress(), writable, 0}}};
         run("split aligned dword", guest + 3, 32, coherent, {0xcd, 0xcd, 0xcd, 0xcd, 0xcd}, {}, Abi::FaultReason::Unmapped, guest + 3, 4);
     }
+    RunBdaAlignedHalfwordTests(context, storage16);
     RunBdaPackedStoreTests(context);
     RunBdaExtendedStoreTests(context);
 }
