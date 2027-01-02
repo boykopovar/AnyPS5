@@ -626,6 +626,7 @@ public:
         // Taken under the late rule: `generation` is the oldest group generation of the dwords.
         bool late;
         std::uint64_t generation;
+        bool unlanded = false;
     };
     // Why a lookup refused a late candidate (an entry with stamp <= afterStamp), for the trace.
     // BehindCompletion replaces the other reasons when the refused entry's value reaches memory
@@ -1008,6 +1009,8 @@ private:
         bool submitted = false;
         bool guestWork = false;
         std::atomic<bool> submitStarted{false};
+        std::atomic<std::uint64_t> startedSerial{0};
+        std::atomic<bool> labelsMarked{false};
         // The GpuMutex queue tag of the thread that opened the batch, and when it was submitted
         // (the [syncwait] line reports what a wait's target and the batches ahead of it were).
         std::uint32_t queue = 0xffffffffu;
@@ -1328,9 +1331,12 @@ private:
     // Whether the in-flight batch with that serial has not signaled its fence (false when it is
     // not in flight any more): what makes a wait for it a real GPU wait (ThreadHookWaits).
     bool unsignaled(std::uint64_t serial) const;
+    bool labelUnlanded(const LabelEntry& entry) const;
+    bool markLabels();
 
     Context context;
     VkSemaphore timeline = VK_NULL_HANDLE;
+    std::unique_ptr<Buffer> labelMarker;
     bool fenceless = false;
     mutable std::uint64_t reachedSerial = 0;
     mutable std::atomic<bool> deviceLost{false};

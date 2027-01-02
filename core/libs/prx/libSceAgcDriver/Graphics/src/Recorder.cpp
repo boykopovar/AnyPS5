@@ -3077,6 +3077,20 @@ void Recorder::flushPendingStore() {
     run.bytes.clear();
 }
 
+bool Recorder::markLabels() {
+    if (open->labelsMarked.load(std::memory_order_relaxed)) return false;
+    if (labelMarker == nullptr) {
+        auto marker = std::make_unique<Buffer>(context, sizeof(std::uint64_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        std::memset(marker->Bytes().data(), 0, sizeof(std::uint64_t));
+        labelMarker = std::move(marker);
+    }
+    const std::uint64_t serial = submissions + 1;
+    function(cmdUpdateBuffer, "vkCmdUpdateBuffer")(open->commands, labelMarker->Handle(), 0, sizeof(serial), &serial);
+    recordBarrier(open->commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+    open->labelsMarked.store(true, std::memory_order_release);
+    return true;
+}
+
 bool Recorder::closeStoreRun(bool atSubmit) {
     flushDeferredDispatch();
     auto& run = open->run;
@@ -3106,6 +3120,7 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         } else {
             recordBarrier(commands, LabelLeadingBarrier.srcStage, LabelLeadingBarrier.dstStage, LabelLeadingBarrier.srcAccess, LabelLeadingBarrier.dstAccess);
         }
+        if (markLabels()) ++barriers;
         std::uint64_t storedBytes = 0;
         const auto update = function(cmdUpdateBuffer, "vkCmdUpdateBuffer");
         std::vector<QueuedWrite> writes;
@@ -6318,6 +6333,7 @@ std::optional<Recorder::LabelHit> Recorder::lookupLabel(std::uint64_t address, s
     LabelHit hit{0, 0, 0, false, std::numeric_limits<std::uint64_t>::max()};
     bool queued = false;
     bool candidate = false;
+    bool landable = false;
     const auto tag = GuestMemory::GpuLockThreadTag();
     const auto refuse = [&](LabelRefusal reason, std::uint64_t LateStatistics::*counter, const LabelEntry& entry) {
         if (refusal != nullptr) *refusal = entry.behindCompletion ? LabelRefusal::BehindCompletion : reason;
@@ -6344,12 +6360,15 @@ std::optional<Recorder::LabelHit> Recorder::lookupLabel(std::uint64_t address, s
             // The late rule (see NoteLabel): counted in both modes, so a control run shows the population.
             if (!candidate) ++lateCounts.candidates;
             candidate = true;
-            if (!LateTrustEnabled()) return refuse(LabelRefusal::TrustOff, nullptr, *entry);
-            if (entry->batch == nullptr) return refuse(LabelRefusal::Queued, &LateStatistics::queued, *entry);
-            if (entry->overwritten) return refuse(LabelRefusal::Overwritten, &LateStatistics::overwritten, *entry);
-            if (entry->generation == 0) return refuse(LabelRefusal::Unclosed, &LateStatistics::unclosed, *entry);
+            if (!labelUnlanded(*entry)) {
+                if (!LateTrustEnabled()) return refuse(LabelRefusal::TrustOff, nullptr, *entry);
+                if (entry->batch == nullptr) return refuse(LabelRefusal::Queued, &LateStatistics::queued, *entry);
+                if (entry->overwritten) return refuse(LabelRefusal::Overwritten, &LateStatistics::overwritten, *entry);
+                if (entry->generation == 0) return refuse(LabelRefusal::Unclosed, &LateStatistics::unclosed, *entry);
+                landable = true;
+                hit.generation = std::min(hit.generation, entry->generation);
+            }
             hit.late = true;
-            hit.generation = std::min(hit.generation, entry->generation);
         }
         hit.value |= static_cast<std::uint64_t>(entry->value) << (offset * 8u);
         if (offset == 0) {
@@ -6357,9 +6376,21 @@ std::optional<Recorder::LabelHit> Recorder::lookupLabel(std::uint64_t address, s
             hit.stamp = entry->stamp;
         }
     }
-    if (!hit.late) hit.generation = 0;
+    hit.unlanded = hit.late && !landable;
+    if (!landable) hit.generation = 0;
     if (queued) queuedLabelHits.fetch_add(1, std::memory_order_relaxed);
     return hit;
+}
+
+bool Recorder::labelUnlanded(const LabelEntry& entry) const {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoUnlandedLabels)) return false;
+    if (entry.batch == nullptr || entry.overwritten || entry.behindCompletion) return false;
+    const auto serial = entry.batch->startedSerial.load(std::memory_order_acquire);
+    if (serial == 0) return true;
+    if (entry.batch->labelsMarked.load(std::memory_order_acquire)) return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(labelMarker->Bytes().data())).load(std::memory_order_acquire) < serial;
+    if (timeline == VK_NULL_HANDLE) return false;
+    std::uint64_t reached = 0;
+    return function(getSemaphoreCounterValue, "vkGetSemaphoreCounterValueKHR")(context.device, timeline, &reached) == VK_SUCCESS && reached + 1 < serial;
 }
 
 bool Recorder::unsignaled(std::uint64_t serial) const {
@@ -6639,6 +6670,7 @@ void Recorder::Submit() {
     if (context.queryBatchesNeedFence && batch->fence == VK_NULL_HANDLE && holdsQueries) batch->fence = takeFence();
     if (activeRecorder == this && UnlockedSettleEnabled()) batch->cpuWork = std::make_shared<std::atomic<bool>>(BatchCpuWork(batch->writeBackCompletionCount, batch->completionStoreCount, batch->completionLabelCount, batch->validationCount) || !batch->completionLabelRanges.empty());
     const auto submitStart = std::chrono::steady_clock::now();
+    batch->startedSerial.store(serial, std::memory_order_release);
     batch->submitStarted.store(true, std::memory_order_release);
     faultBatchProgress.NoteAttempted(serial);
     auto submitEnd = std::chrono::steady_clock::time_point{};
