@@ -3428,6 +3428,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
     DccKeys keys = uploadedKeys;
     {
         const auto equalsOriginal = [&] {
+            materializeOriginal();
             // Named for the [hooksync] attribution: the compare goes through the flush hook.
             const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
             if (scoped) return GuestMemory::EqualsCommitted(scopeBegin, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(scopeBegin - descriptor.baseAddress), scopeBytes));
@@ -3831,6 +3832,7 @@ const char* StorageTexture::RefreshObligation(std::uint32_t first, std::uint32_t
     const auto keyCount = static_cast<std::size_t>(guestBytes / 256);
     if (descriptor.dccAddress != 0 && keyCount != 0 && (recorder == nullptr || !recorder->PendingWriteOverlaps(descriptor.dccAddress, keyCount)) && ScannedDccKeys(descriptor.dccAddress, keyCount) != uploadedKeys) return "a DCC key change";
     if (storesMayDiscard.load(std::memory_order_acquire) && discardingUnits.AnyIn(firstLayer, lastLayer - firstLayer)) return "stores to guest pages that cannot keep them";
+    materializeOriginal();
     if (original.size() != guestBytes) return nullptr;
     for (auto unit = firstLayer; unit < lastLayer; ++unit) {
         if (layerPending[unit] || !layerOriginal[unit]) continue;
@@ -3941,6 +3943,7 @@ void StorageTexture::captureGuestBytes(const std::vector<bool>* layers, bool kee
     if (layers != nullptr) selected = *layers;
     const auto runs = unitRuns(selected);
     for (const auto& [begin, end] : runs) GuestMemory::FlushGpuWrites(descriptor.baseAddress + begin, static_cast<std::size_t>(end - begin));
+    materializeOriginal();
     original.resize(static_cast<std::size_t>(guestBytes));
     comparedRanges = {};
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
@@ -3965,6 +3968,8 @@ void StorageTexture::captureGuestBytes(const std::vector<bool>* layers, bool kee
 
 bool StorageTexture::guestBytesStillHeld() const {
     const auto bytes = static_cast<std::size_t>(guestBytes);
+    if (!deferredOriginal && original.size() != bytes) return false;
+    materializeOriginal();
     if (original.size() != bytes || !originalHolds(descriptor.baseAddress, bytes)) return false;
     if (std::any_of(savedTicket.begin(), savedTicket.end(), [](std::uint64_t ticket) { return ticket != 0; })) return false;
     for (const auto& [from, unitGeneration] : keptAtUnwatch) {
@@ -4299,19 +4304,22 @@ void StorageTexture::settleDiscarded(std::span<const std::uint32_t> units) {
 bool StorageTexture::unitChangedOutsideWatch(std::uint32_t unit) const {
     if (released || unit >= trackedLayers) return false;
     if (layerPending[unit] || rebaseTicket[unit] != 0 || savedTicket[unit] != 0) return false;
-    const bool held = layerOriginal[unit] && original.size() == guestBytes;
+    const bool held = layerOriginal[unit] && (original.size() == guestBytes || deferredOriginal != nullptr);
     if (!held && (!baselineHeld() || layerGeneration[unit] == 0)) return false;
     const auto begin = layerBegin(unit);
     const auto bytes = static_cast<std::size_t>(layerBytes(unit));
     if (GuestMemory::Watched(begin, bytes)) return false;
     const auto offset = static_cast<std::size_t>(begin - descriptor.baseAddress);
-    if (held) return !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(offset, bytes));
+    if (held) {
+        materializeOriginal();
+        return !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(offset, bytes));
+    }
     if (baselineDue[unit]) return true;
     return !matchesBaseline(unit, begin, begin + bytes);
 }
 
 bool StorageTexture::ChangedOutsideWatch() const {
-    if (released || (!baselineHeld() && original.size() != guestBytes)) return false;
+    if (released || (!baselineHeld() && original.size() != guestBytes && !deferredOriginal)) return false;
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
         if (unitChangedOutsideWatch(unit)) return true;
     }
@@ -4336,7 +4344,7 @@ StorageTexture::RewatchProof StorageTexture::rewatchProof(std::uint64_t begin, s
         if (layerGeneration[unit] == 0) ungenerated = true;
         else since = std::min(since, layerGeneration[unit]);
     }
-    const bool copy = original.size() == guestBytes && originalHolds(begin, bytes);
+    const bool copy = (original.size() == guestBytes || deferredOriginal != nullptr) && originalHolds(begin, bytes);
     if (ungenerated ? !copy : since == std::numeric_limits<std::uint64_t>::max()) return RewatchProof::None;
     if (!queried && !(ungenerated ? GuestMemory::Rewatched(begin, bytes) : GuestMemory::OnlyRewatchedSince(begin, bytes, since))) return RewatchProof::None;
     struct Exempt {
@@ -4346,6 +4354,7 @@ StorageTexture::RewatchProof StorageTexture::rewatchProof(std::uint64_t begin, s
     Refreshing::Set(this);
     GuestMemory::FlushGpuWrites(begin, bytes);
     if (copy && originalHolds(begin, bytes)) {
+        materializeOriginal();
         if (GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), bytes))) return RewatchProof::Unchanged;
         return ungenerated ? RewatchProof::Changed : RewatchProof::None;
     }
@@ -4396,9 +4405,10 @@ bool StorageTexture::compareUntracked(std::uint64_t address, std::size_t bytes, 
     } exempt{Refreshing::Get()};
     Refreshing::Set(this);
     Require(address >= descriptor.baseAddress && bytes <= guestBytes && address - descriptor.baseAddress <= guestBytes - bytes, "texture comparison exceeds its snapshot");
-    Require(original.size() == guestBytes, "texture comparison has no complete snapshot");
     GuestMemory::FlushGpuWrites(address, bytes);
     if (!originalHolds(address, bytes)) return false;
+    materializeOriginal();
+    Require(original.size() == guestBytes, "texture comparison has no complete snapshot");
     constexpr std::uint64_t blockBytes = 65536;
     const auto end = address + bytes;
     const auto first = address / blockBytes;
@@ -4820,6 +4830,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         cancelStoredSaves();
         forgetBorrowed(0, trackedLayers);
         stampLayers(false);
+        materializeOriginal();
         original.resize(static_cast<std::size_t>(guestBytes));
         GuestMemory::ReadCommitted(descriptor.baseAddress, original);
     }
@@ -6567,6 +6578,7 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
         regions += copies.size();
     }
     if (!saveUnits.empty() || writeBackObserver) {
+        if (!saveUnits.empty()) materializeOriginal();
         if (!saveUnits.empty() && original.size() != guestBytes) original.resize(static_cast<std::size_t>(guestBytes));
         const auto saved = savedBytes->Bytes();
         for (const auto unit : saveUnits) {
@@ -7286,6 +7298,7 @@ void StorageTexture::saveBeforeUnwatch(std::uint64_t address, std::size_t bytes)
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) units[unit] = layerPending[unit] && !layerOriginal[unit] && layerBegin(unit) < address + bytes && address < layerBegin(unit) + layerBytes(unit);
     const auto runs = unitRuns(units);
     if (runs.empty()) return;
+    materializeOriginal();
     original.resize(static_cast<std::size_t>(guestBytes));
     comparedRanges = {};
     for (const auto& [begin, end] : runs) GuestMemory::ReadCommittedUnsynced(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
@@ -7306,6 +7319,7 @@ void StorageTexture::saveBeforeUnwatch(std::uint64_t address, std::size_t bytes)
 }
 
 std::vector<std::uint32_t> StorageTexture::prepareStoredSave(const std::vector<bool>& layers, const std::vector<bool>& skippedLayer) {
+    if (deferredOriginal && deferredOriginal == savedBytes) materializeOriginal();
     std::vector<std::uint32_t> units;
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
         if (layers[unit] && !skippedLayer[unit]) units.push_back(unit);
@@ -7346,8 +7360,37 @@ void StorageTexture::commitStoredSave(const std::vector<std::uint32_t>& units, c
     for (const auto unit : units) savedTicket[unit] = ticket;
 }
 
+void StorageTexture::materializeOriginal() const {
+    if (!deferredOriginal) return;
+    const auto stored = deferredOriginal->Bytes();
+    if (original.size() != guestBytes) original.resize(static_cast<std::size_t>(guestBytes));
+    for (const auto unit : deferredOriginalUnits) {
+        if (!layerOriginal[unit]) continue;
+        const auto offset = static_cast<std::size_t>(layerBegin(unit) - descriptor.baseAddress);
+        std::memcpy(original.data() + offset, stored.data() + offset, static_cast<std::size_t>(layerBytes(unit)));
+    }
+    deferredOriginal.reset();
+    deferredOriginalUnits.clear();
+}
+
 void StorageTexture::applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units, const std::shared_ptr<Buffer>& bytes) {
     if (!bytes) return;
+    if (!deferredOriginal && original.empty()) {
+        std::vector<std::uint32_t> applied;
+        for (const auto unit : units) {
+            if (savedTicket[unit] != ticket) continue;
+            applied.push_back(unit);
+            layerOriginal[unit] = true;
+            savedTicket[unit] = 0;
+        }
+        if (!applied.empty()) {
+            deferredOriginal = bytes;
+            deferredOriginalUnits = std::move(applied);
+            comparedRanges = {};
+        }
+        return;
+    }
+    materializeOriginal();
     const auto stored = bytes->Bytes();
     for (const auto unit : units) {
         if (savedTicket[unit] != ticket) continue;
@@ -7423,8 +7466,10 @@ void StorageTexture::cancelStoredSaves() {
 }
 
 void StorageTexture::releaseUnheldOriginal() {
-    if (original.capacity() == 0 || std::any_of(layerOriginal.begin(), layerOriginal.end(), [](bool held) { return held; })) return;
+    if ((original.capacity() == 0 && !deferredOriginal) || std::any_of(layerOriginal.begin(), layerOriginal.end(), [](bool held) { return held; })) return;
     std::vector<std::byte>().swap(original);
+    deferredOriginal.reset();
+    deferredOriginalUnits.clear();
     comparedRanges = {};
 }
 
@@ -10237,6 +10282,7 @@ bool StorageTexture::unitSettled(std::uint32_t unit) const {
 
 bool StorageTexture::unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const {
     if (!originalHolds(from, static_cast<std::size_t>(to - from))) return baselineHeld() && !baselineDue[unit] && matchesBaseline(unit, from, to);
+    materializeOriginal();
     if (original.size() != guestBytes) return false;
     const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
     return GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(offset, static_cast<std::size_t>(to - from)));
@@ -10890,6 +10936,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         }
         return;
     }
+    materializeOriginal();
     original.resize(static_cast<std::size_t>(guestBytes));
     // The store below compares against the guest bytes, read now when `original` does not hold
     // them (a GPU clear, a dropped or kept unit). Reading them says nothing about the image: a

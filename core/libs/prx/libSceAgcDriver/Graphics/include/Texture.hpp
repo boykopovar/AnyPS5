@@ -643,7 +643,7 @@ public:
     static const char* CopyRefusal(const Context& context, const StorageTexture* destination, const StorageTexture& source, std::uint64_t address);
     VkImage Image() const { return image; }
     const GuestTextureResource& Descriptor() const { return descriptor; }
-    std::size_t GuestCopyCapacity() const { return original.capacity(); }
+    std::size_t GuestCopyCapacity() const { return deferredOriginal ? static_cast<std::size_t>(guestBytes) : original.capacity(); }
     std::uint32_t ImageLayers() const { return geometry.imageLayers; }
     std::uint32_t ImageDepth() const { return geometry.imageDepth; }
     VkFormat ImageFormat() const { return imageFormat; }
@@ -701,7 +701,7 @@ public:
     std::uint64_t SampleZeroBytes() const;
     std::uint64_t HeldBytes() const { return BudgetBytes() + SampleZeroBytes(); }
     std::uint64_t HeldBytesOn(std::uint32_t heap) const;
-    std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
+    std::size_t OriginalSnapshotBytes() const { return deferredOriginal ? static_cast<std::size_t>(guestBytes) : original.capacity(); }
     std::size_t HeldBaselineBytes() const {
         std::size_t bytes = 0;
         for (const auto& digests : baselineDigests) bytes += digests.capacity() * sizeof(std::uint64_t);
@@ -808,13 +808,10 @@ private:
     // Drops the saved guest bytes of the units over [address, address + bytes) (another image's fill
     // or copy supersedes them there); the other units' bytes stay valid.
     void forgetSavedOver(std::uint64_t address, std::size_t bytes);
-    // A write-back stored on the GPU over memory outside the write watch: the stored units' bytes are
-    // copied from its retile scratch into `savedBytes` behind the store and become `original` once
-    // the batch completed (`savedTicket` names that write-back per unit; anything that replaces or
-    // drops a unit's saved bytes first clears it).
     std::vector<std::uint32_t> prepareStoredSave(const std::vector<bool>& layers, const std::vector<bool>& skippedLayer);
     void commitStoredSave(const std::vector<std::uint32_t>& units, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& stored);
     void applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units, const std::shared_ptr<Buffer>& bytes);
+    void materializeOriginal() const;
     void cancelStoredSave(std::uint32_t unit);
     void cancelStoredSaves();
     void releaseUnheldOriginal();
@@ -1032,7 +1029,9 @@ private:
     std::uint64_t guestBytes = 0;
     std::uint64_t sliceLinearBytes = 0;
     SurfaceGeometry geometry;
-    std::vector<std::byte> original;
+    mutable std::vector<std::byte> original;
+    mutable std::shared_ptr<Buffer> deferredOriginal;
+    mutable std::vector<std::uint32_t> deferredOriginalUnits;
     struct ComparedRange {
         std::uint64_t address = 0;
         std::size_t bytes = 0;
