@@ -399,7 +399,7 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         if (::getsockopt(handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<NativeOptionOutput>(&pending), &size)) return HostError();
 #ifdef _WIN32
         if (type == 1) pending = StreamPendingError(handle, pending, receiveShut);
-        if (pending != 0 && pending == state.reportedError) pending = 0;
+        if (pending != 0 && AlreadyReported(pending, state.reportedError)) pending = 0;
         else if (pending != 0) state.reportedError = pending;
 #else
         if (pending == 0) pending = std::exchange(state.keptError, 0);

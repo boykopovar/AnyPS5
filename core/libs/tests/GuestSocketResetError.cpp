@@ -6,6 +6,13 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/libkernel.hpp"
 
+#ifdef _WIN32
+#include "prx/libkernel/Socket/include/SocketError.hpp"
+
+static_assert(GuestSockets::AlreadyReported(WSAECONNRESET, WSAETIMEDOUT) && GuestSockets::AlreadyReported(WSAECONNREFUSED, WSAECONNREFUSED));
+static_assert(!GuestSockets::AlreadyReported(WSAECONNRESET, 0) && !GuestSockets::AlreadyReported(WSAECONNRESET, WSAECONNREFUSED));
+#endif
+
 #define Require(condition) RequireAt((condition), __LINE__)
 
 static bool g_net = false;

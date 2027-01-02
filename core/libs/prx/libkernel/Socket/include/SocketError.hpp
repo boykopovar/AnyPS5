@@ -120,6 +120,10 @@ constexpr int StreamEndError(int hostError) {
     return hostError == WSAETIMEDOUT ? WSAETIMEDOUT : 0;
 }
 
+constexpr bool AlreadyReported(int pending, int reported) {
+    return pending == reported || (StreamEndError(pending) != 0 && StreamEndError(reported) != 0);
+}
+
 inline int StreamPendingError(SOCKET socket, int pending, bool receiveShut) {
     if (pending != 0) {
         const int ended = StreamEndError(pending);
