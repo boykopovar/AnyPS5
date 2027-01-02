@@ -156,7 +156,7 @@ void TestLastModified() {
 void TestCookies() {
     const auto name = "k" + std::to_string(Program());
     server->Serve("login", {RedirectTo("/login", "Set-Cookie: " + name + "=1; Path=/; Expires=Sun, 06 Nov 1994 08:49:37 GMT+01:2147483646\r\nSet-Cookie: other=2; Path=/elsewhere\r\n"
-        "Set-Cookie: old" + name + "=3; Path=/; Expires=Sun, 06 Nov 1994 08:49:37 GMT-01:2147483646\r\n"), PageOf("<title>In</title>")});
+        "Set-Cookie: old" + name + "=3; Path=/; Expires=Sun, 06 Nov 1994 08:49:37 GMT-01:2147483646\r\nSet-Cookie: session" + name + "=4; Path=/\r\n"), PageOf("<title>In</title>")});
     server->TakeRequests();
     NetworkScene scene;
     const auto events = scene.RunURL("login");
@@ -164,10 +164,13 @@ void TestCookies() {
     const auto requests = server->TakeRequests();
     Require(requests.size() == 2 && requests[0].find(name + "=1") == std::string::npos);
     Require(requests[1].find(name + "=1") != std::string::npos && requests[1].find("other") == std::string::npos && requests[1].find("=3") == std::string::npos);
+    Require(requests[1].find("session" + name + "=4") != std::string::npos);
     NetworkScene next;
     next.RunURL("a.html");
     constexpr std::uint32_t firstSdkVersionWithOneNetworkProcess = 0x06000000;
-    Require((server->TakeRequests().front().find(name + "=1") != std::string::npos) == (Program() >= firstSdkVersionWithOneNetworkProcess));
+    const auto cookies = server->TakeRequests().front();
+    Require(cookies.find(name + "=1") != std::string::npos);
+    Require((cookies.find("session" + name + "=4") != std::string::npos) == (Program() >= firstSdkVersionWithOneNetworkProcess));
 }
 
 void TestHeaders() {
