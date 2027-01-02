@@ -704,7 +704,6 @@ private:
         if (precision >= 0) {
             std::size_t maxPrecision = WorkSize - 2;
             double magnitude = value;
-            if (width > 0 && precision <= width) maxPrecision -= static_cast<std::size_t>(width);
             while (maxPrecision && std::isfinite(magnitude) && magnitude >= 10.0) {
                 magnitude /= 10;
                 --maxPrecision;
