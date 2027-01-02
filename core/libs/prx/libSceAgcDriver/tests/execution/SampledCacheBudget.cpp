@@ -3657,6 +3657,49 @@ void clampedSliceGuardTests(Context context) {
     source->Flush();
 }
 
+void clampedSliceProofTests(Context context) {
+    PlaceholderImages placeholders(context);
+    context.placeholderImages = &placeholders;
+    TextureCache textures(context);
+    context.textureCache = &textures;
+    constexpr std::uint32_t side = 1024;
+    constexpr std::uint32_t layers = 256;
+    const auto sliceBytes = static_cast<std::size_t>(DescribeSurface(Resource(0x10000, side)).guestBytes);
+    PartialSurface surface(context, sliceBytes * layers, false);
+    surface.Commit(0, sliceBytes, 0);
+    auto words = Descriptor(surface.Address(), side);
+    words[3] = (words[3] & 0x0fffffffu) | (Type2DArray << 28u);
+    words[4] = layers - 1u;
+    auto slice = DecodeTextureResource(words);
+    Require(UnmappedArrayViewSlice(slice).depthOrLastArray == 0u, "the proof fixture's array view was not read as its first slice");
+    slice.depthOrLastArray = 0;
+    auto program = SampledProgram(surface.Address());
+    program.bindings.front().imageShape = ShaderRecompiler::DescriptorImageShape::Image2DArray;
+    program.bindings.front().guestDescriptor.assign(words.begin(), words.end());
+    const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    const std::array images{CachedStorageSurface(context, slice), StorageTexture::Create(context, *context.detiler, slice, 0)};
+    images[0]->MarkDirty();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto resources = std::make_shared<ShaderResources>(context, shader);
+    Require(resources->Reusable() && resources->SampledTextures().size() == 1u && resources->SampledTextures().front()->SharedStorageSource() == images[0], "the array view does not read the image of its first slice");
+    images[1]->MarkDirty();
+    images[0]->MarkDirty();
+    const auto exits = [&] {
+        const auto before = EpochProofCounts().resourceReuses.Sum();
+        const bool current = resources->Revalidate(shader);
+        return std::pair{current, EpochProofCounts().resourceReuses.Sum() != before};
+    };
+    bool settled = false;
+    for (int round = 0; round < 4 && !settled; ++round) settled = exits().second;
+    Require(settled, "an unchanged array view read as its first slice never took the epoch exit");
+    const auto serial = StorageTexture::PendingSerial();
+    images[1]->MarkDirty();
+    Require(images[0]->AnyLayerPending() && StorageTexture::PendingSerial() == serial, "the first slice's images do not both hold results");
+    Require(!exits().second, "the epoch exit was taken over a newer image of the array view's first slice");
+    resources.reset();
+    StorageTexture::FlushPending(surface.Address(), sliceBytes, nullptr, "test");
+}
+
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
@@ -3856,6 +3899,7 @@ int main(int argc, char** argv) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             clampedSliceViewTests(context);
             clampedSliceGuardTests(context);
+            clampedSliceProofTests(context);
             std::puts("sampled clamped slice view tests passed");
             return 0;
         }

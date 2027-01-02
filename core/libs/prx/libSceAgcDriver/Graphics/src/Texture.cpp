@@ -3612,11 +3612,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
         }
         direct = keys == DccKeys::Uncompressed && (HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr || (descriptor.tileMode != TextureTileMode::kLinear && !importSegments().empty()));
         if (alias != nullptr && direct) {
-            // The alias's pending units that nothing stamped since its generation (a CPU store or a
-            // driver store there wins over its results, as at its own write-back) are taken from
-            // its image: every one of them, since its write-back would have stamped them all. Units
-            // already holding them at the same alias version stay as they are.
-            const bool sameBorrow = borrowedFrom.lock() == alias && borrowedVersion == alias->version && borrowedShift == aliasShift && borrowedUnits.size() == trackedLayers;
+            const bool sameBorrow = borrowedFrom.lock() == alias && borrowedShift == aliasShift && borrowedUnits.size() == trackedLayers;
             std::vector<std::uint8_t> aliasStamped(trackedLayers);
             const bool aliasTracked = aliasStamps(*alias, aliasShift, aliasStamped);
             borrowed.assign(trackedLayers, false);
@@ -3628,7 +3624,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
                     return refresh(firstLayer, lastLayer, false);
                 }
                 if (!aliasTracked || !alias->layerPending[theirs] || aliasStamped[unit] != 0 || alias->layerGeneration[theirs] == 0 || layerPending[unit]) continue;
-                if (sameBorrow && borrowedUnits[unit]) continue;
+                if (sameBorrow && !changed[unit] && borrowedUnits[unit] && borrowedRecorded[unit] == alias->layerRecorded[theirs]) continue;
                 borrowed[unit] = true;
                 anyBorrowed = true;
                 changed[unit] = false;
@@ -3817,6 +3813,43 @@ bool StorageTexture::otherPendingInside(std::uint64_t address, std::size_t bytes
     const auto other = [&](const StorageTexture* texture) { return texture != this && texture->overlaps(address, bytes); };
     const auto owed = [&](const StorageTexture* texture) { return other(texture) && texture->pendingUnitInside(address, bytes); };
     return std::any_of(pending.textures.begin(), pending.textures.end(), owed) || std::any_of(pending.flushing.begin(), pending.flushing.end(), other);
+}
+
+bool StorageTexture::Behind(std::uint64_t address, std::size_t bytes) const {
+    return !GuestMemory::UnchangedSince(address, bytes, GenerationFor(address, bytes)) || OlderThanPending(address, bytes);
+}
+
+bool StorageTexture::OlderThanPending(std::uint64_t address, std::size_t bytes) const {
+    const auto oneUnit = [](const StorageTexture& texture) { return texture.trackedLayers <= 1 || texture.trackedLayerBytes == 0; };
+    const auto base = descriptor.baseAddress;
+    const auto held = [&](std::uint64_t begin, std::uint64_t end) {
+        const auto first = oneUnit(*this) ? 0u : static_cast<std::uint32_t>((begin - base) / trackedLayerBytes);
+        const auto last = oneUnit(*this) ? 0u : static_cast<std::uint32_t>((end - 1 - base) / trackedLayerBytes);
+        auto oldest = std::numeric_limits<std::uint64_t>::max();
+        for (auto unit = first; unit <= last && unit < trackedLayers; ++unit) {
+            const bool borrowed = unit < borrowedUnits.size() && borrowedUnits[unit];
+            oldest = std::min(oldest, std::max(layerRecorded[unit], borrowed ? borrowedRecorded[unit] : 0));
+        }
+        return oldest;
+    };
+    const auto begin = std::max(address, base);
+    const auto end = std::min(address + bytes, base + guestBytes);
+    const auto newer = [&](const StorageTexture* texture) {
+        if (texture == this || !texture->overlaps(address, bytes) || !texture->pendingUnitInside(address, bytes)) return false;
+        if (texture->storesWhole()) return true;
+        for (std::uint32_t unit = 0; unit < texture->trackedLayers; ++unit) {
+            if (!texture->layerPending[unit]) continue;
+            const auto theirs = oneUnit(*texture) ? texture->descriptor.baseAddress : texture->layerBegin(unit);
+            const auto theirEnd = theirs + (oneUnit(*texture) ? texture->guestBytes : texture->layerBytes(unit));
+            if (std::max(begin, theirs) >= std::min(end, theirEnd)) continue;
+            const auto recorded = texture->layerRecorded[unit];
+            if (recorded == 0 || recorded > held(std::max(begin, theirs), std::min(end, theirEnd))) return true;
+        }
+        return false;
+    };
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    return std::any_of(pending.textures.begin(), pending.textures.end(), newer) || std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != this && texture->overlaps(address, bytes); });
 }
 
 const char* StorageTexture::RefreshObligation(std::uint32_t first, std::uint32_t count) const {
@@ -6279,7 +6312,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
         for (std::uint32_t unit = first; unit < first + count; ++unit) {
             if (!borrowedUnits[unit]) continue;
             borrowedUnits[unit] = false;
-            if (source->version != borrowedVersion || unit < borrowedShift || unit - borrowedShift >= source->trackedLayers || !source->layerPending[unit - borrowedShift]) continue;
+            if (unit < borrowedShift || unit - borrowedShift >= source->trackedLayers || !source->layerPending[unit - borrowedShift] || source->layerRecorded[unit - borrowedShift] != borrowedRecorded[unit]) continue;
             source->layerPending[unit - borrowedShift] = false;
             unitsSuperseded.fetch_add(1, std::memory_order_relaxed);
             const auto from = source->layerBegin(unit - borrowedShift);
@@ -6315,7 +6348,8 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     }
     ++version;
     if (const auto format = ResolveTextureFormat(descriptor.format); format == VK_FORMAT_R8_UINT || format == VK_FORMAT_R8_UNORM) eightBitWrites().fetch_add(1, std::memory_order_release);
-    const bool wasLent = std::exchange(lent, false);
+    const bool wasLent = !lentUnits.empty() && lentUnits.AnyIn(first, count);
+    if (wasLent) lentUnits.SetRange(first, count, false);
     if (dirty) {
         if (wasLent || newUnits || resolvedRewritten) BumpPendingSerial();
         return;
@@ -10007,13 +10041,16 @@ std::uint64_t StorageTexture::borrowUnits(StorageTexture& source, const std::vec
     const auto noteBorrowed = [&] {
         if (borrowedFrom.lock() != source.weak_from_this().lock() || borrowedShift != shift || borrowedUnits.size() != trackedLayers) {
             borrowedUnits.assign(trackedLayers, false);
+            borrowedRecorded.assign(trackedLayers, 0);
             borrowedFrom = source.weak_from_this();
             borrowedShift = shift;
         }
-        borrowedVersion = source.version;
-        source.lent = true;
+        if (source.lentUnits.empty()) source.lentUnits.assign(source.trackedLayers, false);
         for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
-            if (units[unit]) borrowedUnits[unit] = true;
+            if (!units[unit]) continue;
+            borrowedUnits[unit] = true;
+            borrowedRecorded[unit] = source.layerRecorded[unit - shift];
+            source.lentUnits[unit - shift] = true;
         }
     };
     if (regions.empty()) {
