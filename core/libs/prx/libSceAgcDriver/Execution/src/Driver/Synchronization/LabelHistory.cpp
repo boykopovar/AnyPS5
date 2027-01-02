@@ -38,6 +38,7 @@ void Driver::noteLabelStore(std::uint64_t address, std::span<const std::byte> by
         history[0].ordered = ordered;
         std::memcpy(&history[0].value, bytes.data() + offset, 4);
     }
+    labelStoreSerial.store(labelStoreSerial.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 }
 
 void Driver::noteLabelPass(std::span<const std::uint32_t> packet, std::uint32_t queue) {
@@ -52,7 +53,9 @@ void Driver::noteLabelPass(std::span<const std::uint32_t> packet, std::uint32_t 
 
 void Driver::retireLabelTakes(std::uint32_t queue, std::uint64_t received) {
     std::lock_guard lock(labelStoresMutex);
-    labelTakes.Retire(queue, received);
+    if (labelTakes.Retire(queue, received)) {
+        labelStoreSerial.store(labelStoreSerial.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    }
 }
 
 void Driver::noteLabelIssue(std::span<const std::uint32_t> packet, std::uint32_t queue) {
@@ -63,14 +66,18 @@ void Driver::noteLabelIssue(std::span<const std::uint32_t> packet, std::uint32_t
         return false;
     };
     const auto take = [&](std::uint64_t address, std::uint64_t bytes) {
-        for (std::uint64_t offset = 0; offset < bytes; offset += 4) labelTakes.Take(queue, address + offset);
+        bool changed = false;
+        for (std::uint64_t offset = 0; offset < bytes; offset += 4) changed = labelTakes.Take(queue, address + offset) || changed;
+        return changed;
     };
     switch ((packet[0] >> 8u) & 0xffu) {
         case 0x37: case 0x49: {
             const auto label = Pm4::DecodeLabelWrite(packet);
             if (!label.has_value() || !KeepsLabelStore(label->address, label->Bytes().size()) || !mayTake(label->address, label->Bytes().size())) return;
             std::lock_guard lock(labelStoresMutex);
-            take(label->address, label->Bytes().size());
+            if (take(label->address, label->Bytes().size())) {
+                labelStoreSerial.store(labelStoreSerial.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+            }
             return;
         }
         case 0x40: case 0x50: case 0x83: break;
@@ -80,7 +87,11 @@ void Driver::noteLabelIssue(std::span<const std::uint32_t> packet, std::uint32_t
     std::erase_if(stores, [&](const Pm4::PacketStore& store) { return store.conditional || !KeepsLabelStore(store.address, static_cast<std::size_t>(store.bytes)) || !mayTake(store.address, store.bytes); });
     if (stores.empty()) return;
     std::lock_guard lock(labelStoresMutex);
-    for (const auto& store : stores) take(store.address, store.bytes);
+    bool changed = false;
+    for (const auto& store : stores) changed = take(store.address, store.bytes) || changed;
+    if (changed) {
+        labelStoreSerial.store(labelStoreSerial.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    }
 }
 
 bool Driver::findWaitProducer(std::uint64_t address, std::size_t bytes, std::uint64_t& token) {

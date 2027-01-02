@@ -598,12 +598,19 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     StallWatch stall(queue);
     std::uint64_t producerToken = 0;
     auto lastProducerScan = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
+    std::uint64_t seenLabelStoreSerial = 0;
     while (!memorySatisfied()) {
-        if (std::uint32_t writer = queue; !requireMemory && storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) {
-            attribution.Exit(StoreWaitExit(writer));
-            if (writer != queue) notePendingWait(packet, received);
-            orderedBy(writer);
-            return;
+        if (!requireMemory) {
+            const auto serial = labelStoreSerial.load(std::memory_order_acquire);
+            if (serial != seenLabelStoreSerial) {
+                seenLabelStoreSerial = serial;
+                if (std::uint32_t writer = queue; storedSince(packet, awaited, awaitedBytes, received, queue, &writer)) {
+                    attribution.Exit(StoreWaitExit(writer));
+                    if (writer != queue) notePendingWait(packet, received);
+                    orderedBy(writer);
+                    return;
+                }
+            }
         }
         ++polls;
         if (spinning) {

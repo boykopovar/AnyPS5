@@ -677,6 +677,7 @@ private:
     DevicePointer device;
 
     AgcDriver::Mutex labelStoresMutex;
+    std::atomic<std::uint64_t> labelStoreSerial{1};
     std::unordered_map<std::uint64_t, std::array<LabelStore, LabelStoreHistory>> labelStores;
     LabelTakes labelTakes;
 

@@ -66,6 +66,27 @@ struct DriverTestAccess {
         std::lock_guard lock(driver.labelStoresMutex);
         return driver.labelTakes.Taken(queue, reinterpret_cast<std::uintptr_t>(address));
     }
+    static std::uint64_t LabelStoreSerial() {
+        return Driver::Get().labelStoreSerial.load(std::memory_order_acquire);
+    }
+    static void NoteLabelStore(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue) {
+        Driver::Get().noteLabelStore(address, bytes, stamp, queue);
+    }
+    static void NoteLabelPass(std::span<const std::uint32_t> packet, std::uint32_t queue) {
+        Driver::Get().noteLabelPass(packet, queue);
+    }
+    static void NoteLabelIssue(std::span<const std::uint32_t> packet, std::uint32_t queue) {
+        Driver::Get().noteLabelIssue(packet, queue);
+    }
+    static void RetireLabelTakes(std::uint32_t queue, std::uint64_t received) {
+        Driver::Get().retireLabelTakes(queue, received);
+    }
+    static std::uint64_t EventSerial() {
+        return Driver::Get().eventSerial.load(std::memory_order_acquire);
+    }
+    static void AdvanceEventSerial() {
+        ++Driver::Get().eventSerial;
+    }
     static bool FindWaitProducer(std::uint64_t address, std::size_t bytes, std::uint64_t& token) {
         return Driver::Get().findWaitProducer(address, bytes, token);
     }
@@ -539,39 +560,68 @@ void testLabelTakesRetire() {
     constexpr std::uint64_t label = 0x1000, other = 0x2000;
     takes->Pass(0x20, label, 10);
     check(takes->MayHavePass(0x20, label) && takes->Taken(0x20, label) == 0, "a passed wait was not kept for the store that takes it");
-    takes->Take(0x20, label);
+    check(takes->Take(0x20, label), "taking a new pass did not report a change");
+    check(!takes->Take(0x20, label), "taking with no pending pass reported a change");
     check(takes->Taken(0x20, label) == 10 && !takes->MayHavePass(0x20, label), "the queue's own store did not turn its pass into a take");
-    takes->Retire(0x20, 9);
+    check(!takes->Retire(0x20, 9), "retiring before a take reported a change");
     check(takes->Taken(0x20, label) == 10, "a take was dropped while a submission of the queue entered before it could still wait");
-    takes->Retire(0x28, 20);
+    check(!takes->Retire(0x28, 20), "retiring another queue reported a change");
     check(takes->Taken(0x20, label) == 10, "another queue's submission retired a take");
-    takes->Retire(0x20, 10);
+    check(takes->Retire(0x20, 10), "retiring a take did not report a change");
     check(takes->Taken(0x20, label) == 0 && takes->Empty(), "a take was kept after every submission of the queue that could wait entered after it");
     takes->Pass(0x20, label, 30);
     takes->Pass(0x20, label, 40);
-    takes->Retire(0x20, 30);
+    check(!takes->Retire(0x20, 30), "retiring only an untaken pass reported a change");
     check(takes->MayHavePass(0x20, label), "an older pass on the dword retired its newer pass");
-    takes->Take(0x20, label);
-    takes->Retire(0x20, 39);
+    check(takes->Take(0x20, label), "taking a newer pass did not report a change");
+    check(!takes->Retire(0x20, 39), "retiring before a newer take reported a change");
     check(takes->Taken(0x20, label) == 40, "a take was retired by a submission entered before it");
     takes->Pass(0x20, label, 44);
-    takes->Take(0x20, label);
+    check(takes->Take(0x20, label), "replacing a take with a newer pass did not report a change");
     takes->Issue(0x20, 42);
     takes->Issue(0x20, 43);
-    takes->Retire(0x20, 45);
+    check(!takes->Retire(0x20, 45), "retiring behind a store that was not noted reported a change");
     check(takes->Taken(0x20, label) == 44, "a take was dropped before the stores its queue had issued earlier were noted");
     takes->Note(0x20, 43, 47);
-    takes->Retire(0x20, 46);
+    check(!takes->Retire(0x20, 46), "retiring before the queue's earlier stores were noted reported a change");
     check(takes->Taken(0x20, label) == 44, "a take was dropped by a submission that entered before its queue's earlier stores were noted");
-    takes->Retire(0x20, 47);
+    check(takes->Retire(0x20, 47), "retiring a take behind the queue's noted stores did not report a change");
     check(takes->Taken(0x20, label) == 0, "a take was kept after a submission that entered behind every earlier store of its queue");
     takes->Pass(0x20, other, 50);
     takes->Pass(0x28, label, 50);
-    takes->Retire(0x20, 50);
+    check(!takes->Retire(0x20, 50), "retiring an untaken pass of a queue without takes reported a change");
     check(takes->Taken(0x20, label) == 0 && !takes->MayHavePass(0x20, other), "a submission of the queue entered after its passes and take did not retire them");
     check(takes->MayHavePass(0x28, label) && !takes->Empty(), "a submission of one queue retired another queue's pass");
-    takes->Retire(0x28, 50);
+    check(!takes->Retire(0x28, 50), "retiring an untaken pass reported a change");
     check(takes->Empty(), "a pass was kept after every submission of its queue entered after it");
+}
+
+void testLabelStoreSerial() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    constexpr std::uint32_t queue = 0x38;
+    alignas(64) static volatile std::uint32_t label = 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(&label);
+    const std::uint32_t value = 7;
+    const auto bytes = std::as_bytes(std::span(&value, 1));
+    const auto before = DriverTestAccess::LabelStoreSerial();
+    DriverTestAccess::NoteLabelStore(address + 1, bytes, 1, 0);
+    check(DriverTestAccess::LabelStoreSerial() == before, "an unkept store changed labelStoreSerial");
+    DriverTestAccess::NoteLabelStore(address, bytes, 1, 0);
+    const auto afterStore = DriverTestAccess::LabelStoreSerial();
+    check(afterStore > before, "a kept store did not advance labelStoreSerial");
+    DriverTestAccess::AdvanceEventSerial();
+    const auto passSerial = DriverTestAccess::EventSerial();
+    const auto waitPacket = waitEqual(&label, 7);
+    DriverTestAccess::NoteLabelPass(waitPacket, queue);
+    check(DriverTestAccess::LabelStoreSerial() == afterStore, "passing a wait changed labelStoreSerial");
+    const auto writePacket = writeData(&label, 0);
+    DriverTestAccess::NoteLabelIssue(writePacket, queue);
+    const auto afterTake = DriverTestAccess::LabelStoreSerial();
+    check(afterTake > afterStore, "taking a pass did not advance labelStoreSerial");
+    DriverTestAccess::RetireLabelTakes(queue, passSerial - 1);
+    check(DriverTestAccess::LabelStoreSerial() == afterTake, "retiring before a take changed labelStoreSerial");
+    DriverTestAccess::RetireLabelTakes(queue, passSerial);
+    check(DriverTestAccess::LabelStoreSerial() > afterTake, "retiring a take did not advance labelStoreSerial");
 }
 
 void testLabelTakeRetiredByLaterSubmission() {
@@ -1577,6 +1627,7 @@ int main(int argc, char** argv) {
         testStoreWithoutSerialKeepsTakes();
         testOwnLabelResetByTheCpu();
         testLabelTakesRetire();
+        testLabelStoreSerial();
         testLabelTakeRetiredByLaterSubmission();
         testWideLabelStoredSinceSubmission();
         testWaitFreeSubmissionAfterEarlierQueue0Work();
