@@ -481,6 +481,30 @@ static int WindowTest() {
 #undef main
 
 #ifdef __linux__
+static int MinimumWindowSizeTest() {
+    OwnedDirectory owned;
+    Require(VideoAvailable(), "the SDL dummy video driver did not start");
+    SDL_Rect usable{};
+    Require(SDL_GetDisplayUsableBounds(0, &usable) == 0, "could not read the usable display bounds");
+    Require(usable.w == 480 && usable.h == 800, "unexpected usable display bounds");
+    {
+        DisplayWindow window;
+        window.Ensure(640, 360);
+        Require(!Fullscreen(window), "windowed mode opened fullscreen");
+        HostWindowSize size;
+        SDL_GetWindowSize(window.Handle(), &size.width, &size.height);
+        Require(size == HostWindowSize{320, 180}, "initial window size was not 320x180");
+        window.ToggleFullscreen();
+        Require(Fullscreen(window), "F11 did not enter fullscreen");
+        window.ToggleFullscreen();
+        Require(!Fullscreen(window), "F11 did not leave fullscreen");
+        SDL_GetWindowSize(window.Handle(), &size.width, &size.height);
+        Require(size == HostWindowSize{320, 180}, "F11 did not restore the 320x180 window");
+    }
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return 0;
+}
+
 static int WaylandWindowTest(bool expectTimeout) {
     const int initialized = SDL_InitSubSystem(SDL_INIT_VIDEO);
     Require(initialized == 0, SDL_GetError());
@@ -560,6 +584,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "window") == 0) return WindowTest();
     if (argc > 1 && std::strcmp(argv[1], "failedcreate") == 0) return FailedCreateTest();
 #ifdef __linux__
+    if (argc > 1 && std::strcmp(argv[1], "minimum-size") == 0) return MinimumWindowSizeTest();
     if (argc > 1 && std::strcmp(argv[1], "server-decoration") == 0) return WaylandWindowTest(false);
     if (argc > 1 && std::strcmp(argv[1], "configure-timeout") == 0) return WaylandWindowTest(true);
     if (argc > 1 && std::strcmp(argv[1], "borderless") == 0) return WaylandBorderlessTest();
