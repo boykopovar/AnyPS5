@@ -13,6 +13,7 @@
 #include "BdaAbi.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include "SpirvBackend/SpirvEmitter.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -1014,6 +1015,18 @@ std::size_t CountOpcode(const std::vector<std::uint32_t>& opcodes, std::uint32_t
     return count;
 }
 
+std::size_t BdaStoreCalls(const std::vector<std::uint32_t>& spirv) {
+    const std::string_view prefix = "write_bda_bytes";
+    std::vector<std::uint32_t> helpers;
+    std::size_t calls = 0u;
+    for (std::size_t index = 5u; index < spirv.size() && (spirv[index] >> 16u) != 0u; index += spirv[index] >> 16u) {
+        const auto opcode = spirv[index] & 0xffffu;
+        if (opcode == spv::OpName && std::string_view(reinterpret_cast<const char*>(&spirv[index + 2u])).starts_with(prefix)) helpers.push_back(spirv[index + 1u]);
+        if (opcode == spv::OpFunctionCall) calls += static_cast<std::size_t>(std::count(helpers.begin(), helpers.end(), spirv[index + 3u]));
+    }
+    return calls;
+}
+
 void TestGfx1013FormsEmit() {
     const auto smem = [](std::uint32_t opcode, std::uint32_t sdst, std::uint32_t sbase) {
         return (0x3Du << 26u) | (opcode << 18u) | (sdst << 6u) | sbase;
@@ -1053,7 +1066,7 @@ void TestGfx1013FormsEmit() {
                 std::abort();
             }
             const auto opcodes = EntryOpcodes(spirv);
-            const auto found = CountOpcode(opcodes, test.opcode);
+            const auto found = CountOpcode(opcodes, test.opcode) + (test.opcode == spv::OpStore ? BdaStoreCalls(spirv) : 0u);
             if (found < test.minimum || (test.maximum != 0u && found > test.maximum)) {
                 std::fprintf(stderr, "%s emits %zu of opcode %u in the entry function\n", test.name, found, test.opcode);
                 std::abort();
