@@ -112,6 +112,35 @@ void CaptureLocks(KeyboardInput& input, KeyboardData* data, bool ime, bool toggl
     Require(Read(data) == 0, "key releases repeated the lock change");
 }
 
+void FocusLocks(KeyboardInput& input, KeyboardData* data, SDL_Keymod resumed, std::uint32_t expected) {
+    const auto saved = SDL_GetModState();
+    OpenDialog();
+    input.UpdateCapture();
+    Require(Read(data) == 1, "capture did not release the keyboard before focus loss");
+    SDL_SetModState(KMOD_CAPS);
+    auto caps = Key(SDL_KEYDOWN, SDL_SCANCODE_CAPSLOCK);
+    caps.key.keysym.mod = SDL_GetModState();
+    input.HandleEvent(caps, Window);
+
+    SDL_Event focus{};
+    focus.type = SDL_WINDOWEVENT;
+    focus.window.windowID = Window;
+    focus.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+    input.HandleEvent(focus, Window);
+    SDL_SetModState(resumed);
+    focus.window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
+    input.HandleEvent(focus, Window);
+    Require(Read(data) == 0, "focus changed the keyboard during capture");
+
+    ModalDialogReset_nid_postfix();
+    input.UpdateCapture();
+    KeyboardData state{};
+    Require(sceKeyboardReadState(KEYBOARD_HANDLE, &state) == KEYBOARD_OK && state.led == expected, "stale lock LEDs after focus returned");
+    Require(Read(data) == (expected ? 1 : 0), "unexpected lock event count after focus returned");
+    Require(state.modifier_key == 0 && state.key_code[0] == 0, "focus replayed captured keys");
+    SDL_SetModState(saved);
+}
+
 void IgnoredHostInput(KeyboardInput& input, KeyboardData* data) {
     ImeSetHostTextSink_nid_no_patch(&IgnoreText);
     input.UpdateCapture();
@@ -142,6 +171,9 @@ int main(int argc, char**) {
         return 0;
     }
     ModalDialogSetPresenter_nid_postfix(true);
+    FocusLocks(input, data, KMOD_NONE, 0);
+    FocusLocks(input, data, KMOD_CAPS, KEYBOARD_LED_CAPS_LOCK);
+    FocusLocks(input, data, static_cast<SDL_Keymod>(KMOD_NUM | KMOD_SCROLL | KMOD_LSHIFT), KEYBOARD_LED_NUM_LOCK | KEYBOARD_LED_SCROLL_LOCK);
     IdleCapture(input, data, false);
     IdleCapture(input, data, true);
     for (bool ime : {false, true}) {
