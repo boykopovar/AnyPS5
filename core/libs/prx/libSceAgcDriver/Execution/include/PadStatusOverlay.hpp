@@ -41,6 +41,7 @@ public:
     bool Observe(Clock::time_point now, const PadStatusSnapshot& snapshot);
     void Request(Clock::time_point now);
     void ShowMouseMode(Clock::time_point now, const char* shortcut, bool enabled);
+    void RefreshMouseModeShortcut(Clock::time_point now, const char* shortcut);
     bool Visible(Clock::time_point now) const;
     bool Wants(Clock::time_point now) const;
     bool Poll(Clock::time_point now, const PadStatusProvider& provider);
@@ -62,5 +63,6 @@ private:
 extern "C" void AgcDriverPadStatusPoll_nid_postfix(const AgcDriver::PadStatusProvider* provider);
 extern "C" void AgcDriverPadStatusShow_nid_postfix();
 extern "C" void AgcDriverPadStatusMouseMode_nid_postfix(const char* shortcut, bool enabled);
+extern "C" void AgcDriverRefreshMouseModeShortcut_nid_postfix(const char* shortcut);
 
 #endif

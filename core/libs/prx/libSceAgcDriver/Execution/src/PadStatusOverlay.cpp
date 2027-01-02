@@ -63,6 +63,16 @@ std::string kindText(const PadSlotStatus& status) {
     return text;
 }
 
+std::string mouseModeShortcut(const char* shortcut) {
+    auto label = OverlayText(shortcut);
+    const auto first = label.find_first_not_of(' ');
+    label = first == std::string::npos ? "" : label.substr(first, label.find_last_not_of(' ') - first + 1);
+    constexpr std::string_view prefix = "TOGGLE: ";
+    constexpr auto limit = PadStatusMetrics::Columns - prefix.size();
+    if (label.size() > limit) label = label.substr(0, limit - 1) + ".";
+    return label.empty() ? "TOGGLE INPUT UNAVAILABLE" : std::string(prefix) + label;
+}
+
 }
 
 PadStatusMode ParsePadStatusMode(const char* value) {
@@ -134,15 +144,13 @@ void PadStatusDisplay::ShowMouseMode(Clock::time_point now, const char* shortcut
         mouseModeLines.clear();
         return;
     }
-    auto label = OverlayText(shortcut);
-    const auto first = label.find_first_not_of(' ');
-    label = first == std::string::npos ? "" : label.substr(first, label.find_last_not_of(' ') - first + 1);
-    constexpr std::string_view prefix = "TOGGLE: ";
-    constexpr auto limit = PadStatusMetrics::Columns - prefix.size();
-    if (label.size() > limit) label = label.substr(0, limit - 1) + ".";
-    mouseModeLines = {enabled ? "MOUSE AS STICK ON" : "MOUSE AS STICK OFF",
-        label.empty() ? "TOGGLE INPUT UNAVAILABLE" : std::string(prefix) + label};
+    mouseModeLines = {enabled ? "MOUSE AS STICK ON" : "MOUSE AS STICK OFF", mouseModeShortcut(shortcut)};
     mouseModeUntil = now + Duration;
+}
+
+void PadStatusDisplay::RefreshMouseModeShortcut(Clock::time_point now, const char* shortcut) {
+    if (shortcut == nullptr || now >= mouseModeUntil || mouseModeLines.empty()) return;
+    mouseModeLines[1] = mouseModeShortcut(shortcut);
 }
 
 bool PadStatusDisplay::Visible(Clock::time_point now) const {
@@ -218,4 +226,9 @@ extern "C" void AgcDriverPadStatusShow_nid_postfix() {
 extern "C" void AgcDriverPadStatusMouseMode_nid_postfix(const char* shortcut, bool enabled) {
     std::lock_guard lock(AgcDriver::displayMutex);
     AgcDriver::display().ShowMouseMode(AgcDriver::PadStatusDisplay::Clock::now(), shortcut, enabled);
+}
+
+extern "C" void AgcDriverRefreshMouseModeShortcut_nid_postfix(const char* shortcut) {
+    std::lock_guard lock(AgcDriver::displayMutex);
+    AgcDriver::display().RefreshMouseModeShortcut(AgcDriver::PadStatusDisplay::Clock::now(), shortcut);
 }
