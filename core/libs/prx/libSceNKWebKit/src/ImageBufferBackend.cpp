@@ -25,6 +25,7 @@
  */
 
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -45,8 +46,7 @@ WebCore::IntSize APS5_VABI _ZN7WebCore18ImageBufferBackend20calculateBackendSize
     WebCore::FloatSize scaledSize{std::ceil(resolutionScale * size.m_width), std::ceil(resolutionScale * size.m_height)};
     if (scaledSize.m_width <= 0.0f || scaledSize.m_height <= 0.0f) return {};
     if (!IsWithinIntRange(scaledSize.m_width) || !IsWithinIntRange(scaledSize.m_height)) return {};
-    WebCore::IntSize backendSize;
-    _ZN7WebCore7IntSizeC1ERKNS_9FloatSizeE(&backendSize, scaledSize);
+    const WebCore::IntSize backendSize{WebCore::ClampToInteger(scaledSize.m_width), WebCore::ClampToInteger(scaledSize.m_height)};
     std::uint64_t bytesPerRow = 4ull * static_cast<unsigned>(backendSize.m_width);
     if (bytesPerRow > std::numeric_limits<unsigned>::max()) return {};
     if (static_cast<unsigned>(backendSize.m_height) * bytesPerRow > std::numeric_limits<unsigned>::max()) return {};

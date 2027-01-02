@@ -185,10 +185,10 @@ TMethod VirtualMethod(const void* object, std::size_t slot, const char* function
 
 class SysLock {
 public:
-    SysLock() { _Locksyslock_nid_postfix(); }
+    SysLock() { _Locksyslock_nid_no_patch(); }
     SysLock(const SysLock&) = delete;
     SysLock& operator=(const SysLock&) = delete;
-    ~SysLock() { _Unlocksyslock_nid_postfix(); }
+    ~SysLock() { _Unlocksyslock_nid_no_patch(); }
 };
 
 std::atomic<GuestLocale::Facet*> g_savedNarrowCodecvt{nullptr};
@@ -255,33 +255,33 @@ const GuestLocale::Facet* DefaultNarrowCodecvt(const GuestLocale::Implementation
     if (GuestLocale::Facet* const saved = SavedNarrowCodecvt(nullptr))
         return saved;
 
-    auto* created = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
+    auto* created = static_cast<GuestLocale::Facet*>(_Znwm_nid_no_patch(sizeof(GuestLocale::Facet)));
     bool classic = false;
     try {
         const auto* implementation = ReadField<const GuestLocale::Implementation*>(locale, 0, function);
         classic = ClassicLocaleName(
             ReadField<const char*>(implementation, offsetof(GuestLocale::Implementation, name), function), function);
     } catch (...) {
-        _ZdlPv_nid_postfix(created);
+        _ZdlPv_nid_no_patch(created);
         throw;
     }
     if (!classic) {
-        _ZdlPv_nid_postfix(created);
+        _ZdlPv_nid_no_patch(created);
         _ZSt15_Xruntime_errorPKc_nid_postfix("bad locale name");
     }
 
     _ZNSt7codecvtIcc9_MbstatetEC2Em_nid_postfix(created, 0);
     VirtualMethod<void (APS5_VABI*)(GuestLocale::Facet*)>(created, offsetof(GuestLocale::FacetVtable, retain), function)(created);
     if (GuestLocale::Facet* const saved = SavedNarrowCodecvt(created)) {
-        _ZdlPv_nid_postfix(created);
+        _ZdlPv_nid_no_patch(created);
         return saved;
     }
-    _ZNSt6locale5facet9_RegisterEv_nid_postfix(created);
+    _ZNSt6locale5facet9_RegisterEv_nid_no_patch(created);
     return created;
 }
 
 void RequireHoldableGlobalLocale(const char* function) {
-    const GuestLocale::Implementation* const global = _ZNSt6locale16_GetgloballocaleEv_nid_postfix();
+    const GuestLocale::Implementation* const global = _ZNSt6locale16_GetgloballocaleEv_nid_no_patch();
     VirtualMethod<void (APS5_VABI*)(GuestLocale::Facet*)>(global, offsetof(GuestLocale::FacetVtable, deleteObject), function);
     VirtualMethod<void (APS5_VABI*)(GuestLocale::Facet*)>(global, offsetof(GuestLocale::FacetVtable, retain), function);
     VirtualMethod<GuestLocale::Facet* (APS5_VABI*)(GuestLocale::Facet*)>(global, offsetof(GuestLocale::FacetVtable, release), function);
@@ -304,19 +304,19 @@ const GuestLocale::Facet* UseNarrowCodecvt(const GuestLocale::Implementation* co
 extern "C" {
 
 void APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE5_LockEv_nid_postfix(void* self) {
-    if (auto* stream = FilebufStream_nid_no_patch(self)) _Lockfilelock_nid_postfix(stream);
+    if (auto* stream = FilebufStream_nid_no_patch(self)) _Lockfilelock_nid_no_patch(stream);
 }
 
 void APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE5_LockEv_nid_postfix(void* self) {
-    if (auto* stream = FilebufStream_nid_no_patch(self)) _Lockfilelock_nid_postfix(stream);
+    if (auto* stream = FilebufStream_nid_no_patch(self)) _Lockfilelock_nid_no_patch(stream);
 }
 
 void APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE7_UnlockEv_nid_postfix(void* self) {
-    if (auto* stream = FilebufStream_nid_no_patch(self)) _Unlockfilelock_nid_postfix(stream);
+    if (auto* stream = FilebufStream_nid_no_patch(self)) _Unlockfilelock_nid_no_patch(stream);
 }
 
 void APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE7_UnlockEv_nid_postfix(void* self) {
-    if (auto* stream = FilebufStream_nid_no_patch(self)) _Unlockfilelock_nid_postfix(stream);
+    if (auto* stream = FilebufStream_nid_no_patch(self)) _Unlockfilelock_nid_no_patch(stream);
 }
 
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(void* self) {
@@ -394,7 +394,7 @@ bool APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE9_EndwriteEv_nid_postfix
             auto* const file = ReadField<FileStream*>(self, offsetof(NarrowFilebuf, file), __func__);
             if (!file)
                 GuestFault_nid_no_patch(__func__);
-            if (fwrite_nid_postfix(first, 1, count, file) != count)
+            if (fwrite_nid_no_patch(first, 1, count, file) != count)
                 return false;
         }
         if (ReadField<unsigned char>(self, offsetof(NarrowFilebuf, wroteSome), __func__) == 0)

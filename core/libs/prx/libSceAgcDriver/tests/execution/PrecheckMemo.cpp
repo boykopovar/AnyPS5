@@ -210,7 +210,7 @@ void testRegisterWrites() {
     queue.shader.insert_or_assign(0x10fu, 0x4321u);
     queue.shader.insert_or_assign(0x083u, 7u);
     queue.userConfig.insert_or_assign(0x24au, 9u);
-    queue.context.insert_or_assign(0x001u, 5u);
+    queue.context.insert_or_assign(0x004u, 5u);
     expectHit(queue, plainDraw(), "writes outside the draw-key registers");
     auto rejected = queue;
     rejected.context.insert_or_assign(0x207u, 0x40000000u);

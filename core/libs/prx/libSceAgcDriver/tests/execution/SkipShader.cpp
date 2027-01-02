@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "VulkanTestDevice.hpp"
 #include <array>
@@ -56,6 +57,7 @@ int main() {
         KeptOutput.fill(Untouched);
         Dispatch(Skipped, SkippedOutput);
         Dispatch(Kept, KeptOutput);
+        Require(AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::DispatchSkipped) == 1u, "the dispatch of the skipped shader was not counted once as a warning");
         for (std::size_t i = 0; i < SkippedOutput.size(); ++i) {
             Require(SkippedOutput[i] == Untouched, "the dispatch of the skipped shader stored dword " + std::to_string(i));
             Require(KeptOutput[i] == Stored, "the dispatch of another shader did not store dword " + std::to_string(i));

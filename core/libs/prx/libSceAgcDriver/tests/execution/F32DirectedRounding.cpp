@@ -147,7 +147,7 @@ std::uint32_t Fma(std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32
 std::uint32_t Expected(std::uint32_t op, std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t rounding, std::uint32_t denorm, bool ieee) {
     constexpr std::uint32_t one = 0x3f800000u;
     constexpr std::uint32_t constant = 0x33800000u;
-    const std::uint32_t inner = rounding == 0u ? denorm : 3u;
+    const std::uint32_t inner = denorm == 1u || denorm == 2u ? 0u : rounding == 0u ? denorm : 3u;
     switch (op) {
     case 0u: return Fma(a, one, b, rounding, denorm, ieee);
     case 1u: return Fma(a, one, b ^ 0x80000000u, rounding, denorm, ieee);
@@ -211,7 +211,8 @@ int main(int argc, char** argv) {
             Input[tid * 4u + 2u] = MeasuredRows[tid].c;
         }
         std::uint64_t compared = 0u;
-        for (const std::uint32_t denorm : {0u, 3u}) {
+        const bool splitDenormals = target.float32DenormPreserve && !target.float32FlushToZero;
+        for (const std::uint32_t denorm : splitDenormals ? std::vector<std::uint32_t>{0u, 1u, 2u, 3u} : std::vector<std::uint32_t>{0u, 3u}) {
             for (const bool ieee : {false, true}) {
                 ShaderRecompiler::RecompileRequest request{
                     {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},

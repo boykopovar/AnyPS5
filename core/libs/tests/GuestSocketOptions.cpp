@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <array>
@@ -7,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -518,6 +521,146 @@ void MulticastMembership() {
     Require(close_nid_postfix(datagram) == 0 && close_nid_postfix(stream) == 0, "close failed");
 }
 
+struct InterfaceSeen {
+    std::uint32_t index = 0;
+    std::uint32_t flags = 0;
+    std::array<std::uint8_t, 4> address{};
+    std::vector<std::array<std::uint8_t, 4>> addresses{};
+};
+
+std::vector<InterfaceSeen> InterfacesSeen() {
+    constexpr std::uint8_t familyInternet = 2;
+    constexpr std::uint8_t familyLink = 18;
+    GuestInterfaceAddress* list = nullptr;
+    Require(getifaddrs_nid_postfix(&list) == 0, "getifaddrs failed");
+    std::vector<InterfaceSeen> interfaces;
+    std::vector<std::string> names;
+    for (auto* item = list; item; item = item->next) {
+        const auto* bytes = static_cast<const std::uint8_t*>(item->address);
+        if (bytes[1] == familyLink) {
+            std::uint16_t index;
+            std::memcpy(&index, bytes + 2, sizeof(index));
+            interfaces.push_back({index, item->flags, {}, {}});
+            names.emplace_back(item->name);
+        } else if (bytes[1] == familyInternet && !names.empty() && names.back() == item->name) {
+            std::array<std::uint8_t, 4> address;
+            std::memcpy(address.data(), bytes + 4, address.size());
+            if (interfaces.back().addresses.empty()) interfaces.back().address = address;
+            interfaces.back().addresses.push_back(address);
+        }
+    }
+    freeifaddrs_nid_postfix(list);
+    return interfaces;
+}
+
+std::array<std::uint8_t, 12> RequestWithIndex(std::uint32_t index) {
+    std::array<std::uint8_t, 12> request{224, 0, 0, 251, 192, 0, 2, 1};
+    std::memcpy(request.data() + 8, &index, sizeof(index));
+    return request;
+}
+
+void MulticastInterfaceByIndex() {
+    constexpr int IpMulticastInterface = 9;
+    constexpr int ErrorNotSupported = 45;
+    constexpr int ErrorAddressNotAvailable = 49;
+    constexpr std::uint32_t flagUp = 0x1;
+    constexpr std::uint32_t flagLoopback = 0x8;
+    constexpr std::uint32_t flagMulticast = 0x8000;
+    const int datagram = socket_nid_postfix(2, Datagram, 0);
+    const int stream = socket_nid_postfix(2, Stream, 0);
+    Require(datagram >= 0 && stream >= 0, "socket failed");
+    const auto interfaces = InterfacesSeen();
+    std::uint32_t highest = 0;
+    std::uint32_t loopback = 0;
+    for (const auto& entry : interfaces) highest = std::max(highest, entry.index);
+    const auto owners = [&interfaces](const std::array<std::uint8_t, 4>& address) {
+        return std::count_if(interfaces.begin(), interfaces.end(), [&address](const InterfaceSeen& entry) {
+            return std::find(entry.addresses.begin(), entry.addresses.end(), address) != entry.addresses.end();
+        });
+    };
+    const auto readsBack = [datagram](const InterfaceSeen& expected) {
+        std::array<std::uint8_t, 12> request;
+        request.fill(0xaa);
+        std::uint32_t size = request.size();
+        std::array<std::uint8_t, 12> wanted{};
+        std::copy(expected.address.begin(), expected.address.end(), wanted.begin() + 4);
+        std::memcpy(wanted.data() + 8, &expected.index, sizeof(expected.index));
+        if (getsockopt_nid_postfix(datagram, 0, IpMulticastInterface, request.data(), &size) != 0 || size != 12 || request != wanted) return false;
+        std::array<std::uint8_t, 4> address{0xaa, 0xaa, 0xaa, 0xaa};
+        size = address.size();
+        return getsockopt_nid_postfix(datagram, 0, IpMulticastInterface, address.data(), &size) == 0 && size == 4 && address == expected.address;
+    };
+    for (const auto& entry : interfaces) {
+        const auto request = RequestWithIndex(entry.index);
+        if ((entry.flags & (flagMulticast | flagLoopback)) == 0) {
+            Require(SetFails(datagram, 0, IpMulticastInterface, request.data(), request.size(), ErrorNotSupported), "an interface without multicast must fail with EOPNOTSUPP (45)");
+            continue;
+        }
+        if ((entry.flags & flagUp) == 0 || entry.address == std::array<std::uint8_t, 4>{}) continue;
+        const std::array<std::uint8_t, 12> none{};
+        Require(setsockopt_nid_postfix(datagram, 0, IpMulticastInterface, request.data(), request.size()) == 0, "selecting an interface by its index failed");
+        Require(readsBack(entry), "an interface selected by index reads back as its index and first address, as inp_getmoptions returns");
+        Require(setsockopt_nid_postfix(datagram, 0, IpMulticastInterface, none.data(), none.size()) == 0 && readsBack({}), "index 0 clears a selected interface");
+        if (owners(entry.address) == 1) {
+            Require(setsockopt_nid_postfix(datagram, 0, IpMulticastInterface, entry.address.data(), entry.address.size()) == 0, "selecting an interface by its address failed");
+            Require(readsBack(entry), "an interface selected by address reads back as its index and first address");
+        }
+        if ((entry.flags & flagLoopback) != 0) loopback = entry.index;
+    }
+    Require(loopback != 0, "the host has no loopback interface that is up");
+    const auto selected = std::find_if(interfaces.begin(), interfaces.end(), [loopback](const InterfaceSeen& entry) { return entry.index == loopback; });
+    const auto request = RequestWithIndex(loopback);
+    Require(setsockopt_nid_postfix(datagram, 0, IpMulticastInterface, request.data(), request.size()) == 0, "selecting the loopback interface by its index failed");
+    const auto beyond = RequestWithIndex(highest + 1);
+    Require(SetFails(datagram, 0, IpMulticastInterface, beyond.data(), beyond.size(), ErrorInvalid), "an index above every interface must fail with EINVAL (22)");
+    for (std::uint32_t index = 1; index < highest; ++index) {
+        if (std::any_of(interfaces.begin(), interfaces.end(), [index](const InterfaceSeen& entry) { return entry.index == index; })) continue;
+        const auto unused = RequestWithIndex(index);
+        Require(SetFails(datagram, 0, IpMulticastInterface, unused.data(), unused.size(), ErrorAddressNotAvailable), "an unused index below the highest must fail with EADDRNOTAVAIL (49)");
+        break;
+    }
+    std::array<std::uint8_t, 4> foreign{192, 0, 2, 1};
+    while (owners(foreign) != 0 && foreign[3] < 254) ++foreign[3];
+    Require(owners(foreign) == 0, "every address of 192.0.2.0/24 belongs to a host interface");
+    Require(SetFails(datagram, 0, IpMulticastInterface, foreign.data(), foreign.size(), ErrorAddressNotAvailable), "an address of no interface must fail with EADDRNOTAVAIL (49)");
+    Require(readsBack(*selected), "a rejected request leaves the selected interface unchanged");
+    Require(SetFails(stream, 0, IpMulticastInterface, request.data(), request.size(), ErrorNotSupported), "a stream socket must fail IP_MULTICAST_IF with EOPNOTSUPP (45)");
+    Require(close_nid_postfix(datagram) == 0 && close_nid_postfix(stream) == 0, "close failed");
+}
+
+void MulticastLeavesThroughTheSelectedIndex() {
+    constexpr int IpMulticastInterface = 9;
+    constexpr int IpAddMembership = 12;
+    constexpr std::uint32_t flagLoopback = 0x8;
+    const auto interfaces = InterfacesSeen();
+    const auto loopback = std::find_if(interfaces.begin(), interfaces.end(), [](const InterfaceSeen& entry) { return (entry.flags & flagLoopback) != 0; });
+    Require(loopback != interfaces.end(), "the host has no loopback interface");
+    const int receiver = socket_nid_postfix(2, Datagram, 0);
+    const int sender = socket_nid_postfix(2, Datagram, 0);
+    Require(receiver >= 0 && sender >= 0, "socket failed");
+    const std::array<std::uint8_t, 16> any{16, 2};
+    Require(bind_nid_postfix(receiver, any.data(), any.size()) == 0, "bind failed");
+    std::array<std::uint8_t, 16> bound{};
+    std::uint32_t size = bound.size();
+    Require(getsockname_nid_postfix(receiver, bound.data(), &size) == 0, "getsockname failed");
+    const std::array<std::uint8_t, 8> membership{239, 255, 77, 9, 127, 0, 0, 1};
+    Require(setsockopt_nid_postfix(receiver, 0, IpAddMembership, membership.data(), membership.size()) == 0, "joining through 127.0.0.1 failed");
+    const auto request = RequestWithIndex(loopback->index);
+    Require(setsockopt_nid_postfix(sender, 0, IpMulticastInterface, request.data(), request.size()) == 0, "selecting the loopback interface by its index failed");
+    const std::array<std::uint8_t, 16> destination{16, 2, bound[2], bound[3], 239, 255, 77, 9};
+    const std::array<std::uint8_t, 4> sent{0x41, 0x50, 0x53, 0x35};
+    Require(sendto_nid_postfix(sender, sent.data(), sent.size(), 0, destination.data(), destination.size()) == static_cast<std::int64_t>(sent.size()), "sendto the group failed");
+    const std::array<std::int64_t, 2> timeout{5, 0};
+    Require(setsockopt_nid_postfix(receiver, SolSocket, 0x1006, timeout.data(), sizeof(timeout)) == 0, "SO_RCVTIMEO failed");
+    std::array<std::uint8_t, 4> received{};
+    std::array<std::uint8_t, 16> source{};
+    size = source.size();
+    Require(recvfrom_nid_postfix(receiver, received.data(), received.size(), 0, source.data(), &size) == static_cast<std::int64_t>(sent.size()) && received == sent,
+        "a datagram sent through the loopback index must reach a group joined there");
+    Require(source[4] == 127, "the datagram must leave from the loopback address");
+    Require(close_nid_postfix(receiver) == 0 && close_nid_postfix(sender) == 0, "close failed");
+}
+
 bool MulticastOnTheHost() {
     constexpr int IpMulticastInterface = 9;
     constexpr int IpAddMembership = 12;
@@ -551,6 +694,7 @@ bool MulticastOnTheHost() {
     size = address.size();
     Require(getsockopt_nid_postfix(datagram, 0, IpMulticastInterface, address.data(), &size) == 0 && address == std::array<std::uint8_t, 4>{}, "the default interface reads back as INADDR_ANY");
     Require(close_nid_postfix(datagram) == 0, "close failed");
+    MulticastLeavesThroughTheSelectedIndex();
     return true;
 }
 
@@ -810,6 +954,8 @@ void TimestampOptionBounds() {
 }
 
 int main(int argc, char** argv) {
+    std::array<void*, 10> api{};
+    ApplicationHeapRegister_nid_no_patch(api.data());
     if (argc > 1 && std::strcmp(argv[1], "multicast") == 0) {
         return MulticastOnTheHost() ? 0 : 77;
     }
@@ -832,6 +978,7 @@ int main(int argc, char** argv) {
     TimestampOptionBounds();
     IpLevelFollowsThePs5();
     MulticastMembership();
+    MulticastInterfaceByIndex();
     UnknownRequestsFail();
     UnknownLevelsFollowFreeBsd();
     return 0;

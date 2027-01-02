@@ -107,7 +107,7 @@ void CheckSplitPrograms() {
     const auto programs = BuildSplitTableCallPrograms(program, calls[0], callees, *split, 4u);
     const std::array<std::uint32_t, 16> userData{};
     CheckSplitModule(RecompileSplit(programs.entry, userData, 0x710000u), "entry");
-    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(programs.callees[callee], userData, 0x720000u + callee * 0x1000u), "callee " + std::to_string(callee));
+    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(*programs.callees[callee], userData, 0x720000u + callee * 0x1000u), "callee " + std::to_string(callee));
     CheckSplitModule(RecompileSplit(programs.resume, userData, 0x730000u), "resume");
 }
 
@@ -159,7 +159,7 @@ void CheckLazyContinuationMatches() {
     for (std::size_t index = 0; index < callees.size(); ++index) {
         const auto name = "callee " + std::to_string(index);
         const auto lazy = BuildTableCallContinuationCallee(assigned, callees[index]);
-        CheckSamePart(lazy, eager.callees[index], name);
+        CheckSamePart(lazy, *eager.callees[index], name);
         if (index < 5u) CheckSplitModule(RecompileSplit(lazy, userData, 0x720000u + index * 0x1000u), name);
     }
     CheckSplitModule(RecompileSplit(assigned.entry, userData, 0x710000u), "continued entry");
@@ -234,6 +234,12 @@ void CheckMergedTableCalls() {
     Check(MergeTableCalls(program, calls, sccCallees, false, refusal).has_value(), "a callee reading SCC on entry blocks the merge although each loop writes SCC before its call: " + refusal);
     Check(!MergeTableCalls(openProgram, openCalls, sccCallees, false, refusal).has_value() && refusal.find("a callee reads SCC on entry") != std::string::npos, "a callee reading SCC on entry merged although SCC reaches a call unwritten: " + refusal);
     Check(MergeTableCalls(openProgram, openCalls, callees, false, refusal).has_value(), "callees that write SCC before reading it do not merge: " + refusal);
+    const auto sameMerge = [](const std::optional<MergedTableCalls>& left, const std::optional<MergedTableCalls>& right) { return left && right && left->code == right->code; };
+    Check(sameMerge(MergeTableCalls(openProgram, openCalls, callees, false, refusal), MergeTableCalls(openProgram, openCalls, callees, false, refusal)), "merging the same table calls again gives another program");
+    const auto both = MergeTableCalls(program, calls, callees, false, refusal);
+    Check(MergeTableCalls(program, calls, std::span(callees).first(1), false, refusal).has_value(), "the first callee alone does not merge: " + refusal);
+    Check(sameMerge(both, MergeTableCalls(program, calls, callees, false, refusal)), "callees that leave the table and come back give another program");
+    for (int again = 0; again < 2; ++again) Check(!MergeTableCalls(openProgram, openCalls, sccCallees, false, refusal).has_value() && refusal.find("a callee reads SCC on entry") != std::string::npos, "a callee read again at the same address kept the registers of its former code: " + refusal);
     auto far = loop;
     far.insert(far.end(), 0x8000u, 0xbf800000u);
     far.insert(far.end(), loop.begin(), loop.end());
@@ -271,7 +277,7 @@ void CheckMergedTableCalls() {
     Check(programs.continuation, "the merged calls built no continuation");
     const std::array<std::uint32_t, 16> userData{};
     CheckSplitModule(RecompileSplit(programs.entry, userData, 0x740000u), "merged entry");
-    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(programs.callees[callee], userData, 0x750000u + callee * 0x1000u), "merged callee " + std::to_string(callee));
+    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(*programs.callees[callee], userData, 0x750000u + callee * 0x1000u), "merged callee " + std::to_string(callee));
     CheckSplitModule(RecompileSplit(programs.resume, userData, 0x770000u), "merged resume");
 }
 }

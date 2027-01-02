@@ -1,6 +1,7 @@
 #include "prx/libSceAgc/Misc/include/PacketInfo.hpp"
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include "SceTypes.hpp"
@@ -56,7 +57,10 @@ int APS5_VABI sceAgcGetDataPacketPayloadRange(SceAgcMemoryRange* range, uint32_t
         result.base = cmd + 1;
         result.size = count_bytes + sizeof(uint32_t);
     }
-    Agc::Command::Require(GuestCopyOut_nid_no_patch(range, &result, sizeof(result)), __func__, "destination pointer is not writable");
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(range, &result, sizeof(result));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

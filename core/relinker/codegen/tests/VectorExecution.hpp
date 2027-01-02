@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 
 #if LOWERING_EXECUTION_AVAILABLE
@@ -32,7 +33,8 @@ enum class GeneralRegisters { MachineAddress, FromMachine };
 
 class Runner {
 public:
-    explicit Runner(const Bytes& body, GeneralRegisters registers = GeneralRegisters::MachineAddress) {
+    explicit Runner(const Bytes& body, GeneralRegisters registers) : Runner(body, {}, {}, registers) {}
+    explicit Runner(const Bytes& body, std::span<const Codegen::StubRelocation> relocations = {}, std::span<const std::uint8_t> shared = {}, GeneralRegisters registers = GeneralRegisters::MachineAddress) {
         Bytes code{0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x64, 0x24, 0xF8, 0x0F, 0xAE, 0x1C, 0x24};
         code.insert(code.end(), {0x48, 0x8B, 0x4F, 0x08, 0x48, 0x8B, 0x3F, 0x48, 0x89, 0xE2, 0x48, 0x89, 0xCC, 0x52, 0x57});
         code.insert(code.end(), {0x48, 0x8D, 0x87});
@@ -57,6 +59,7 @@ public:
                 if (reg != 4 && reg != 7) gpr(code, 0x8B, reg);
             gpr(code, 0x8B, 7);
         }
+        const auto bodyStart = code.size();
         code.insert(code.end(), body.begin(), body.end());
         code.insert(code.end(), {0x48, 0x87, 0x3C, 0x24, 0x0F, 0xAE, 0x9F});
         append32(code, kMxcsr);
@@ -80,16 +83,20 @@ public:
         code.insert(code.end(), {0x58, 0x5C, 0x0F, 0xAE, 0x14, 0x24, 0x48, 0x8D, 0x64, 0x24, 0x08});
         code.insert(code.end(), {0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC5, 0xF8, 0x77, 0xC3});
         entry = LoweringExecution::AppendHostEntry(code);
-        if (code.size() > kPage) throw std::runtime_error("Vector execution code is too large");
-        page = LoweringExecution::AllocatePages(kPage);
+        while (code.size() % 16 != 0) code.push_back(0xCC);
+        const auto sharedStart = code.size();
+        code.insert(code.end(), shared.begin(), shared.end());
+        Codegen::ApplyStubRelocations(std::span<std::uint8_t>(code.data() + bodyStart, body.size()), relocations, bodyStart, bodyStart, 0, shared.empty() ? std::nullopt : std::optional<std::uint64_t>(sharedStart));
+        size = (code.size() + kPage - 1) / kPage * kPage;
+        page = LoweringExecution::AllocatePages(size);
         if (!page) throw std::runtime_error("Cannot allocate the vector execution page");
         std::memcpy(page, code.data(), code.size());
-        if (!LoweringExecution::ProtectPages(page, kPage, true, false)) {
-            LoweringExecution::FreePages(page, kPage);
+        if (!LoweringExecution::ProtectPages(page, size, true, false)) {
+            LoweringExecution::FreePages(page, size);
             throw std::runtime_error("Cannot make the vector execution page executable");
         }
     }
-    ~Runner() { LoweringExecution::FreePages(page, kPage); }
+    ~Runner() { LoweringExecution::FreePages(page, size); }
     Runner(const Runner&) = delete;
     Runner& operator=(const Runner&) = delete;
     void Run(Machine& machine) const {
@@ -107,6 +114,7 @@ private:
     static constexpr std::int32_t kFlags = 800;
     static constexpr std::int32_t kMxcsr = 808;
     std::uint8_t* page = nullptr;
+    std::size_t size = 0;
     std::size_t entry = 0;
     static void append32(Bytes& bytes, std::int32_t value) {
         for (unsigned shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(value) >> shift));

@@ -119,11 +119,7 @@ int APS5_VABI LibcInternalExtCxaThreadAtexit_nid_postfix(void (APS5_VABI *destru
     return __cxa_thread_atexit_impl_nid_postfix(destructor, object, module_id);
 }
 
-const std::error_category* APS5_VABI IostreamCategory_nid_no_patch() { return &std::iostream_category(); }
-
-const std::error_category* APS5_VABI _ZSt17iostream_categoryv_nid_postfix() { return IostreamCategory_nid_no_patch(); }
-
-int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix(
+int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_no_patch(
     int* flag, int (APS5_VABI *callback)(void*, void*, void**), void* arg
 ) {
     if (flag == nullptr) return 1;
@@ -179,6 +175,10 @@ int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix(
     running.erase(flag);
     changed.notify_all();
     return initialized ? 1 : 0;
+}
+
+int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix(int* flag, int (APS5_VABI *callback)(void*, void*, void**), void* arg) {
+    return _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_no_patch(flag, callback, arg);
 }
 
 void APS5_VABI _ZNSt3__111__call_onceERVmPvPFvS2_E_nid_postfix(

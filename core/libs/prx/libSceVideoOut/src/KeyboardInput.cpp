@@ -6,6 +6,17 @@
 
 #include "SDL_keyboard.h"
 
+void KeyboardInput::UpdateCapture() {
+    if (!focused || HostInputIgnored()) return;
+    const bool captured = ModalDialogCapturesInput_nid_postfix() || ImeCapturesHostText_nid_postfix();
+    if (captured && !suspended) {
+        KeyboardInputEvent input{};
+        input.resetKeys = true;
+        KeyboardPublishInput_nid_postfix(input);
+    }
+    suspended = captured;
+}
+
 void KeyboardInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
     if (event.type != SDL_WINDOWEVENT && HostInputIgnored()) return;
     KeyboardInputEvent input{};
@@ -13,14 +24,8 @@ void KeyboardInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
         case SDL_KEYDOWN:
         case SDL_KEYUP:
             if (event.key.windowID != windowId || !focused) return;
-            if (ModalDialogCapturesInput_nid_postfix() || ImeCapturesHostText_nid_postfix()) {
-                if (suspended) return;
-                suspended = true;
-                input.resetKeys = true;
-                break;
-            }
-            suspended = false;
-            if (event.key.repeat != 0) return;
+            UpdateCapture();
+            if (suspended || event.key.repeat != 0) return;
             if (event.key.keysym.scancode <= SDL_SCANCODE_UNKNOWN || event.key.keysym.scancode > SDL_SCANCODE_RGUI) return;
             input.keyCode = static_cast<std::uint16_t>(event.key.keysym.scancode);
             input.pressed = event.type == SDL_KEYDOWN;
@@ -32,6 +37,7 @@ void KeyboardInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
             if (event.window.windowID != windowId) return;
             if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                 focused = false;
+                if (suspended) return;
                 input.resetKeys = true;
             } else if (event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                 focused = true;

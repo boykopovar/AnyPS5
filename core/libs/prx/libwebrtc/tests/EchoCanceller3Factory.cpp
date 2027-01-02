@@ -1,7 +1,21 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -55,6 +69,67 @@ void RequireThrows(TAction action, const char* text = "", std::source_location l
     Require(false, location);
 }
 
+template<typename TAction>
+void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        Require(std::strstr(error.what(), function) != nullptr && std::strstr(error.what(), "faults on") != nullptr, location);
+        return;
+    }
+    Require(false, location);
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    void WriteReadOnly(std::size_t offset, const void* data, std::size_t size) const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(ReadOnly(), pageSize, PAGE_READWRITE, &oldProtect) != 0);
+        std::memcpy(ReadOnly() + offset, data, size);
+        Require(VirtualProtect(ReadOnly(), pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(ReadOnly(), pageSize, PROT_READ | PROT_WRITE) == 0);
+        std::memcpy(ReadOnly() + offset, data, size);
+        Require(mprotect(ReadOnly(), pageSize, PROT_READ) == 0);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base + pageSize; }
+};
+
 const void* Entry(const WebRtcEchoCanceller3Factory* factory, std::size_t slot) {
     return static_cast<const void* const*>(factory->vtable)[slot];
 }
@@ -88,6 +163,18 @@ void TestConstructor() {
     Require(second.vtable == factory.vtable);
     CallDestructor<0>(&factory);
     Require(std::memcmp(factory.config.bytes, config.bytes, sizeof(config.bytes)) == 0);
+    Require(allocations.empty());
+
+    GuardedPages pages;
+    WebRtcEchoCanceller3Factory untouched;
+    std::memset(&untouched, 0xCC, sizeof(untouched));
+    pages.WriteReadOnly(0, &untouched, sizeof(untouched));
+    auto* const readOnly = reinterpret_cast<WebRtcEchoCanceller3Factory*>(pages.ReadOnly());
+    unsigned char pageBefore[sizeof(untouched)];
+    std::memcpy(pageBefore, readOnly, sizeof(untouched));
+    errno = 71;
+    RequireFault([&] { _ZN6webrtc21EchoCanceller3FactoryC1ERKNS_20EchoCanceller3ConfigE_nid_postfix(readOnly, &config); }, "EchoCanceller3Factory constructor requires a writable factory");
+    Require(errno == 71 && std::memcmp(readOnly, pageBefore, sizeof(pageBefore)) == 0);
     Require(allocations.empty());
 }
 

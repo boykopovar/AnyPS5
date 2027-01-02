@@ -11,9 +11,12 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
+#include <spirv/unified1/spirv.hpp>
 
 namespace {
 
@@ -430,7 +433,7 @@ void CheckDerivativeUnsnapped(AgcDriver::VulkanDevice& device) {
             ", expected a texel of levels 0 to " + std::to_string(MipLevels - 1u));
 }
 
-void DrawImplicit(AgcDriver::VulkanDevice& device, float firstScale, float secondScale, std::uint32_t samplerMinLod = 0u) {
+std::vector<std::uint32_t> DrawImplicit(AgcDriver::VulkanDevice& device, float firstScale, float secondScale, std::uint32_t samplerMinLod = 0u, std::optional<std::array<std::uint32_t, 4>> guestSampler = std::nullopt) {
     const auto& target = device.Target();
     ImplicitPixels.fill(std::byte{0});
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -458,7 +461,7 @@ void DrawImplicit(AgcDriver::VulkanDevice& device, float firstScale, float secon
     pixel.targetExportMapping.fill(0xe4u);
     std::vector<std::uint32_t> pixelUserData(18, 0u);
     const auto texture = MipTextureDescriptor();
-    auto sampler = SamplerDescriptor(false, false, false, 1u);
+    auto sampler = guestSampler.value_or(SamplerDescriptor(false, false, false, 1u));
     sampler[1] |= samplerMinLod;
     std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), pixelUserData.begin() + 12);
@@ -495,6 +498,31 @@ void DrawImplicit(AgcDriver::VulkanDevice& device, float firstScale, float secon
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(ImplicitTriangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
     device.WaitIdle();
+    return pixelResult.spirv.Copy();
+}
+
+void CheckGradientsScaleWithCoordinates(std::span<const std::uint32_t> spirv) {
+    std::map<std::uint32_t, std::span<const std::uint32_t>> definitions;
+    std::vector<std::span<const std::uint32_t>> samples;
+    for (std::size_t cursor = 5; cursor < spirv.size() && (spirv[cursor] >> 16u) != 0u; cursor += spirv[cursor] >> 16u) {
+        const auto instruction = spirv.subspan(cursor, spirv[cursor] >> 16u);
+        const auto op = instruction[0] & 0xffffu;
+        if (op == spv::OpFDiv || op == spv::OpCompositeConstruct) definitions[instruction[2]] = instruction;
+        if (op == spv::OpImageSampleExplicitLod && instruction.size() >= 8u && (instruction[5] & spv::ImageOperandsGradMask) != 0u) samples.push_back(instruction);
+    }
+    const auto divided = [&](std::uint32_t id) {
+        const auto vector = definitions.find(id);
+        if (vector == definitions.end() || (vector->second[0] & 0xffffu) != spv::OpCompositeConstruct) return false;
+        const auto component = definitions.find(vector->second[3]);
+        return component != definitions.end() && (component->second[0] & 0xffffu) == spv::OpFDiv;
+    };
+    bool scaled = false;
+    for (const auto& sample : samples) {
+        if (!divided(sample[4])) continue;
+        scaled = true;
+        Require(divided(sample[6]) && divided(sample[7]), "trunc coord implicit unnormalized anisotropic point: the coordinate is divided by the image size, the gradients are not");
+    }
+    Require(scaled, "trunc coord implicit unnormalized anisotropic point: no sample with gradients divides the coordinate by the image size");
 }
 
 void CheckImplicitPointMip(AgcDriver::VulkanDevice& device) {
@@ -534,6 +562,28 @@ void CheckImplicitPointMipMinLod(AgcDriver::VulkanDevice& device) {
             Require(red == (expected & 0xffu) && green == ((expected >> 8u) & 0xffu) && blue == 67u && alpha == 255u,
                     "trunc coord implicit point mip with fractional minimum LOD pixel " + std::to_string(x) + "," + std::to_string(y) + ": read " + std::to_string(red) + "," + std::to_string(green) + "," +
                     std::to_string(blue) + "," + std::to_string(alpha) + ", expected texel " + std::to_string(expected) + " of level 1");
+        }
+    }
+}
+
+void CheckImplicitUnnormalizedAnisotropicPoint(AgcDriver::VulkanDevice& device) {
+    FillMipTexture();
+    constexpr float TexelsPerPixel = 3.0f;
+    auto sampler = SamplerDescriptor(false, false, true, 1u);
+    sampler[0] |= 4u << 9u;
+    sampler[2] |= (2u << 20u) | (2u << 22u);
+    CheckGradientsScaleWithCoordinates(DrawImplicit(device, TexelsPerPixel, 1.0f, 0u, sampler));
+    for (std::uint32_t y = 0; y < ImplicitTargetHeight; ++y) {
+        for (std::uint32_t x = 0; x < ImplicitTargetWidth; ++x) {
+            const auto coordinate = TexelsPerPixel * (static_cast<float>(x) + 0.5f);
+            const auto offset = (y * ImplicitTargetWidth + x) * 4u;
+            const auto red = std::to_integer<std::uint32_t>(ImplicitPixels[offset]);
+            const auto green = std::to_integer<std::uint32_t>(ImplicitPixels[offset + 1u]);
+            const auto blue = std::to_integer<std::uint32_t>(ImplicitPixels[offset + 2u]);
+            const auto alpha = std::to_integer<std::uint32_t>(ImplicitPixels[offset + 3u]);
+            Require(std::fabs(static_cast<float>(red) - coordinate) <= TexelsPerPixel && green == 0u && blue == 17u && alpha == 255u,
+                    "trunc coord implicit unnormalized anisotropic point pixel " + std::to_string(x) + "," + std::to_string(y) + ": read " + std::to_string(red) + "," + std::to_string(green) + "," +
+                    std::to_string(blue) + "," + std::to_string(alpha) + ", expected texels around " + std::to_string(coordinate) + " of level 0");
         }
     }
 }
@@ -618,6 +668,7 @@ int main() {
         CheckPointMipBias(*device);
         CheckImplicitPointMip(*device);
         CheckImplicitPointMipMinLod(*device);
+        CheckImplicitUnnormalizedAnisotropicPoint(*device);
         CheckDerivativeUnsnapped(*device);
         CheckNotSnapped(*device);
         std::puts("trunc coord host sampler tests passed");

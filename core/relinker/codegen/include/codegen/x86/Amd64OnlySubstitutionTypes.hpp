@@ -32,6 +32,7 @@ struct StubRelocation {
     std::size_t InstructionEnd;
     std::int64_t SiteTarget;
     bool AddressSize32 = false;
+    bool SharedData = false;
 };
 
 struct Amd64OnlyMatch {
@@ -45,6 +46,7 @@ struct Amd64OnlyMatch {
     std::vector<StubRelocation> Relocations = {};
     bool RelocatableWindow = false;
     bool MovableNop = false;
+    bool PlacedLast = false;
 };
 
 struct Amd64OnlySubstitutionReport {
@@ -53,6 +55,7 @@ struct Amd64OnlySubstitutionReport {
     std::size_t OriginalLength;
     std::size_t ReplacementLength;
     Amd64OnlyLowering Lowering;
+    bool CoveredByPatch = false;
 };
 
 }

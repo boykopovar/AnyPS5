@@ -20,7 +20,7 @@ export function batchMemoryEstimate(summaries, target, libraryBytes, locale = "e
     summary.totalBytes,
     target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes,
     libraryBytes,
-    summary.files,
+    summary.entryCount ?? summary.files,
     locale
   ), locale), 0);
 }

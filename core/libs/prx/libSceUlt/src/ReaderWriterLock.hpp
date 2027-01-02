@@ -30,7 +30,7 @@ bool CurrentWaitRecord(UltWaitRecord& record, std::int32_t waitValue);
 void RemoveWaitRecord(std::vector<UltWaitRecord>& records, const UltWaitRecord& record);
 int ValidateWaitRecords(const UltWaitingThreadInfo* records, std::uint32_t capacity);
 int WriteWaitRecords(const std::vector<UltWaitRecord>& records, UltWaitingThreadInfo* destination, std::uint32_t capacity);
-bool UltWaitingPoolExists(void* pool);
+int UltWithReaderWriterLockCreateLocks(void* waitingPool, int (*callback)(void* context), void* context);
 bool UltReaderWriterLocksWaitOn(void* pool);
 void UltFinalizeReaderWriterLocks();
 

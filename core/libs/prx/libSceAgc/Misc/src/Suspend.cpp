@@ -9,8 +9,13 @@
 extern "C" {
 
 int APS5_VABI sceAgcSuspendPoint(void) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return 0;
+#else
     AgcDriverSuspendPoint_nid_postfix();
     return 0;
+#endif
 }
 
 int APS5_VABI sceAgcSetSubmitMode(std::uint32_t mode) {

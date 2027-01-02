@@ -40,6 +40,7 @@ int main() {
     Require(sceVideoOutSetFlipRate(handle, 0) == 0);
     Require(sceVideoOutSetFlipRate(handle, 1) == 0);
     Require(sceVideoOutSetFlipRate(handle, 2) == 0);
+    Require(sceVideoOutSetFlipRate(handle, 3) == 0);
     Require(sceVideoOutSetFlipRate(handle, 1) == 0);
     Require(sceVideoOutSetFlipRate(handle, 0) == 0);
 
@@ -111,7 +112,6 @@ int main() {
     Require(sceVideoOutSetFlipRate(handle, -1) == VIDEO_OUT_ERROR_INVALID_VALUE);
     Require(sceVideoOutSetFlipRate(handle, -2) == VIDEO_OUT_ERROR_INVALID_VALUE);
     Require(sceVideoOutSetFlipRate(handle, -100) == VIDEO_OUT_ERROR_INVALID_VALUE);
-    Require(sceVideoOutSetFlipRate(handle, 3) == VIDEO_OUT_ERROR_INVALID_VALUE);
     Require(sceVideoOutSetFlipRate(handle, 4) == VIDEO_OUT_ERROR_INVALID_VALUE);
     Require(sceVideoOutSetFlipRate(handle, 60) == VIDEO_OUT_ERROR_INVALID_VALUE);
     Require(sceVideoOutSetFlipRate(handle, 120) == VIDEO_OUT_ERROR_INVALID_VALUE);

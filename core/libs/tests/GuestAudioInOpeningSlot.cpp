@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <future>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -43,6 +44,19 @@ int main() {
     CaptureFile capture;
     Require(setenv("SDL_DISKAUDIOFILEIN", capture.path.c_str(), 1) == 0, "cannot select the capture file");
     Require(sceAudioInInit() == 0, "AudioIn initialization failed");
+    Require(setenv("ANYPS5_TEST_AUDIO_IN_OPEN_THROW", "1", 1) == 0, "cannot enable open failure injection");
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        bool threw = false;
+        try {
+            OpenPort();
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        Require(threw, "an injected open failure did not propagate");
+        Require(sceAudioInGetSilentState(0x30000000 + 7) == invalidState,
+                "a failed open exposed a handle through the port table");
+    }
+    Require(unsetenv("ANYPS5_TEST_AUDIO_IN_OPEN_THROW") == 0, "cannot disable open failure injection");
     std::array<int, 8> ports{};
     for (int& handle : ports) {
         handle = OpenPort();

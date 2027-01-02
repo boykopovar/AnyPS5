@@ -84,6 +84,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/ProtectionSpaceCompareExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/NetworkLayout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -119,6 +120,34 @@ struct RawProtectionSpace {
     RawCertificateInfo certificateInfo;
 };
 
+struct LegacyRawCertificateInfo {
+    int verificationError;
+    StringImpl* verificationErrorDescription;
+    CertificateChain certificateChain;
+};
+
+struct RawCertificateInfoSdk400 {
+    int verificationError;
+    StringImpl* verificationErrorDescription;
+    CertificateChain certificateChain;
+    ByteVector privateKey;
+    StringImpl* privateKeyPassword;
+};
+
+template<typename TCertificateInfo>
+struct LegacyRawProtectionSpaceWith {
+    StringImpl* host;
+    int port;
+    std::uint32_t serverType;
+    StringImpl* realm;
+    std::uint32_t authenticationScheme;
+    bool isHashTableDeletedValue;
+    TCertificateInfo certificateInfo;
+};
+
+using LegacyRawProtectionSpace = LegacyRawProtectionSpaceWith<LegacyRawCertificateInfo>;
+using RawProtectionSpaceSdk400 = LegacyRawProtectionSpaceWith<RawCertificateInfoSdk400>;
+
 static_assert(sizeof(RawCertificateInfo) == sizeof(CertificateInfo));
 static_assert(offsetof(RawCertificateInfo, certificateChain) == offsetof(CertificateInfo, certificateChain));
 static_assert(offsetof(RawCertificateInfo, privateKey) == offsetof(CertificateInfo, privateKey));
@@ -131,6 +160,19 @@ static_assert(offsetof(RawProtectionSpace, serverType) == offsetof(ProtectionSpa
 static_assert(offsetof(RawProtectionSpace, authenticationScheme) == offsetof(ProtectionSpace, authenticationScheme));
 static_assert(offsetof(RawProtectionSpace, isHashTableDeletedValue) == offsetof(ProtectionSpace, isHashTableDeletedValue));
 static_assert(offsetof(RawProtectionSpace, certificateInfo) == offsetof(ProtectionSpace, certificateInfo));
+static_assert(sizeof(LegacyRawProtectionSpace) == 64);
+static_assert(offsetof(LegacyRawProtectionSpace, port) == 8);
+static_assert(offsetof(LegacyRawProtectionSpace, serverType) == 12);
+static_assert(offsetof(LegacyRawProtectionSpace, realm) == 16);
+static_assert(offsetof(LegacyRawProtectionSpace, authenticationScheme) == 24);
+static_assert(offsetof(LegacyRawProtectionSpace, isHashTableDeletedValue) == 28);
+static_assert(offsetof(LegacyRawProtectionSpace, certificateInfo) == 32);
+static_assert(offsetof(LegacyRawCertificateInfo, certificateChain) == 16);
+static_assert(sizeof(RawProtectionSpaceSdk400) == 88);
+static_assert(offsetof(RawProtectionSpaceSdk400, certificateInfo) == 32);
+static_assert(offsetof(RawCertificateInfoSdk400, certificateChain) == 16);
+static_assert(offsetof(RawCertificateInfoSdk400, privateKey) == 32);
+static_assert(offsetof(RawCertificateInfoSdk400, privateKeyPassword) == 48);
 
 enum ServerType : std::uint8_t {
     ProxyHTTP = 5,
@@ -293,18 +335,29 @@ bool EqualCertificateChains(const CertificateChain& a, const CertificateChain& b
     return true;
 }
 
-bool EqualCertificateInfos(const RawCertificateInfo& a, const RawCertificateInfo& b) {
-    return a.verificationError == b.verificationError
-        && EqualCertificateChains(a.certificateChain, b.certificateChain)
-        && EqualBytes(a.privateKey, b.privateKey)
-        && EqualStrings(a.privateKeyPassword, b.privateKeyPassword);
+template<typename Info>
+bool EqualCertificateInfos(const Info& a, const Info& b) {
+    if (a.verificationError != b.verificationError || !EqualCertificateChains(a.certificateChain, b.certificateChain)) return false;
+    if constexpr (requires { a.privateKey; }) return EqualBytes(a.privateKey, b.privateKey) && EqualStrings(a.privateKeyPassword, b.privateKeyPassword);
+    return true;
 }
 
-bool IsProxy(const RawProtectionSpace& space) {
-    return space.serverType == ProxyHTTP
-        || space.serverType == ProxyHTTPS
-        || space.serverType == ProxyFTP
-        || space.serverType == ProxySOCKS;
+bool IsProxy(std::uint32_t serverType) {
+    return serverType == ProxyHTTP || serverType == ProxyHTTPS || serverType == ProxyFTP || serverType == ProxySOCKS;
+}
+
+template<typename Space>
+bool Compare(const void* first, const void* second) {
+    Space a{};
+    Space b{};
+    if (!CopyIn(first, a) || !CopyIn(second, b))
+        throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable protection space");
+    if (!EqualStrings(a.host, b.host)) return false;
+    if (a.port != b.port) return false;
+    if (a.serverType != b.serverType) return false;
+    if (!IsProxy(a.serverType) && !EqualStrings(a.realm, b.realm)) return false;
+    if (a.authenticationScheme != b.authenticationScheme) return false;
+    return EqualCertificateInfos(a.certificateInfo, b.certificateInfo);
 }
 
 }  // namespace
@@ -313,21 +366,9 @@ extern "C" {
 
 bool APS5_VABI _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(const ProtectionSpace* first, const ProtectionSpace* second) {
     if (!first || !second) throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare requires two protection spaces");
-    RawProtectionSpace a{};
-    RawProtectionSpace b{};
-    if (!CopyIn(first, a) || !CopyIn(second, b))
-        throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable protection space");
-    if (!EqualStrings(a.host, b.host))
-        return false;
-    if (a.port != b.port)
-        return false;
-    if (a.serverType != b.serverType)
-        return false;
-    if (!IsProxy(a) && !EqualStrings(a.realm, b.realm))
-        return false;
-    if (a.authenticationScheme != b.authenticationScheme)
-        return false;
-    return EqualCertificateInfos(a.certificateInfo, b.certificateInfo);
+    return NKWebKit::NetworkAbi::WithNetworkLayout<LegacyRawProtectionSpace, RawProtectionSpaceSdk400, RawProtectionSpace, RawProtectionSpace>([&]<typename Space>(std::type_identity<Space>) {
+        return Compare<Space>(first, second);
+    });
 }
 
 }

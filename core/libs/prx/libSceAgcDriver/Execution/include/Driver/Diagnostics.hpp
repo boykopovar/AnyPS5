@@ -33,6 +33,7 @@ public:
 bool SkipRefusedDraws();
 void ReportRejectedDraw(std::string_view reason);
 bool AsyncDrawCompile();
+bool SynchronousDrawCompile();
 std::size_t AsyncComputePipelineWords();
 std::optional<std::chrono::milliseconds> AsyncDispatchWait();
 std::chrono::milliseconds AsyncComputeWait();

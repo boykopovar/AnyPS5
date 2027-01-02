@@ -279,18 +279,24 @@ static void CheckNullArguments() {
     const auto* generic = _ZSt16generic_categoryv_nid_postfix();
     GuestLocale::String path = GuestString("a");
     GuestLocale::String path2 = GuestString("b");
-    auto throws = [](auto call) {
-        try { call(); } catch (const std::invalid_argument&) { return true; }
+    auto faults = [](auto call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const char* message = error.what();
+            constexpr const char* name = "_ZNSt10filesystem18_Xfilesystem_error";
+            return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+        }
         return false;
     };
-    Require(throws([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcSt10error_code_nid_postfix(nullptr, {0, 2, generic}); }), "null message throws");
-    Require(throws([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcSt10error_code_nid_postfix("x", {0, 2, nullptr}); }), "null category throws");
-    Require(throws([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathESt10error_code_nid_postfix("x", nullptr, {0, 2, generic}); }), "null path throws");
-    Require(throws([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathESt10error_code_nid_postfix(nullptr, &path, {0, 2, generic}); }), "null message with a path throws");
-    Require(throws([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix(nullptr, &path, &path2, {0, 2, generic}); }), "null message with two paths throws");
-    Require(throws([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix("x", nullptr, &path2, {0, 2, generic}); }), "null path1 with two paths throws");
-    Require(throws([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix("x", &path, nullptr, {0, 2, generic}); }), "null path2 with two paths throws");
-    Require(throws([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix("x", &path, &path2, {0, 2, nullptr}); }), "null category with two paths throws");
+    Require(faults([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcSt10error_code_nid_postfix(nullptr, {0, 2, generic}); }), "null message faults");
+    Require(faults([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcSt10error_code_nid_postfix("x", {0, 2, nullptr}); }), "null category faults");
+    Require(faults([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathESt10error_code_nid_postfix("x", nullptr, {0, 2, generic}); }), "null path faults");
+    Require(faults([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathESt10error_code_nid_postfix(nullptr, &path, {0, 2, generic}); }), "null message with a path faults");
+    Require(faults([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix(nullptr, &path, &path2, {0, 2, generic}); }), "null message with two paths faults");
+    Require(faults([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix("x", nullptr, &path2, {0, 2, generic}); }), "null path1 with two paths faults");
+    Require(faults([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix("x", &path, nullptr, {0, 2, generic}); }), "null path2 with two paths faults");
+    Require(faults([&] { _ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix("x", &path, &path2, {0, 2, nullptr}); }), "null category with two paths faults");
     ReleaseGuestString(path);
     ReleaseGuestString(path2);
 }

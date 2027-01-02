@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_libcxx_codecvt_utf8_wide_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxCodecvtUtf8Wide.cpp)
+    target_include_directories(guest_libcxx_codecvt_utf8_wide_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libcxx_codecvt_utf8_wide_tests PRIVATE libc)
+    configure_windows_unwind(guest_libcxx_codecvt_utf8_wide_tests)
+    add_test(NAME guest_libcxx_codecvt_utf8_wide COMMAND guest_libcxx_codecvt_utf8_wide_tests)
+    set_tests_properties(guest_libcxx_codecvt_utf8_wide PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libcxx_codecvt_utf8_wide PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

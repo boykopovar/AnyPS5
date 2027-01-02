@@ -1,4 +1,6 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -318,6 +320,42 @@ void TestCompare() {
 
 }
 
+namespace {
+
+void TestStatusPointers() {
+    auto* const unmapped = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    const auto* nfc = Nfc();
+    const auto* nfd = Nfd();
+    char16_t buffer[8] = {u'a', 0};
+    const auto faults = [](auto call, const char* what) { ExpectThrow<GuestFaultError>(call, what); };
+    faults([&] { unorm2_getNFCInstance_nid_postfix(unmapped); }, "unorm2_getNFCInstance status");
+    faults([&] { unorm2_getNFDInstance_nid_postfix(unmapped); }, "unorm2_getNFDInstance status");
+    faults([&] { unorm2_getNFKCCasefoldInstance_nid_postfix(unmapped); }, "unorm2_getNFKCCasefoldInstance status");
+    faults([&] { unorm2_getInstance_nid_postfix(nullptr, "nfc", Compose, unmapped); }, "unorm2_getInstance status");
+    faults([&] { unorm2_openFiltered_nid_postfix(nfc, nullptr, unmapped); }, "unorm2_openFiltered status");
+    faults([&] { u_getFC_NFKC_Closure_nid_postfix(u'a', buffer, 8, unmapped); }, "u_getFC_NFKC_Closure status");
+    faults([&] { unorm2_normalize_nid_postfix(nfc, u"a", 1, buffer, 8, unmapped); }, "unorm2_normalize status");
+    faults([&] { unorm2_normalizeSecondAndAppend_nid_postfix(nfc, buffer, 1, 8, u"b", 1, unmapped); }, "unorm2_normalizeSecondAndAppend status");
+    faults([&] { unorm2_append_nid_postfix(nfc, buffer, 1, 8, u"b", 1, unmapped); }, "unorm2_append status");
+    faults([&] { unorm2_getDecomposition_nid_postfix(nfd, 0xe9, buffer, 8, unmapped); }, "unorm2_getDecomposition status");
+    faults([&] { unorm2_getRawDecomposition_nid_postfix(nfd, 0xe9, buffer, 8, unmapped); }, "unorm2_getRawDecomposition status");
+    faults([&] { unorm2_isNormalized_nid_postfix(nfc, u"a", 1, unmapped); }, "unorm2_isNormalized status");
+    faults([&] { unorm2_quickCheck_nid_postfix(nfc, u"a", 1, unmapped); }, "unorm2_quickCheck status");
+    faults([&] { unorm2_spanQuickCheckYes_nid_postfix(nfc, u"a", 1, unmapped); }, "unorm2_spanQuickCheckYes status");
+    faults([&] { unorm_compare_nid_postfix(u"a", 1, u"a", 1, 0, unmapped); }, "unorm_compare status");
+    Expect(buffer[0] == u'a' && buffer[1] == 0, "faults leave the text");
+
+    GuardedBuffer control;
+    auto* const status = control.At<std::int32_t>(1);
+    *status = Success;
+    control.ReadOnly();
+    ExpectInt(unorm2_normalize_nid_postfix(nfc, u"a", 1, buffer, 8, status), 1, "an unchanged status is not written");
+    faults([&] { unorm2_normalize_nid_postfix(nfc, u"ab", 2, buffer, 1, status); }, "a changed read-only status");
+    faults([&] { unorm2_openFiltered_nid_postfix(nfc, nullptr, status); }, "a rejected filter with a read-only status");
+}
+
+}
+
 int main() {
     TestInstances();
     TestGuestName();
@@ -329,5 +367,6 @@ int main() {
     TestArguments();
     TestFiltered();
     TestCompare();
+    TestStatusPointers();
     return 0;
 }

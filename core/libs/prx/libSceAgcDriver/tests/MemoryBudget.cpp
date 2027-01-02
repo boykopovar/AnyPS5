@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
@@ -385,6 +386,7 @@ void environment(std::string_view expectedText) {
     const auto sampled = SampledTextureCacheBudget(lightContext);
     Require(storage == StorageTextureBudget(wantMemory, &light, 0, 0), "the storage image cache does not read the capped budget and heap size");
     Require(sampled == SampledTextureBudget(wantMemory, &light, 0, 0), "the sampled texture cache does not read the capped budget and heap size");
+    Require(DepthPlaneCopyBudget(lightContext) == std::max<std::uint64_t>(256 * MiB, light.heapBudget[0] / 16u), "the depth plane copies do not keep a sixteenth of the capped budget");
     if (cap == SmallCardBudget) {
         const auto small = DiscreteCard(8 * GiB);
         SetDriver({{SmallCardBudget, 1 * GiB}, {60 * GiB, 2 * GiB}, {240 * MiB, 16 * MiB}});
@@ -401,6 +403,7 @@ void environment(std::string_view expectedText) {
     Require(StorageTextureCacheBudget(fallback) == TextureCacheBudget(wantMemory), "without VK_EXT_memory_budget the storage image cache does not read the capped heap size");
     Require(SampledTextureCacheBudget(fallback) == TextureCacheBudget(wantMemory), "without VK_EXT_memory_budget the sampled texture cache does not read the capped heap size");
     Require(StorageTextureCacheBudget(fallback) == (cap != 0 && cap < 24 * GiB ? std::max<std::uint64_t>(2 * GiB, cap / 4u) : 6 * GiB), "without VK_EXT_memory_budget the texture caches do not keep a quarter of the capped heap");
+    Require(DepthPlaneCopyBudget(fallback) == std::max<std::uint64_t>(256 * MiB, wantMemory.memoryHeaps[0].size / 16u), "without VK_EXT_memory_budget the depth plane copies do not keep a sixteenth of the capped heap");
     const auto none = fallback.ReportedHeap(0);
     Require(none.budget == 0 && none.usage == 0 && !AgcDriver::ReadVramBudget(fallback).has_value(), "without VK_EXT_memory_budget a budget was reported");
     std::printf("device-local budget cap environment tests passed for %s\n", std::string(expectedText).c_str());

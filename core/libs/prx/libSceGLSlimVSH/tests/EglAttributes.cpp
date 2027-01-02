@@ -6,6 +6,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 static void Check(bool value, int line) {
@@ -17,23 +18,35 @@ static void Check(bool value, int line) {
 
 #define Require(value) Check((value), __LINE__)
 
-static char* MapPageBeforeHole() {
+static std::size_t HostPageSize() {
 #ifdef _WIN32
-    auto* pages = static_cast<char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    DWORD old = 0;
-    Require(pages != nullptr && VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &old));
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
 #else
-    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
+static char* MapPageBeforeHole() {
+    const std::size_t pageSize = HostPageSize();
+#ifdef _WIN32
+    auto* pages = static_cast<char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD old = 0;
+    Require(pages != nullptr && VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &old));
+#else
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(mapped != MAP_FAILED);
     auto* pages = static_cast<char*>(mapped);
-    Require(mprotect(pages + 4096, 4096, PROT_NONE) == 0);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
 #endif
     return pages;
 }
 
 template <std::size_t Count>
 static const EGLint* AtPageEnd(char* pages, const EGLint (&words)[Count]) {
-    auto* list = reinterpret_cast<EGLint*>(pages + 4096) - Count;
+    auto* list = reinterpret_cast<EGLint*>(pages + HostPageSize()) - Count;
     std::memcpy(list, words, sizeof(words));
     return list;
 }
@@ -83,7 +96,7 @@ int main() {
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
 #else
-    munmap(pages, 8192);
+    munmap(pages, 2 * HostPageSize());
 #endif
     return 0;
 }

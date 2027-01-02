@@ -212,7 +212,7 @@ void ValidateHdrModeEnumerationAndNegativePointers(int handle) {
 
 }
 
-int main() {
+static int RunTests() {
     VideoOutTestEnvironment environment;
     int handle = 0;
     try {
@@ -316,4 +316,8 @@ int main() {
     std::printf("guest VideoOut HDR tests passed\n");
     LibcRunShutdown_nid_postfix();
     return 0;
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }

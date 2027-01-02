@@ -83,7 +83,7 @@ enum class IrOpcode : std::uint16_t {
     RealtimeClock,
     MeshDrawParameter,
     MeshArgument,
-    MeshRestartStart,
+    MeshRestartWord,
     MeshAllocate,
     MeshCapturedWord,
     TessellationBase,
@@ -544,6 +544,10 @@ struct PermlaneFlags {
     bool x16 = false;
     bool fetchInactive = false;
     bool boundControl = false;
+};
+
+struct WaitcntFlags {
+    bool stores = false;
 };
 
 struct FloatConvertFlags {

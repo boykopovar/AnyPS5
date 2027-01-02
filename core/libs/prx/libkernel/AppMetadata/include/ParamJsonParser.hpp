@@ -18,6 +18,7 @@ struct ParsedParamJson {
     std::int32_t userDefinedParams[4] = {};
 };
 
+ParsedParamJson parseParamJsonText(const std::string& text);
 ParsedParamJson parseParamJson(const std::filesystem::path& paramJsonPath);
 
 #endif

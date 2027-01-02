@@ -108,10 +108,10 @@ extern "C" int LibreSsl3MixedEvp_nid_no_patch(const char* directory, const char*
     Owner(reinterpret_cast<const void*>(&EVP_DigestInit_nid_postfix),"libSceLibreSsl3.prx");
     Owner(reinterpret_cast<const void*>(&EVP_sha1_nid_postfix),"libSceLibreSsl3.prx");
     Owner(reinterpret_cast<const void*>(&EVP_sha224_nid_postfix),"libSceLibreSsl3.prx");
+    Owner(reinterpret_cast<const void*>(&EVP_MD_CTX_init_nid_postfix),"libSceLibreSsl3.prx");
     Owner(reinterpret_cast<const void*>(&EVP_MD_CTX_create_nid_postfix),"libSceLibreSsl.prx");
     Owner(reinterpret_cast<const void*>(&EVP_MD_CTX_destroy_nid_postfix),"libSceLibreSsl.prx");
     Owner(reinterpret_cast<const void*>(&EVP_MD_CTX_cleanup_nid_postfix),"libSceLibreSsl.prx");
-    Owner(reinterpret_cast<const void*>(&EVP_MD_CTX_init_nid_postfix),"libSceLibreSsl.prx");
     Owner(reinterpret_cast<const void*>(&EVP_DigestInit_ex_nid_postfix),"libSceLibreSsl.prx");
     Owner(reinterpret_cast<const void*>(&EVP_DigestUpdate_nid_postfix),"libSceLibreSsl.prx");
     Owner(reinterpret_cast<const void*>(&EVP_DigestFinal_ex_nid_postfix),"libSceLibreSsl.prx");

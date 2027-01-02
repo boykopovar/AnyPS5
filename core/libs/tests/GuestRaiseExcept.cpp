@@ -76,6 +76,32 @@ void Flags() {
     }
 }
 
+void ControlBits() {
+    const auto original=Read();
+    for (const unsigned controls: {0u,0x40u,0x8000u,0x8040u})
+        for (const unsigned flags: {0u,0x21u})
+            for (const int bits: {0x40,0x8000,0x8040,0x41,0x8001}) {
+                auto before=original;
+                before.x87[0]|=0x3f;
+                before.x87[1]=(before.x87[1]&~0xffu)|flags;
+                before.sse=(before.sse&~0x803fu&~0x40u)|(0x3f<<7)|controls|flags;
+                Write(before);
+                before=Read();
+                *__error_nid_postfix()=123;
+                bool rejected=false;
+                int result=-1;
+                try { result=raiseFlags(bits); } catch (const std::invalid_argument&) { rejected=true; }
+                const int error=*__error_nid_postfix();
+                const auto after=Read();
+                Write(original);
+                const bool accepted=(bits==0x40 || bits==0x8000) && (controls&static_cast<unsigned>(bits))!=0;
+                Require(rejected==!accepted,"only a single control bit that MXCSR already holds is accepted");
+                Require(rejected || result==0,"control bit return value");
+                Require(error==123,"control bit preserves errno");
+                Require(after.x87==before.x87 && after.sse==before.sse,"control bit preserves environment");
+            }
+}
+
 void DifferentMasks() {
     const auto original=Read();
     const bool sseKept=HostKeepsSseTraps();
@@ -174,7 +200,7 @@ int main(int argc,char** argv) {
 #endif
     Require(raiseFlags!=nullptr,"feraiseexcept export is missing");
     if (argc==3) CheckTrap(static_cast<unsigned>(std::atoi(argv[2])));
-    Flags(); DifferentMasks(); Threads();
+    Flags(); ControlBits(); DifferentMasks(); Threads();
 #ifdef _WIN32
     Require(FreeLibrary(library)!=0,"release lookup handle");
 #else

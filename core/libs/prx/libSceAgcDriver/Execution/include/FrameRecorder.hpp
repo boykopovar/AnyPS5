@@ -62,6 +62,9 @@ public:
     static void StoreGpuBytes(std::uint64_t address, std::span<const std::byte> bytes, std::size_t alignment = 1) {
         GuestMemory::Write(address, bytes, alignment, [&] { NoteGpuStore(address, bytes); });
     }
+    static void StoreGpuLabels(std::uint64_t address, std::span<const std::byte> bytes, std::size_t width) {
+        GuestMemory::WriteLabels(address, bytes, width, [&] { NoteGpuStore(address, bytes); });
+    }
     void RewindTailFlips(std::uint64_t flips);
     void RewindReleased(std::uint32_t queue);
     void SetSettlementWaitObserverForTest(std::function<void()> observer);
@@ -99,6 +102,8 @@ public:
         std::uint64_t KeepTitleWords(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::pair<std::size_t, std::size_t>>& runs, bool zero);
     };
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
+    static void SetBeforeSnapshotForTest(std::function<void()> observer);
+    static void SetAliasReadableForTest(std::function<bool(std::uint64_t, std::uint64_t)> readable);
     static bool NotingGpuStoresForTest();
     static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
     std::chrono::milliseconds Stall() const { return stall; }
@@ -116,6 +121,12 @@ private:
         bool trapped = false;
         std::uint64_t since = 0;
         std::streamoff recordOffset = -1;
+        struct DirectAlias {
+            std::uint64_t offset;
+            std::uint64_t bytes;
+            bool watched;
+        };
+        std::optional<DirectAlias> directAlias;
     };
 
     FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames);
@@ -134,6 +145,8 @@ private:
     static void finishAfterFailure(std::exception_ptr error) noexcept;
     void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt, std::span<const Shader* const> shaders = {});
     bool settle(std::optional<std::uint32_t> releasing);
+    using AliasFragments = std::vector<std::pair<std::size_t, std::size_t>>;
+    std::map<std::size_t, AliasFragments> identifyDirectAliases();
     void writeRange(Range& range);
     static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages, const std::function<bool(const void*, void*, std::size_t)>& read);
     void writeDelta(std::span<Span> spans, std::span<const std::pair<std::uint64_t, std::uint64_t>> hostSpans, std::span<const std::size_t> added = {}, std::optional<std::uint32_t> releasing = std::nullopt);
@@ -141,7 +154,10 @@ private:
     bool triggered();
     void start();
     void finish();
+    void recordHostDepthPlanes();
     void snapshot(Range& range);
+    void snapshotAliases(const AliasFragments& mappings);
+    static bool aliasReadable(const Range& range);
     void seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     void updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     static void settleTrapped(Range& range);
@@ -176,6 +192,7 @@ private:
     std::map<std::uint64_t, std::uint64_t> hostPageHashes;
     inline static std::atomic<bool> notingGpuStores{false};
     std::mutex gpuStoresMutex;
+    FrameAliasViews aliasViews;
     GpuStores gpuStores;
     std::uint64_t gpuStoreBytes = 0;
     std::map<std::uint64_t, std::vector<std::byte>> comparedEdges;
@@ -196,14 +213,21 @@ private:
     std::atomic<std::uint64_t> unrecordedAccepts{0};
     std::function<void()> settlementWaitObserver;
     inline static std::function<bool()> startIdleWaitForTest;
+    inline static std::function<void()> beforeSnapshotForTest;
+    inline static std::function<bool(std::uint64_t, std::uint64_t)> aliasReadableForTest;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t unwatchedChangedBytes = 0;
     double unwatchedCompareSeconds = 0;
+    std::uint64_t depthPlanes = 0;
+    std::uint64_t depthPlaneBytes = 0;
+    std::uint64_t depthPlaneGroup = 0;
+    std::uint64_t depthPlanesLeft = 0;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t lateRanges = 0;
     std::atomic<std::uint64_t> releasesLeftToNextCall{0};
     std::vector<std::string> warnings;
+    std::vector<std::uint64_t> guestClock;
     std::chrono::steady_clock::time_point origin;
     std::chrono::steady_clock::time_point startedAt;
 };

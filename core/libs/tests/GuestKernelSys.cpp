@@ -1083,6 +1083,17 @@ void CheckAmmMapperCalls() {
     param[0] = 0x38;
     Require(sceKernelMapperGetParam(param.data()) == 0 && param[5] == 0 && param[6] == 0);
 
+    void* mapped = nullptr;
+    Require(sceKernelMapFlexibleMemory(&mapped, page, 3, 0) == 0);
+    auto* const readOnly = static_cast<std::uint64_t*>(mapped);
+    readOnly[0] = 0x38;
+    readOnly[1] = 0xAAAAAAAAAAAAAAAAull;
+    Require(sceKernelMprotect(mapped, page, 1) == 0);
+    *__error_nid_postfix() = 71;
+    Require(CommandFaults("sceKernelMapperGetParam", [&] { sceKernelMapperGetParam(readOnly); }));
+    Require(Error() == 71 && readOnly[0] == 0x38 && readOnly[1] == 0xAAAAAAAAAAAAAAAAull);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), page) == 0);
+
     std::array<std::uint8_t, 64> commands{};
     std::uint64_t bytes = 0;
     const std::uint64_t first = start + 0x800000;
@@ -1322,6 +1333,16 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(std::filesystem::remove(original / "marker") && std::filesystem::remove(original / "new-only"));
     Require(std::filesystem::remove(moved / "different"));
     Require(std::filesystem::remove(original) && std::filesystem::remove(moved) && std::filesystem::remove(fixture));
+    const auto links = parent / "rename-links";
+    Require(std::filesystem::create_directory(links));
+    { std::ofstream(links / "first").put('l'); }
+    std::filesystem::create_hard_link(links / "first", links / "second");
+    const int linksDirectory = sceKernelOpen(links.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(linksDirectory >= 0);
+    Require(renameat_nid_postfix(linksDirectory, "first", linksDirectory, "second") == 0);
+    Require(std::filesystem::exists(links / "first") && std::filesystem::exists(links / "second"));
+    Require(sceKernelClose(linksDirectory) == 0);
+    Require(std::filesystem::remove(links / "first") && std::filesystem::remove(links / "second") && std::filesystem::remove(links));
 #ifndef _WIN32
     if (::geteuid() != 0) {
 #ifndef __APPLE__
@@ -3221,9 +3242,14 @@ int main() {
     Require(unlinkat_nid_postfix(base, "file.txt", 0x800) == -1 && Error() == 20);
     Require(unlinkat_nid_postfix(base, ".", 0x800) == -1 && Error() == 22);
     Require(unlinkat_nid_postfix(base, "..", 0x800) == -1 && Error() == 22);
-    Require(unlinkat_nid_postfix(base, ".", 0) == -1 && Error() == 22);
-    Require(unlinkat_nid_postfix(base, "..", 0) == -1 && Error() == 22);
+    Require(unlinkat_nid_postfix(base, ".", 0) == -1 && Error() == 1);
+    Require(unlinkat_nid_postfix(base, "..", 0) == -1 && Error() == 1);
     std::filesystem::create_directory(root / "usub");
+    Require(unlinkat_nid_postfix(base, "usub/.", 0) == -1 && Error() == 1);
+    Require(unlinkat_nid_postfix(base, "usub/..", 0) == -1 && Error() == 1);
+    Require(unlinkat_nid_postfix(base, "usub/.", 0x800) == -1 && Error() == 22);
+    Require(unlinkat_nid_postfix(base, "missing/.", 0) == -1 && Error() == 2);
+    Require(unlinkat_nid_postfix(base, "file.txt/.", 0) == -1 && Error() == 20);
     Require(unlinkat_nid_postfix(base, "usub", 0) == -1 && Error() == 1);
     std::filesystem::create_directory(root / "nonempty");
     { std::ofstream out(root / "nonempty" / "f.bin"); out << 'x'; }
@@ -3360,17 +3386,36 @@ int main() {
     Require(lchmod_nid_postfix((root / longName).string().c_str(), 0600) == -1 && Error() == 63);
     const auto modeLink = (root / "mode-link.txt").string();
     Require(symlink_nid_postfix("file.txt", modeLink.c_str()) == 0);
-#ifdef __APPLE__
     Require(lchmod_nid_postfix(modeLink.c_str(), 0600) == 0);
-    Require((std::filesystem::symlink_status(modeLink).permissions() & std::filesystem::perms::all) == ownerOnly);
-#else
-    bool lchmodThrew = false;
-    try { lchmod_nid_postfix(modeLink.c_str(), 0600); } catch (const std::exception&) { lchmodThrew = true; }
-    Require(lchmodThrew);
-#endif
     Require((std::filesystem::status(modeFile).permissions() & std::filesystem::perms::all) == readable);
     Require(RemoveSymlink(modeLink));
 #endif
+    const auto ownLink = (root / "own-mode-link.txt").string();
+    const auto movedLink = (root / "moved-mode-link.txt").string();
+    if (symlink_nid_postfix("file.txt", ownLink.c_str()) == 0) {
+        const auto linkMode = [](const std::string& path) {
+            FileStat status{};
+            Require(lstat_nid_postfix(path.c_str(), &status) == 0);
+            return static_cast<unsigned>(status.st_mode);
+        };
+        FileStat target{};
+        Require(stat_nid_postfix(modeFile.c_str(), &target) == 0);
+        const auto initial = linkMode(ownLink);
+        Require(lchmod_nid_postfix(ownLink.c_str(), 07640) == 0 && linkMode(ownLink) == 0120640);
+        Require(fchmodat_nid_postfix(base, "own-mode-link.txt", 0400, 0x0200) == 0 && linkMode(ownLink) == 0120400);
+        FileStat listed{};
+        Require(fstatat_nid_postfix(base, "own-mode-link.txt", &listed, 0x0200) == 0 && listed.st_mode == 0120400);
+        FileStat followed{};
+        Require(stat_nid_postfix(ownLink.c_str(), &followed) == 0 && followed.st_mode == target.st_mode);
+        std::filesystem::rename(ownLink, movedLink);
+        Require(linkMode(movedLink) == 0120400);
+        const KernelTimeval past[2]{{1000000000, 0}, {1000000000, 0}};
+        Require(lutimes_nid_postfix(movedLink.c_str(), past) == 0 && linkMode(movedLink) == 0120400);
+        Require(RemoveSymlink(movedLink));
+        Require(symlink_nid_postfix("file.txt", ownLink.c_str()) == 0 && linkMode(ownLink) == initial);
+        Require(lutimes_nid_postfix(ownLink.c_str(), past) == 0 && linkMode(ownLink) == initial);
+        Require(RemoveSymlink(ownLink));
+    }
     const auto chmodTarget = (root / "chmod-target.txt").string();
     { std::ofstream file(chmodTarget); file << "x"; }
     const auto chmodLink = (root / "chmod-link.txt").string();
