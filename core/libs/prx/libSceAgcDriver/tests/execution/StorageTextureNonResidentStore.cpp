@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <span>
@@ -477,6 +478,11 @@ void Run() {
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("APS5_NO_IDLE_STORE", "1");
+#else
+    setenv("APS5_NO_IDLE_STORE", "1", 1);
+#endif
     try {
         {
             const auto device = OpenVulkanTestDevice();
