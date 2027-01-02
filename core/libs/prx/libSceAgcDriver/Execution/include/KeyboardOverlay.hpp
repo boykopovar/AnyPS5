@@ -67,6 +67,7 @@ std::vector<std::u32string> WrapDialogMessage(const std::u16string& message, std
 std::int32_t DialogScale(VkExtent2D extent, const ModalDialogView& view);
 OverlayLayout LayOutDialog(const ModalDialogView& view, VkExtent2D extent);
 std::optional<ModalDialogView> SystemDialogView();
+void CommitDialogLayout(bool presented);
 std::optional<OverlayLayout> SystemOverlayLayout(VkExtent2D extent);
 
 }

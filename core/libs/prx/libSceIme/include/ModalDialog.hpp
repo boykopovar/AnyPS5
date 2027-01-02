@@ -32,6 +32,7 @@ struct ModalDialogButtonView {
 struct ModalDialogView {
     std::u16string message;
     std::vector<ModalDialogButtonView> buttons;
+    std::uint64_t generation = 0;
 };
 
 enum class ModalDialogState : std::uint8_t { Idle, Showing, Answered, Closed, Unshown };
@@ -51,6 +52,7 @@ extern "C" void ModalDialogClose_nid_postfix(std::uint32_t owner = ModalDialogAn
 extern "C" void ModalDialogReset_nid_postfix(std::uint32_t owner = ModalDialogAnyOwner);
 extern "C" bool ModalDialogReadView_nid_postfix(ModalDialogView& view);
 extern "C" bool ModalDialogCapturesInput_nid_postfix();
+extern "C" void ModalDialogChoose_nid_postfix(std::uint64_t generation, std::size_t index);
 extern "C" void ModalDialogPublishInput_nid_postfix(ModalDialogInputKind kind);
 extern "C" void ModalDialogPublishPad_nid_postfix(const ImeHostPad& pad);
 

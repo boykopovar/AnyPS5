@@ -92,6 +92,18 @@ int main() {
     Require(!ModalDialogOpen_nid_postfix(YesNo(0, 2)), "opened with a cancel button past the buttons");
     Chosen(ModalDialogState::Idle);
 
+    ModalDialogView firstView;
+    ModalDialogView replacement;
+    Require(ModalDialogOpen_nid_postfix(YesNo(0, 1)) && ModalDialogReadView_nid_postfix(firstView), "no first dialog");
+    ModalDialogReset_nid_postfix();
+    Require(ModalDialogOpen_nid_postfix(YesNo(0, 1)) && ModalDialogReadView_nid_postfix(replacement), "no replacement dialog");
+    ModalDialogChoose_nid_postfix(firstView.generation, 1);
+    ModalDialogChoose_nid_postfix(replacement.generation, 2);
+    Chosen(ModalDialogState::Showing);
+    ModalDialogChoose_nid_postfix(replacement.generation, 1);
+    Require(Chosen(ModalDialogState::Answered) == 1, "click chose the focused button");
+    ModalDialogReset_nid_postfix();
+
     Require(ModalDialogOpen_nid_postfix(YesNo(0, 1)), "valid request refused");
     Require(!ModalDialogOpen_nid_postfix(YesNo(0, 1)), "second open accepted while showing");
     Chosen(ModalDialogState::Showing);

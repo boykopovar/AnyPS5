@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -531,6 +532,40 @@ void dialogLayoutTests() {
     std::printf("dialog layout: focus, long text, narrow target, invalid input\n");
 }
 
+void dialogClickTests() {
+    for (const auto extent : {VkExtent2D{1280, 720}, VkExtent2D{1920, 1080}}) {
+        for (std::size_t focus : {0u, 1u}) {
+            auto dialog = dialogOf(u"Keep changes?", {u"Yes", u"No"}, focus);
+            dialog.generation = 7;
+            AgcDriverSetSystemDialog_nid_postfix(&dialog);
+            const auto layout = AgcDriver::SystemOverlayLayout(extent);
+            require(layout.has_value(), "no system dialog layout");
+            const auto keys = rectsOf(*layout, OverlayColor::Key);
+            require(keys.size() == 2, "missing dialog buttons");
+            const auto& target = keys[1 - focus];
+            const auto x = target.x + target.width / 2;
+            const auto y = target.y + target.height / 2;
+            const auto hit = [&](int px, int py, std::int64_t time = std::numeric_limits<std::int64_t>::max()) {
+                std::size_t index = ModalDialogNoButton;
+                const auto id = AgcDriverHitTestDialog_nid_postfix(px, py, extent.width, extent.height, time, index);
+                require(id == 0 || id == dialog.generation, "hit the wrong dialog");
+                return index;
+            };
+            require(hit(x, y) == ModalDialogNoButton, "unpresented button accepted a click");
+            AgcDriver::CommitDialogLayout(true);
+            require(hit(x, y) == 1 - focus, "click chose the focused button");
+            require(hit(target.x + target.width, y) == ModalDialogNoButton, "button included the gap");
+            require(hit(x, y, std::numeric_limits<std::int64_t>::min()) == ModalDialogNoButton, "old click answered a new dialog");
+            std::size_t index = ModalDialogNoButton;
+            require(!AgcDriverHitTestDialog_nid_postfix(x, y, extent.width + 1, extent.height, std::numeric_limits<std::int64_t>::max(), index), "resized window accepted stale coordinates");
+            AgcDriver::SystemOverlayLayout(extent);
+            AgcDriver::CommitDialogLayout(false);
+            require(hit(x, y) == ModalDialogNoButton, "discarded frame accepted a click");
+            AgcDriverSetSystemDialog_nid_postfix(nullptr);
+        }
+    }
+}
+
 void systemDialogTests() {
     const VkExtent2D extent{1280, 720};
     require(!AgcDriver::SystemDialogView().has_value() && !AgcDriver::SystemOverlayLayout(extent).has_value(), "an overlay is laid out before one was set");
@@ -580,6 +615,7 @@ int main() {
         systemOverlayTests();
         dialogWrapTests();
         dialogLayoutTests();
+        dialogClickTests();
         systemDialogTests();
         std::cout << "keyboard overlay tests passed\n";
         return 0;
