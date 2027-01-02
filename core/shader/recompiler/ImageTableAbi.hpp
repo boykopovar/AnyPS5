@@ -7,7 +7,7 @@
 
 namespace ShaderRecompiler::ImageTableAbi {
 
-inline constexpr std::uint32_t Version = 6;
+inline constexpr std::uint32_t Version = 8;
 
 inline constexpr std::uint32_t HeaderVersion = 0;
 inline constexpr std::uint32_t HeaderElementBase = 1;
@@ -54,6 +54,10 @@ inline constexpr std::uint32_t OwnExtentBits = 14;
 inline constexpr std::uint32_t OwnExtentMask = (1u << OwnExtentBits) - 1u;
 inline constexpr std::uint32_t ModeShift = 1;
 inline constexpr std::uint32_t ModeMask = 0xffu;
+inline constexpr std::uint32_t StoreChannelsShift = 9;
+inline constexpr std::uint32_t StoreChannelsMask = 0xfu;
+inline constexpr std::uint32_t StoreQuantizeShift = 13;
+inline constexpr std::uint32_t StoreQuantizeMask = 7u;
 
 inline constexpr std::uint32_t OutsideSnapshotPoison = 0;
 inline constexpr std::uint32_t OutsideDomainPoison = 1;

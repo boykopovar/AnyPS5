@@ -81,8 +81,10 @@ constexpr std::uint32_t Format32_32UInt = 62;
 constexpr std::uint32_t Format11_11_10UInt = 34;
 constexpr std::uint32_t Format11_11_10Float = 36;
 constexpr std::uint32_t Format8_8Srgb = 129;
+constexpr std::uint32_t Type1D = 8;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type3D = 10;
+constexpr std::uint32_t Type2DArray = 13;
 constexpr std::uint32_t DepthSwizzleMode = 0x18;
 
 struct TableFormatFilter {
@@ -2239,6 +2241,149 @@ void RunStoreUintViewTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(sint), "image table store: R32_SINT descriptor stored as raw uint faulted:\n" + sint.log);
     for (std::uint32_t index = 0; index < SintTexels.size(); ++index) Require(SintTexels[index] == (index < Width ? static_cast<std::int32_t>(0x89abcdefu) : 0x12345678), "image table store: R32_SINT descriptor wrote the wrong texel " + std::to_string(index));
     SetClassRecords();
+}
+
+constexpr std::uint32_t StoreFormatPitch = 1024;
+alignas(256) std::array<std::uint8_t, StoreFormatPitch * Height> StoreFormatTexels{};
+alignas(256) std::array<std::uint8_t, StoreFormatPitch * Height> StoreFormatSecondTexels{};
+alignas(256) std::array<std::uint32_t, Lanes * 4u> StoreFormatValues{};
+
+std::vector<std::uint32_t> StoreFormatProgram(bool table, bool half, std::uint32_t dmask) {
+    std::vector<std::uint32_t> code{0xf4080700u, 0xfa000030u};
+    if (table) code.insert(code.end(), {0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u});
+    else code.insert(code.end(), {0xf40c0800u, 0xfa000040u});
+    code.insert(code.end(), {0x360200bfu, 0x7e040280u, 0x34100084u, 0xe0381000u, 0x80070408u, 0xf0200008u | (dmask << 8u), half ? 0x80080401u : 0x00080401u, 0xbf810000u});
+    return code;
+}
+
+void RunStoreFormatTests(AgcDriver::VulkanDevice& device, bool half) {
+    struct Registration {
+        void* data;
+        Registration(void* data, std::size_t bytes) : data(data) { GuestAllocations::Mutation().Add(data, bytes, true, true, true); }
+        ~Registration() { GuestAllocations::Mutation().Remove(data); }
+    } registeredTexels(StoreFormatTexels.data(), sizeof(StoreFormatTexels)), registeredSecond(StoreFormatSecondTexels.data(), sizeof(StoreFormatSecondTexels)), registeredValues(StoreFormatValues.data(), sizeof(StoreFormatValues));
+    constexpr std::array<std::uint32_t, 26> formats{30u, 34u, 36u, 37u, 41u, 43u, 44u, 48u, 133u, 134u, 135u, 136u, 6u, 12u, 19u, 21u, 28u, 61u, 63u, 70u, 76u, 13u, 29u, 71u, 20u, 22u};
+    constexpr std::array<std::uint32_t, 4> swizzles{0xf2eu, 0x24cu, 0x977u, 0x3acu};
+    constexpr std::array<std::uint32_t, 32> edges{
+        0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x3f000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u,
+        0xffc12345u, 0x00000001u, 0x807fffffu, 0x477fe000u, 0x477ff000u, 0x38800000u, 0x387fc000u, 0x33000001u,
+        0x7fffffffu, 0xffffffffu, 0x000003ffu, 0x00000400u, 0xffffff80u, 0xffffff7fu, 0x3b008081u, 0x3d042108u,
+        0x3dcccccdu, 0x3c909091u, 0x3e99999au, 0xbefbf7f0u, 0x3d112245u, 0x3c004101u, 0xbd112245u, 0xbc004101u,
+    };
+    std::uint32_t random = 0x2545f491u;
+    const auto next = [&] {
+        random ^= random << 13u;
+        random ^= random >> 17u;
+        random ^= random << 5u;
+        return random;
+    };
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        for (std::uint32_t component = 0; component < 4u; ++component) {
+            const auto index = lane * 4u + component;
+            StoreFormatValues[index] = lane < edges.size() ? edges[(lane + component * 7u) % edges.size()] : lane < 48u ? std::bit_cast<std::uint32_t>(static_cast<float>(next() >> 8u) / 16777216.0f) : next();
+        }
+    }
+    const auto saved = Srt;
+    const auto values = Buffer(StoreFormatValues.data(), static_cast<std::uint32_t>(sizeof(StoreFormatValues)));
+    const auto table = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
+    std::copy(table.begin(), table.end(), Srt.begin());
+    std::copy(keys.begin(), keys.end(), Srt.begin() + 4);
+    std::copy(values.begin(), values.end(), Srt.begin() + 12);
+    std::fill(Table.begin(), Table.end(), 0u);
+    Keys = {};
+    std::uint32_t compared = 0;
+    for (const auto dmask : {0xfu, 0x5u}) {
+        alignas(256) static std::array<std::array<std::uint32_t, 32>, 4> programs{};
+        const auto slot = dmask == 0x5u ? 2u : 0u;
+        const auto run = [&](bool fromTable, std::uint32_t groups = 1u) {
+            const auto program = StoreFormatProgram(fromTable, half, dmask);
+            auto& storage = programs[slot + (fromTable ? 1u : 0u)];
+            std::copy(program.begin(), program.end(), storage.begin());
+            const std::span<const std::uint32_t> span(storage.data(), program.size());
+            const std::array<ShaderRecompiler::MemoryRegion, 4> memory{{
+                {reinterpret_cast<std::uintptr_t>(span.data()), std::as_bytes(span)},
+                {reinterpret_cast<std::uintptr_t>(Srt.data()), std::as_bytes(std::span(Srt))},
+                {reinterpret_cast<std::uintptr_t>(Table.data()), std::as_bytes(std::span(Table))},
+                {reinterpret_cast<std::uintptr_t>(Keys.data()), std::as_bytes(std::span(Keys))},
+            }};
+            StoreFormatTexels.fill(0xa5u);
+            StoreFormatSecondTexels.fill(0xa5u);
+            const auto outcome = Execute(device, span, Srt.data(), memory, groups, Lanes, 64u);
+            AgcDriver::Graphics::StorageTexture::FlushAllPending("image table store format test");
+            device.WaitIdle();
+            Require(!Faulted(outcome), "image table store formats: a store faulted:\n" + outcome.log);
+            if (fromTable) Require(outcome.imageTableCount != 0u, "image table store formats: the table store bound no storage table");
+            else Require(outcome.imageTableCount == 0u, "image table store formats: the direct store went through a table");
+            return StoreFormatTexels;
+        };
+        const auto bind = [&](std::uint32_t record, const std::array<std::uint32_t, 4>& image) {
+            SetWideRecord(record, image);
+            std::fill(Srt.begin() + 16, Srt.begin() + 24, 0u);
+            std::copy(image.begin(), image.end(), Srt.begin() + 16);
+        };
+        const auto same = [&](const std::string& what, const auto& direct, const auto& stored) {
+            Require(std::ranges::any_of(direct, [](std::uint8_t byte) { return byte != 0xa5u; }), what + ": the direct store wrote nothing");
+            for (std::size_t byte = 0; byte < direct.size(); ++byte) Require(direct[byte] == stored[byte], what + ": byte " + std::to_string(byte) + " is " + Hex(stored[byte]) + " through a table and " + Hex(direct[byte]) + " direct");
+            ++compared;
+        };
+        const auto name = [&](std::uint32_t format, std::uint32_t selectors) {
+            return "image table store formats: format " + std::to_string(format) + " swizzle " + Hex(selectors) + " dmask " + std::to_string(dmask) + (half ? " d16" : "");
+        };
+        const auto withSelectors = [](std::array<std::uint32_t, 4> image, std::uint32_t selectors) {
+            image[3] = (image[3] & ~0xfffu) | selectors;
+            return image;
+        };
+        for (std::size_t index = 0; index < formats.size(); ++index) {
+            const auto format = formats[index];
+            const auto swizzle = dmask == 0xfu ? 0xfacu : swizzles[index % swizzles.size()];
+            const auto type = dmask == 0xfu ? Type2D : index % 2u == 0u ? Type1D : Type2DArray;
+            const bool threeChannels = format == 30u || format == 36u || format == 37u || format == 43u;
+            auto selectors = swizzle;
+            for (std::uint32_t component = 0; threeChannels && component < 4u; ++component) {
+                if (((selectors >> (component * 3u)) & 7u) == 7u) selectors ^= 6u << (component * 3u);
+            }
+            auto image = Image(StoreFormatTexels.data(), format, type);
+            if (type == Type1D) image[2] &= ~(0x3fffu << 14u);
+            image[3] = (image[3] & ~0xfffu) | selectors;
+            bind(0u, image);
+            const auto direct = run(false);
+            same(name(format, selectors) + " type " + std::to_string(type), direct, run(true));
+        }
+        for (const auto format : {1u, 2u, 7u, 8u, 14u, 15u, 23u, 24u, 56u, 57u, 65u, 66u}) {
+            const auto channels = format < 14u ? 0x204u : format < 56u ? 0x22cu : 0xfacu;
+            bind(0u, withSelectors(Image(StoreFormatTexels.data(), format), channels));
+            const auto direct = run(false);
+            same(name(format, channels), direct, run(true));
+        }
+        if (half) continue;
+        for (const auto format : {6u, 22u, 19u, 29u, 61u, 70u, 76u}) {
+            for (const auto selectors : {0xfacu, 0x3acu, 0xf2eu, 0x22cu, 0x004u, 0x204u, 0x225u, 0xfa5u, 0x205u, 0x3a8u, 0x977u, 0xe29u, 0xf35u, 0x07eu}) {
+                bind(0u, withSelectors(Image(StoreFormatTexels.data(), format), selectors));
+                const auto direct = run(false);
+                same(name(format, selectors), direct, run(true));
+            }
+        }
+        struct Record {
+            std::uint32_t format = 0;
+            std::uint32_t selectors = 0;
+        };
+        for (const auto& [first, second] : {std::pair{Record{61u, 0x3acu}, Record{19u, 0xfacu}}, std::pair{Record{76u, 0x3acu}, Record{22u, 0xf35u}}, std::pair{Record{29u, 0xfacu}, Record{70u, 0xf35u}}, std::pair{Record{56u, 0xfacu}, Record{22u, 0x204u}}, std::pair{Record{57u, 0xfacu}, Record{65u, 0xfacu}}}) {
+            bind(0u, withSelectors(Image(StoreFormatTexels.data(), second.format), second.selectors));
+            const auto directSecond = run(false);
+            bind(0u, withSelectors(Image(StoreFormatTexels.data(), first.format), first.selectors));
+            const auto directFirst = run(false);
+            SetWideRecord(1u, withSelectors(Image(StoreFormatSecondTexels.data(), second.format), second.selectors));
+            Keys[1] = 1u;
+            const auto stored = run(true, 2u);
+            same(name(first.format, first.selectors) + " beside format " + std::to_string(second.format), directFirst, stored);
+            same(name(second.format, second.selectors) + " beside format " + std::to_string(first.format), directSecond, StoreFormatSecondTexels);
+            Keys[1] = 0u;
+            SetWideRecord(1u, {});
+        }
+    }
+    Srt = saved;
+    std::printf("image table store formats: %u stores match\n", compared);
 }
 
 void RunAtomicTests(AgcDriver::VulkanDevice& device) {
@@ -5992,6 +6137,14 @@ int main(int argc, char** argv) {
             }
             if (SkipOnLlvmpipe(*device, "the texture service refreshes the sampled texture before present, so no draw samples the old data")) return VulkanTestSkipped;
             RunLazyAliasWrite(*device);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--store-formats") == 0) {
+            RunStoreFormatTests(*device, false);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--store-formats-d16") == 0) {
+            RunStoreFormatTests(*device, true);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--lazy-sampler-table") == 0) {
