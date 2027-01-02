@@ -3,6 +3,7 @@
 #include "ConverterCallbacks.h"
 #include "DecodeCallbacks.h"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceJxr/include/GuidExports.hpp"
 #include <cerrno>
 #include <cstddef>
@@ -298,12 +299,20 @@ std::int64_t APS5_VABI PKImageDecode_Release_nid_postfix(void** decoder) {
     errno = readErrno;
     if (!copied || !guestDecoder) throw std::invalid_argument("PKImageDecode_Release requires a decoder");
     if (!JxrDecodeHasClose_nid_no_patch(guestDecoder)) throw std::invalid_argument("PKImageDecode_Release requires a stream Close callback when the decoder owns its stream");
-    void* cleared = nullptr;
+    const int checkErrno = errno;
+    bool writable;
+    {
+        const GuestArena::HostWrite guard(decoder, sizeof(guestDecoder));
+        writable = guard.Open() && GuestWritable_nid_no_patch(decoder, sizeof(guestDecoder));
+    }
+    errno = checkErrno;
+    if (!writable) throw std::invalid_argument("PKImageDecode_Release requires a writable decoder pointer");
+    const auto result = JxrDecodeRelease_nid_no_patch(&guestDecoder);
     const int writeErrno = errno;
-    const bool clearedOk = GuestCopyOut_nid_no_patch(decoder, &cleared, sizeof(cleared));
+    const bool clearedOk = GuestCopyOut_nid_no_patch(decoder, &guestDecoder, sizeof(guestDecoder));
     errno = writeErrno;
     if (!clearedOk) throw std::invalid_argument("PKImageDecode_Release requires a writable decoder pointer");
-    return JxrDecodeRelease_nid_no_patch(&guestDecoder);
+    return result;
 }
 
 std::int64_t APS5_VABI PKImageDecode_Create_nid_postfix(void** decoder) {

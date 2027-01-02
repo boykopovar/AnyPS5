@@ -998,10 +998,12 @@ std::int64_t APS5_VABI MockFailingGetPosition(Jxr::Stream*, std::size_t* pos) {
 
 int streamCloseCount = 0;
 int freesAtClose = -1;
+void* ownedDecoder = nullptr;
 Jxr::Stream* closedStreamPointer = nullptr;
 Jxr::Stream** closeArgument = nullptr;
 
 std::int64_t RecordClose(Jxr::Stream** stream, std::int64_t result) {
+    Require(ownedDecoder != nullptr);
     ++streamCloseCount;
     freesAtClose = frees;
     closeArgument = stream;
@@ -1183,15 +1185,15 @@ void TestDecodeRelease() {
     Require(borrowed == nullptr && frees == freesBefore + 1 && streamCloseCount == 0);
 
     for (const auto closeFunction : {&MockClose, &MockFailingClose}) {
-        void* owned = NewDecoder();
+        ownedDecoder = NewDecoder();
         Jxr::Stream stream{};
         stream.close = closeFunction;
-        JxrDecodeFixtureSetStream_nid_no_patch(owned, &stream, 1);
-        auto* const streamAddress = static_cast<Jxr::Stream**>(JxrDecodeFixtureStreamAddress_nid_no_patch(owned));
+        JxrDecodeFixtureSetStream_nid_no_patch(ownedDecoder, &stream, 1);
+        auto* const streamAddress = static_cast<Jxr::Stream**>(JxrDecodeFixtureStreamAddress_nid_no_patch(ownedDecoder));
         freesBefore = frees;
         streamCloseCount = 0;
-        Require(PKImageDecode_Release_nid_postfix(&owned) == 0);
-        Require(owned == nullptr);
+        Require(PKImageDecode_Release_nid_postfix(&ownedDecoder) == 0);
+        Require(ownedDecoder == nullptr);
         Require(streamCloseCount == 1 && closedStreamPointer == &stream && closeArgument == streamAddress);
         Require(freesAtClose == freesBefore && frees == freesBefore + 1);
     }
