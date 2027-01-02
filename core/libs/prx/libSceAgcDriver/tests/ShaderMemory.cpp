@@ -16187,7 +16187,7 @@ void verifyBdaReadFallbackFunctions() {
     alignas(256) static std::array<std::uint32_t, 32> output{};
     const auto outputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
     const std::array<std::uint32_t, 8> userData{0x10000000u, 0u, 0u, 0u, static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), 128u, 0x01016facu};
-    const auto compile = [&](std::uint32_t loads, bool barrier, bool coherent, std::uint32_t stride, bool shared) -> SharedSpirv::Lease {
+    const auto compile = [&](std::uint32_t loads, bool barrier, bool coherent, std::uint32_t stride, std::uint32_t sharedReads) -> SharedSpirv::Lease {
         std::vector<std::uint32_t> code{0x7e020200u, 0x7e040201u};
         for (std::uint32_t load = 0; load < loads; ++load) {
             code.push_back(0xdc308000u | (coherent ? 0x10000u : 0u) | (stride * load + 4u));
@@ -16206,7 +16206,7 @@ void verifyBdaReadFallbackFunctions() {
         request.target.vulkanVersion = 0x00401000u;
         request.target.spirvVersion = 0x00010300u;
         request.target.subgroupSize = 32;
-        request.target.sharedBdaSpanLookup = shared;
+        request.target.sharedBdaSpanLookupReads = sharedReads;
         request.target.bdaAbiVersion = BdaAbi::Version;
         request.target.supportedCapabilities = capabilities;
         request.target.supportedExtensions = extensions;
@@ -16215,6 +16215,9 @@ void verifyBdaReadFallbackFunctions() {
         request.useCache = false;
         return Recompile(request).spirv.Words();
     };
+    const auto separate = compile(5u, false, false, 32u, 0u);
+    require(compile(5u, false, false, 32u, 6u) == separate, "BDA read functions: a shader with fewer span reads than the target's limit shares their lookup");
+    require(compile(5u, false, false, 32u, 5u) != separate, "BDA read functions: a shader with as many span reads as the target's limit does not share their lookup");
     for (const auto& [barrier, shared] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
         for (const bool coherent : {false, true}) {
             const bool split = coherent || !shared;

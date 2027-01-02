@@ -201,7 +201,7 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
         {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0u, {}},
         {wave, 0u, userData, compute, std::nullopt, std::nullopt, regions},
         device.ComputeTarget(32), {0u, 0u, 0u, 128u}};
-    if (sharedLookup) request.target.sharedBdaSpanLookup = *sharedLookup;
+    if (sharedLookup) request.target.sharedBdaSpanLookupReads = *sharedLookup ? 1u : 0u;
     request.useCache = false;
     const auto shader = ShaderRecompiler::Recompile(request);
     if (checkSpan) Require(HasVectorSpan(shader.spirv, (1u << components) - 1u), "runtime buffer vector load was split into one span lookup per component");

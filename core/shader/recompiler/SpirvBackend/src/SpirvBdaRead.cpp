@@ -456,7 +456,18 @@ std::uint32_t DefineSharedBdaSpanReadFunction(SpirvEmitterState& state, std::uin
 }
 
 bool SharesBdaSpanLookup(const SpirvEmitterState& state) {
-    return state.sharedBdaSpanLookup && state.bdaProbeFunction != 0u;
+    if (state.sharedBdaSpanLookupReads == 0u || state.bdaProbeFunction == 0u) return false;
+    const auto sites = BdaReadSites(state);
+    auto reads = std::ranges::count_if(sites, [&](const IrValue* inst) { return !BdaCoherent(state, *inst); });
+    const auto& memory = state.program.Resources().memoryInfo;
+    for (const auto* block : state.program.BlockOrder()) {
+        reads += std::ranges::count_if(block->Instructions(), [&](const IrValue* inst) {
+            if (BufferAccessOf(inst->Opcode()) != BufferAccess::Read) return false;
+            const auto index = inst->Flags<MemoryFlags>().index;
+            return index < memory.size() && memory[index].gpuDescriptor && !memory[index].planningOnly && !BdaCoherent(state, *inst);
+        });
+    }
+    return std::cmp_greater_equal(reads, state.sharedBdaSpanLookupReads);
 }
 
 void DefineBdaDwordReadFunctions(SpirvEmitterState& state) {

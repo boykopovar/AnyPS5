@@ -236,8 +236,8 @@ int main() {
         std::uint32_t faultingWrites = 0u;
         for (const bool sharedLookup : {false, true}) {
             if (sharedLookup && device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY) continue;
-            native.sharedBdaSpanLookup = sharedLookup;
-            split.sharedBdaSpanLookup = sharedLookup;
+            native.sharedBdaSpanLookupReads = sharedLookup ? 1u : 0u;
+            split.sharedBdaSpanLookupReads = sharedLookup ? 1u : 0u;
             for (const bool coherent : {false, true}) {
                 if (sharedLookup && coherent) continue;
                 for (const bool barrier : {false, true}) {
