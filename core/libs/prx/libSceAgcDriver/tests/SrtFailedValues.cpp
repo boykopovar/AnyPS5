@@ -1,4 +1,5 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
+#include "Optimization/SrtWalker/SrtDescriptorEvaluation.hpp"
 #include "Optimization/SrtWalker/SrtEvaluator.hpp"
 
 #include <cstdint>
@@ -158,6 +159,45 @@ void NullRootIsCountedWhereItFails() {
     }
 }
 
+void SkippedReadIsNotMissed() {
+    for (const bool taken : {false, true}) {
+        for (const bool recorded : {false, true}) {
+            Plan program;
+            auto& plan = program.plan;
+            auto* read = program.Read(program.Read(program.Word(PointerAddress)));
+            plan.srtReads = {{read, 0u}};
+            plan.srtPlanComplete = true;
+            plan.descriptorSources.resize(1);
+            plan.descriptorSources[0].dwordCount = 1u;
+            plan.descriptorSources[0].dwords[0] = recorded ? read : program.Read(program.Read(program.Word(PointerAddress + 4u)));
+            plan.controlFlow.resize(3);
+            plan.controlFlow[0].condition = program.Emit(IrOpcode::IEqual32, IrType::Bool, {program.Word(taken ? 1u : 0u), program.Word(1u)});
+            plan.controlFlow[0].successors = {1u, 2u};
+            plan.controlFlow[1].flatSlots = {0u};
+            plan.controlFlow[1].successors = {2u};
+            plan.controlFlow[2].sources = {0u};
+            Guest guest;
+            guest.mapped = false;
+            auto runtime = RuntimeOf(guest);
+            runtime.readSpecializationMemory = &ReadWord;
+            const std::vector<std::uint32_t> sources {0u};
+            std::vector<DescriptorValue> results;
+            std::vector<std::uint32_t> flat;
+            std::vector<std::uint8_t> active;
+            std::vector<SrtReadPoison> poison;
+            const bool evaluated = Detail::EvaluateRuntimeSourcesImpl(plan, sources, runtime, results, flat, true, {}, active, &poison);
+            const auto which = std::string(taken ? "a taken" : "a skipped") + " block's read, " + (recorded ? "recorded" : "not recorded") + " by the descriptor's slot";
+            Require(evaluated == recorded, which + ": " + (evaluated ? "the capture was accepted" : Detail::RuntimeSourceFailureReason()));
+            if (!evaluated) {
+                Require(Detail::RuntimeSourceFailureReason().ends_with("which no flat SRT slot records"), which + ": " + Detail::RuntimeSourceFailureReason());
+                continue;
+            }
+            Require(results.size() == 1u && results[0].dwords[0] == 0u && flat.size() == 1u && flat[0] == 0u, which + ": the words are not zero");
+            Require(poison == (taken ? std::vector<SrtReadPoison>{{0u, ReadPc, PointerWord & ~3u}} : std::vector<SrtReadPoison>{}), which + ": " + std::to_string(poison.size()) + " faults");
+        }
+    }
+}
+
 }
 
 int main() {
@@ -166,6 +206,7 @@ int main() {
         RefusedReadIsTriedOncePerWalk();
         NullRootIsCountedWhereItFails();
         LaneMasksAreWalkedOnce();
+        SkippedReadIsNotMissed();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

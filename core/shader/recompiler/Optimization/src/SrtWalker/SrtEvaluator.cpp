@@ -293,7 +293,7 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
         const auto relative = (immediate & ~std::int64_t {3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(offset) & ~3u);
         if (!AddSignedAddress(base & ~std::uint64_t {3}, relative, address)) {
             if (_inaccessible != nullptr && _runtime.accessible != nullptr && LoadedFromMemoryNode(handle)) {
-                NoteInaccessible({true, inst.template Flags<MemoryFlags>().pc, ((base & ~std::uint64_t {3}) + static_cast<std::uint64_t>(relative)) & AddressMask});
+                NoteInaccessible({true, inst.template Flags<MemoryFlags>().pc, ((base & ~std::uint64_t {3}) + static_cast<std::uint64_t>(relative)) & AddressMask, inst.Identity()});
             }
             return false;
         }
@@ -305,7 +305,7 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
     }
     if (_runtime.userDataUse != nullptr) _runtime.userDataUse->reads.emplace_back(address, origin);
     if (_inaccessible != nullptr && _runtime.accessible != nullptr && !_runtime.accessible(_runtime.userContext, address, sizeof(std::uint32_t)) && LoadedFromMemoryNode(handle)) {
-        NoteInaccessible({true, inst.template Flags<MemoryFlags>().pc, address});
+        NoteInaccessible({true, inst.template Flags<MemoryFlags>().pc, address, inst.Identity()});
         return false;
     }
     if (auto* trace = _runtime.readTrace; trace != nullptr) {
