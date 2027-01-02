@@ -20,6 +20,7 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -192,6 +193,10 @@ void* GuestLibraryField(GuestLibrary* library, TField GuestLibrary::* field) {
     static const GuestLibrary layoutSample{};
     const auto offset = reinterpret_cast<std::uintptr_t>(&(layoutSample.*field)) - reinterpret_cast<std::uintptr_t>(&layoutSample);
     return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(library) + offset);
+}
+
+void* GuestFaceField(GuestFaceRec* face, std::size_t offset) {
+    return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(face) + offset);
 }
 
 FT_Library ReadGuestLibraryHost(GuestLibrary* library, const char* function) {
@@ -572,10 +577,24 @@ int APS5_VABI FT_Attach_File_nid_postfix(GuestFaceRec* face, const char* filepat
     const FT_Face host = owner->host;
     const FT_Error error = FT_Attach_Stream(host, &native);
     if (error == 0) {
-        face->face_flags = host->face_flags;
-        face->bbox = {host->bbox.xMin, host->bbox.yMin, host->bbox.xMax, host->bbox.yMax};
-        face->ascender = host->ascender;
-        face->descender = host->descender;
+        const std::int64_t faceFlags = host->face_flags;
+        const GuestBBox bbox{host->bbox.xMin, host->bbox.yMin, host->bbox.xMax, host->bbox.yMax};
+        const std::int16_t ascender = host->ascender;
+        const std::int16_t descender = host->descender;
+        void* const faceFlagsField = GuestFaceField(face, offsetof(GuestFaceRec, face_flags));
+        void* const bboxField = GuestFaceField(face, offsetof(GuestFaceRec, bbox));
+        void* const ascenderField = GuestFaceField(face, offsetof(GuestFaceRec, ascender));
+        void* const descenderField = GuestFaceField(face, offsetof(GuestFaceRec, descender));
+        RequireGuestWritable(faceFlagsField, sizeof(faceFlags), __func__);
+        RequireGuestWritable(bboxField, sizeof(bbox), __func__);
+        RequireGuestWritable(ascenderField, sizeof(ascender), __func__);
+        RequireGuestWritable(descenderField, sizeof(descender), __func__);
+        if (!CopyGuestOut(faceFlagsField, &faceFlags, sizeof(faceFlags)) ||
+            !CopyGuestOut(bboxField, &bbox, sizeof(bbox)) ||
+            !CopyGuestOut(ascenderField, &ascender, sizeof(ascender)) ||
+            !CopyGuestOut(descenderField, &descender, sizeof(descender))) {
+            GuestFault_nid_no_patch(__func__);
+        }
     }
     return error;
 }

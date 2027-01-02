@@ -1,18 +1,31 @@
 #include "FontFixture.hpp"
+#include "GuardedBuffer.hpp"
 #include "Type1Fixture.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <array>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -59,6 +72,103 @@ struct FacePair {
     }
 };
 
+static bool FaultsAs(const char* function, auto call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return errno == 71 && std::string(error.what()).starts_with(std::string(function) + " called with an input the console module faults on");
+    }
+    return false;
+}
+
+static std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    return static_cast<std::size_t>(size);
+#endif
+}
+
+static void ProtectPage(void* address, std::size_t size, bool writable) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(address, size, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(address, size, writable ? (PROT_READ | PROT_WRITE) : PROT_READ) == 0);
+#endif
+}
+
+static void CheckSplitFacePage(std::size_t pageOffset) {
+    Require(pageOffset % alignof(GuestFaceRec) == 0);
+    FacePair pair(Type1Fixture::Font());
+    GuardedBuffer guarded;
+    guarded.ReadableAfter();
+    const std::size_t page = PageSize();
+    auto* const boundary = guarded.At<unsigned char>(1) + 1;
+    auto* const writableHalf = boundary - pageOffset;
+    auto* const copy = reinterpret_cast<GuestFaceRec*>(writableHalf);
+    ProtectPage(boundary, page, true);
+    std::memcpy(writableHalf, &pair.guest.rec, sizeof(GuestFaceRec));
+    std::array<unsigned char, sizeof(GuestFaceRec)> before{};
+    std::memcpy(before.data(), writableHalf, before.size());
+    ProtectPage(boundary, page, false);
+    Require(FaultsAs("FT_Attach_File_nid_postfix", [&] { FT_Attach_File_nid_postfix(copy, "/app0/fixture.afm"); }));
+    Require(std::memcmp(before.data(), writableHalf, pageOffset) == 0);
+    Require(std::memcmp(before.data() + pageOffset, boundary, sizeof(GuestFaceRec) - pageOffset) == 0);
+}
+
+static void CheckGuardedFaceWrites(const std::string& nativePath) {
+    {
+        FacePair pair(Type1Fixture::Font());
+        GuardedBuffer guarded;
+        auto* copy = guarded.Front<GuestFaceRec>();
+        *copy = pair.guest.rec;
+        std::array<unsigned char, sizeof(GuestFaceRec)> before{};
+        std::memcpy(before.data(), copy, before.size());
+        guarded.ReadOnly();
+        Require(FT_Attach_File_nid_postfix(copy, "/app0/missing.afm") == FT_Err_Cannot_Open_Resource);
+        Require(std::memcmp(before.data(), copy, before.size()) == 0);
+        Require(FaultsAs("FT_Attach_File_nid_postfix", [&] { FT_Attach_File_nid_postfix(copy, "/app0/fixture.afm"); }));
+        Require(std::memcmp(before.data(), copy, before.size()) == 0);
+    }
+    {
+        FacePair pair(FontFixture::BuildFont(3, {}));
+        GuardedBuffer guarded;
+        auto* copy = guarded.Front<GuestFaceRec>();
+        *copy = pair.guest.rec;
+        std::array<unsigned char, sizeof(GuestFaceRec)> before{};
+        std::memcpy(before.data(), copy, before.size());
+        guarded.ReadOnly();
+        Require(FT_Attach_File_nid_postfix(copy, "/app0/fixture.afm") == FT_Attach_File(pair.oracle, nativePath.c_str()));
+        Require(std::memcmp(before.data(), copy, before.size()) == 0);
+    }
+    static_assert(offsetof(GuestFaceRec, units_per_EM) % alignof(GuestFaceRec) == 0);
+    static_assert(offsetof(GuestFaceRec, bbox) + sizeof(GuestBBox) <= offsetof(GuestFaceRec, units_per_EM));
+    static_assert(offsetof(GuestFaceRec, ascender) >= offsetof(GuestFaceRec, units_per_EM));
+    CheckSplitFacePage(offsetof(GuestFaceRec, units_per_EM));
+    static_assert((offsetof(GuestFaceRec, bbox) + sizeof(std::int64_t)) % alignof(GuestFaceRec) == 0);
+    CheckSplitFacePage(offsetof(GuestFaceRec, bbox) + sizeof(std::int64_t));
+    {
+        FacePair pair(Type1Fixture::Font());
+        GuardedBuffer guarded;
+        auto* copy = guarded.Front<GuestFaceRec>();
+        *copy = pair.guest.rec;
+        errno = 71;
+        const FT_Error actual = FT_Attach_File_nid_postfix(copy, "/app0/fixture.afm");
+        Require(errno == 71);
+        Require(actual == FT_Attach_File(pair.oracle, nativePath.c_str()));
+        Require(copy->face_flags == pair.oracle->face_flags);
+        Require(copy->bbox.xMin == pair.oracle->bbox.xMin && copy->bbox.yMin == pair.oracle->bbox.yMin);
+        Require(copy->bbox.xMax == pair.oracle->bbox.xMax && copy->bbox.yMax == pair.oracle->bbox.yMax);
+        Require(copy->ascender == pair.oracle->ascender && copy->descender == pair.oracle->descender);
+    }
+}
+
 int main() {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-freetype-attach-" + std::to_string(std::random_device{}()));
     Require(std::filesystem::create_directory(root));
@@ -101,6 +211,7 @@ int main() {
     Require(FT_Attach_File_nid_postfix(nullptr, "/app0/fixture.afm") == FT_Attach_File(nullptr, nativePath.c_str()));
     GuestFaceRec empty{};
     Require(FT_Attach_File_nid_postfix(&empty, "/app0/fixture.afm") == FT_Attach_File(nullptr, nativePath.c_str()));
+    CheckGuardedFaceWrites(nativePath);
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
 }
