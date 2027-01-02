@@ -663,12 +663,17 @@ def report(argv):
             rows = source_locations(nids)
         except (OSError, ValueError) as error:
             parser.error(str(error))
+        unmatched_nids = sorted(nids - {row["nid"] for row in rows})
         if args.json:
-            print(json.dumps({"locations": rows}, indent=1))
+            print(json.dumps({"locations": rows, "unmatched_nids": unmatched_nids}, indent=1))
         else:
             print("%-12s %-40s %s" % ("NID", "SOURCE NAME", "PATH"))
             for row in rows:
                 print("%-12s %-40s %s" % (row["nid"], row["name"], row["path"]))
+            if unmatched_nids:
+                print("\nUnmatched NIDs (not found in scanned sources):")
+                for nid in unmatched_nids:
+                    print(nid)
         return 0
     if requested_options & {"--name", "--symbol", "--from-file"}:
         try:

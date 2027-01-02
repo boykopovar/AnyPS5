@@ -1035,6 +1035,45 @@ int APS5_VABI sceReal() { return 0; }
 
 
 class SourceLocationTests(unittest.TestCase):
+    def test_where_reports_unmatched_nids_after_deduplicating_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prx = root / "core/libs/prx"
+            locations = (
+                prx / "libExample/Export.cpp",
+                prx / "libOther/Export.cpp",
+            )
+            for path in locations:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('APS5_EXPORT("3gQncidodmw", CameraImage);\n', encoding="utf-8")
+
+            arguments = ["--where", "--nid", "3gQncidodmw", "3gQncidodmw#lib", "AAAAAAAAAAA", "AAAAAAAAAAA", "--json"]
+            output = io.StringIO()
+            with patch.object(nid_names, "ROOT", root), patch.object(nid_names, "PRX", prx), \
+                    patch.object(nid_names, "load_db", side_effect=AssertionError("unexpected database")), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(nid_names.main(arguments), 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(len(report["locations"]), 2)
+            self.assertEqual({row["path"] for row in report["locations"]}, {
+                "core/libs/prx/libExample/Export.cpp", "core/libs/prx/libOther/Export.cpp"})
+            self.assertEqual(report["unmatched_nids"], ["AAAAAAAAAAA"])
+
+            output = io.StringIO()
+            with patch.object(nid_names, "ROOT", root), patch.object(nid_names, "PRX", prx), \
+                    patch.object(nid_names, "load_db", side_effect=AssertionError("unexpected database")), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(nid_names.main(["--where", "--nid", "3gQncidodmw"]), 0)
+            self.assertNotIn("Unmatched NIDs", output.getvalue())
+
+            output = io.StringIO()
+            with patch.object(nid_names, "ROOT", root), patch.object(nid_names, "PRX", prx), \
+                    patch.object(nid_names, "load_db", side_effect=AssertionError("unexpected database")), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(nid_names.main(arguments[:-1]), 0)
+            self.assertIn("Unmatched NIDs (not found in scanned sources):", output.getvalue())
+            self.assertIn("AAAAAAAAAAA", output.getvalue())
+
     def test_lookup_finds_named_and_explicit_aliases_without_database(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
