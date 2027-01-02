@@ -147,6 +147,9 @@ struct GuestClockPause {
     unsigned depth = 0;
     std::array<EndedPause, 64> ended{};
     std::size_t endedCount = 0;
+    unsigned immediateDepth = 0;
+    std::uint64_t pipelineStopNanos = 0;
+    std::uint64_t pipelineStopTicks = 0;
     GuestDeadlineWatch* deadlines = nullptr;
     std::atomic<std::uint64_t> sequence{0};
     std::atomic<bool> paused{false};
@@ -249,10 +252,25 @@ bool HoldSleepsForHostStalls() {
 
 }
 
+static constexpr std::uint64_t DEFAULT_PIPELINE_HOLD_DELAY_NANOS = 100000000ULL;
+
+static const std::optional<std::uint64_t>& PipelineHoldDelayNanos() {
+    static const std::optional<std::uint64_t> delay = []() -> std::optional<std::uint64_t> {
+        const auto* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
+        if (value == nullptr) return DEFAULT_PIPELINE_HOLD_DELAY_NANOS;
+        if (std::strcmp(value, "1") == 0) return 0;
+        return std::nullopt;
+    }();
+    return delay;
+}
+
+static std::uint64_t HeldAt(const std::atomic<bool>& paused, const std::atomic<std::uint64_t>& limit, std::uint64_t running) {
+    return paused.load() ? std::min(running, limit.load()) : running;
+}
+
 static bool PauseEnabled() {
     static const bool enabled = [] {
-        const auto* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
-        if (value != nullptr && std::strcmp(value, "1") == 0) return true;
+        if (PipelineHoldDelayNanos().has_value()) return true;
         const auto* capture = std::getenv("APS5_FRAME_CAPTURE");
         return capture != nullptr && *capture != 0;
     }();
@@ -268,7 +286,7 @@ static std::uint64_t PausedRawMonotonicNanos() {
             _mm_pause();
             continue;
         }
-        const auto now = pause.paused.load() ? pause.pausedAt.load() : RawMonotonicNanos() - pause.pausedNanos.load();
+        const auto now = HeldAt(pause.paused, pause.pausedAt, RawMonotonicNanos() - pause.pausedNanos.load());
         if (pause.sequence.load() == sequence) return now;
     }
 }
@@ -290,6 +308,10 @@ static auto ReadTogether(TOuter outer, TInner inner) {
     return closest;
 }
 
+static std::uint64_t PausedSoFar(std::uint64_t raw, std::uint64_t pausedAt, std::uint64_t before) {
+    return raw - before > pausedAt ? raw - pausedAt : before;
+}
+
 static std::uint64_t OrderedTsc() {
     _mm_lfence();
     const auto ticks = GuestCpu::ReadTsc();
@@ -305,7 +327,7 @@ static std::uint64_t PausedTsc() {
             _mm_pause();
             continue;
         }
-        const auto now = pause.paused.load() ? pause.pausedAtTicks.load() : OrderedTsc() - pause.pausedTicks.load();
+        const auto now = HeldAt(pause.paused, pause.pausedAtTicks, OrderedTsc() - pause.pausedTicks.load());
         if (pause.sequence.load() == sequence) return now;
     }
 }
@@ -325,23 +347,98 @@ extern "C" bool KernelGuestClockPauseEnabled_nid_no_patch() {
     return PauseEnabled();
 }
 
-extern "C" void KernelPauseGuestClock_nid_no_patch() {
-    if (!PauseEnabled()) return;
-    auto& pause = ClockPause();
-    std::lock_guard lock(pause.mutex);
-    if (pause.depth++ != 0) return;
-    pause.generation.fetch_add(1);
-    pause.sequence.fetch_add(1);
-    pause.pausedAt.store(RawMonotonicNanos() - pause.pausedNanos.load());
-    pause.pausedAtTicks.store(OrderedTsc() - pause.pausedTicks.load());
-    pause.paused.store(true);
-    pause.sequence.fetch_add(1);
+static void MarkPassedDeadlines(GuestClockPause& pause) {
     const auto pausedAt = pause.pausedAt.load();
     for (auto* watch = pause.deadlines; watch != nullptr; watch = watch->next) {
         if (watch->passed || watch->deadline > pausedAt) continue;
         watch->passed = true;
         watch->pausedAtDeadline = pause.pausedNanos.load();
     }
+}
+
+static void ClearFutureDeadlines(GuestClockPause& pause) {
+    const auto pausedAt = pause.pausedAt.load();
+    for (auto* watch = pause.deadlines; watch != nullptr; watch = watch->next) {
+        if (watch->deadline > pausedAt) watch->passed = false;
+    }
+}
+
+static void StartGuestClockPause(GuestClockPause& pause, std::uint64_t delayNanos, std::uint64_t delayTicks) {
+    pause.generation.fetch_add(1);
+    pause.sequence.fetch_add(1);
+    pause.pausedAt.store(RawMonotonicNanos() - pause.pausedNanos.load() + delayNanos);
+    pause.pausedAtTicks.store(OrderedTsc() - pause.pausedTicks.load() + delayTicks);
+    pause.paused.store(true);
+    pause.sequence.fetch_add(1);
+    ClearFutureDeadlines(pause);
+    MarkPassedDeadlines(pause);
+}
+
+static void StopGuestClockNow(GuestClockPause& pause) {
+    pause.sequence.fetch_add(1);
+    pause.pausedAt.store(std::min(pause.pausedAt.load(), RawMonotonicNanos() - pause.pausedNanos.load()));
+    pause.pausedAtTicks.store(std::min(pause.pausedAtTicks.load(), OrderedTsc() - pause.pausedTicks.load()));
+    pause.sequence.fetch_add(1);
+    ClearFutureDeadlines(pause);
+}
+
+static void NoteEndedPause(GuestClockPause& pause, std::uint64_t now) {
+    const auto before = pause.pausedNanos.load();
+    const auto begin = pause.pausedAt.load() + before;
+    if (now > begin) pause.ended[pause.endedCount++ % pause.ended.size()] = {begin, now, before};
+}
+
+static void EndGuestClockPause(GuestClockPause& pause) {
+    const auto now = RawMonotonicNanos();
+    NoteEndedPause(pause, now);
+    pause.sequence.fetch_add(1);
+    pause.pausedNanos.store(PausedSoFar(now, pause.pausedAt.load(), pause.pausedNanos.load()));
+    pause.pausedTicks.store(PausedSoFar(OrderedTsc(), pause.pausedAtTicks.load(), pause.pausedTicks.load()));
+    pause.paused.store(false);
+    pause.sequence.fetch_add(1);
+    pause.resumed.NotifyAll();
+}
+
+static void RunGuestClockUntilPipelineStop(GuestClockPause& pause) {
+    pause.sequence.fetch_add(1);
+    const auto nanos = RawMonotonicNanos();
+    const auto ticks = OrderedTsc();
+    const bool runs = nanos < pause.pipelineStopNanos && ticks < pause.pipelineStopTicks;
+    if (runs) {
+        NoteEndedPause(pause, nanos);
+        pause.generation.fetch_add(1);
+        pause.pausedNanos.store(PausedSoFar(nanos, pause.pausedAt.load(), pause.pausedNanos.load()));
+        pause.pausedTicks.store(PausedSoFar(ticks, pause.pausedAtTicks.load(), pause.pausedTicks.load()));
+        pause.pausedAt.store(pause.pipelineStopNanos - pause.pausedNanos.load());
+        pause.pausedAtTicks.store(pause.pipelineStopTicks - pause.pausedTicks.load());
+    }
+    pause.sequence.fetch_add(1);
+    if (!runs) return;
+    MarkPassedDeadlines(pause);
+    pause.resumed.NotifyAll();
+}
+
+extern "C" void KernelPauseGuestClock_nid_no_patch() {
+    if (!PauseEnabled()) return;
+    auto& pause = ClockPause();
+    std::lock_guard lock(pause.mutex);
+    ++pause.immediateDepth;
+    if (pause.depth++ == 0) StartGuestClockPause(pause, 0, 0);
+    else StopGuestClockNow(pause);
+}
+
+extern "C" bool KernelPauseGuestClockForPipeline_nid_no_patch() {
+    const auto& delay = PipelineHoldDelayNanos();
+    if (!delay) return false;
+    static const std::uint64_t ticks = *delay == 0 ? 0 : TicksFromNanos(*delay, HostTscFrequency_nid_no_patch());
+    auto& pause = ClockPause();
+    std::lock_guard lock(pause.mutex);
+    if (pause.depth == pause.immediateDepth) {
+        pause.pipelineStopNanos = RawMonotonicNanos() + *delay;
+        pause.pipelineStopTicks = OrderedTsc() + ticks;
+    }
+    if (pause.depth++ == 0) StartGuestClockPause(pause, *delay, ticks);
+    return true;
 }
 
 extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
@@ -373,16 +470,20 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
     if (!PauseEnabled()) return;
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
-    if (pause.depth == 0 || --pause.depth != 0) return;
-    const auto pausedBefore = pause.pausedNanos.load();
-    const auto now = RawMonotonicNanos();
-    pause.ended[pause.endedCount++ % pause.ended.size()] = {pause.pausedAt.load() + pausedBefore, now, pausedBefore};
-    pause.sequence.fetch_add(1);
-    pause.pausedNanos.store(now - pause.pausedAt.load());
-    pause.pausedTicks.store(OrderedTsc() - pause.pausedAtTicks.load());
-    pause.paused.store(false);
-    pause.sequence.fetch_add(1);
-    pause.resumed.NotifyAll();
+    if (pause.immediateDepth == 0) return;
+    --pause.immediateDepth;
+    if (--pause.depth == 0) {
+        EndGuestClockPause(pause);
+        return;
+    }
+    if (pause.immediateDepth == 0) RunGuestClockUntilPipelineStop(pause);
+}
+
+extern "C" void KernelResumeGuestClockForPipeline_nid_no_patch() {
+    auto& pause = ClockPause();
+    std::lock_guard lock(pause.mutex);
+    if (pause.depth == pause.immediateDepth) return;
+    if (--pause.depth == 0) EndGuestClockPause(pause);
 }
 
 extern "C" std::uint64_t KernelGuestClockNanos_nid_no_patch() {
@@ -418,7 +519,8 @@ extern "C" std::uint64_t KernelGuestClockPausedNanos_nid_no_patch() {
             _mm_pause();
             continue;
         }
-        const auto total = pause.paused.load() ? RawMonotonicNanos() - pause.pausedAt.load() : pause.pausedNanos.load();
+        const auto before = pause.pausedNanos.load();
+        const auto total = pause.paused.load() ? PausedSoFar(RawMonotonicNanos(), pause.pausedAt.load(), before) : before;
         if (pause.sequence.load() == sequence) return total;
     }
 }
@@ -442,6 +544,7 @@ static bool WaitForGuestClockResumeSlice(std::uint64_t generation, std::uint64_t
     const TimedWait::DeliveryDeferral deferral;
     std::unique_lock lock(pause.mutex);
     if (pause.depth == 0 || pause.generation.load() != generation || pause.pausedAt.load() >= deadline) return false;
+    if (RawMonotonicNanos() - pause.pausedNanos.load() < pause.pausedAt.load()) return false;
     if (cancellable && ThreadCancel::Requested()) return false;
 #ifdef APS5_SLEEP_HOLD_TESTING
     const ExitSafeCount waiting(pause.mutex, pause.resumeWaiters);
@@ -638,6 +741,10 @@ private:
         std::lock_guard lock(pause.mutex);
         pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
         watch.deadline = SleepDeadline(PausedRawMonotonicNanos(), nanos);
+        if (pause.depth != 0 && watch.deadline <= pause.pausedAt.load()) {
+            watch.passed = true;
+            watch.pausedAtDeadline = pausedBefore;
+        }
         watch.next = pause.deadlines;
         if (watch.next != nullptr) watch.next->previous = &watch;
         pause.deadlines = &watch;

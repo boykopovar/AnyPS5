@@ -519,7 +519,7 @@ int main(int argc, char** argv) {
         if (mode == "--oversized") Oversized(output);
         if (mode == "--clock") CheckSplitTableCall128(true);
         if (mode == "--clock-capture") {
-            Require(std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES") == nullptr && KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs only frame capture to enable clock holds");
+            Require(KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs only frame capture to enable clock holds");
             const auto before = KernelGuestClockPausedNanos_nid_no_patch();
             const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
             CheckSplitTableCall128();

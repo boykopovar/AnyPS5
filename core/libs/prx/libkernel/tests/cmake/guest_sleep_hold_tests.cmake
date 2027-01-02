@@ -7,13 +7,17 @@ if(BUILD_TESTING)
     add_test(NAME guest_sleep_hold COMMAND guest_sleep_hold_tests ordinary)
     add_test(NAME guest_sleep_hold_default COMMAND guest_sleep_hold_tests default)
     add_test(NAME guest_sleep_hold_paused_clock COMMAND guest_sleep_hold_tests paused)
-    set_tests_properties(guest_sleep_hold guest_sleep_hold_default guest_sleep_hold_paused_clock PROPERTIES TIMEOUT 60)
+    add_test(NAME guest_sleep_hold_delayed_clock COMMAND guest_sleep_hold_tests delayed)
+    set_tests_properties(guest_sleep_hold guest_sleep_hold_default guest_sleep_hold_paused_clock guest_sleep_hold_delayed_clock PROPERTIES TIMEOUT 60)
+    set_tests_properties(guest_sleep_hold_delayed_clock PROPERTIES ENVIRONMENT "APS5_SLEEP_HOLD=1" ENVIRONMENT_MODIFICATION "APS5_PAUSE_CLOCK_FOR_PIPELINES=unset:")
     set_tests_properties(guest_sleep_hold PROPERTIES ENVIRONMENT "APS5_SLEEP_HOLD=1;APS5_PAUSE_CLOCK_FOR_PIPELINES=0")
     set_tests_properties(guest_sleep_hold_default PROPERTIES ENVIRONMENT_MODIFICATION "APS5_SLEEP_HOLD=unset:")
     set_tests_properties(guest_sleep_hold_paused_clock PROPERTIES ENVIRONMENT "APS5_SLEEP_HOLD=1;APS5_PAUSE_CLOCK_FOR_PIPELINES=1")
     if(WIN32)
         set_tests_properties(guest_sleep_hold guest_sleep_hold_paused_clock PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        set_tests_properties(guest_sleep_hold_delayed_clock PROPERTIES ENVIRONMENT_MODIFICATION
+            "APS5_PAUSE_CLOCK_FOR_PIPELINES=unset:;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
         set_tests_properties(guest_sleep_hold_default PROPERTIES ENVIRONMENT_MODIFICATION
             "APS5_SLEEP_HOLD=unset:;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
