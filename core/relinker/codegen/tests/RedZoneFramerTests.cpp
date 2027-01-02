@@ -1927,6 +1927,122 @@ void lowersRspInOtherPatchesThatHoldAStore() {
     require(sites.empty() && report.Guarded == 0 && report.LoweredSites.empty() && report.Skipped.size() == 1, "a leaf whose store lies in a stub that pushes was counted as guarded");
 }
 
+void lowersRspInAnIslandThatHoldsAStore() {
+    auto input = image({{0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x85, 0xff, 0x74, 0x02, 0x53, 0x5b, 0x48, 0x89, 0x37, 0x48, 0x89, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc}});
+    input.functions.front().End = input.functions.front().Begin + 24;
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::TrampolineSite island;
+    island.Address = input.functions.front().Begin + 25;
+    island.Offset = island.Address - Base;
+    island.Length = 5;
+    island.OriginalBytes = {0xcc, 0xcc, 0xcc, 0xcc, 0xcc};
+    island.Body = {0x48, 0x89, 0x37, 0xe9, 0x00, 0x00, 0x00, 0x00, 0xe9, 0x00, 0x00, 0x00, 0x00};
+    island.Relocations = {{4, 8, -10}};
+    island.ReturnBranchOffset = 8;
+    Codegen::TrampolineSite jump;
+    jump.Address = input.functions.front().Begin + 12;
+    jump.Offset = jump.Address - Base;
+    jump.Length = 3;
+    jump.OriginalBytes = {0x48, 0x89, 0x37};
+    jump.Body = {0xeb, 0x0b, 0xcc};
+    jump.InPlace = true;
+    const auto frame = [&](const std::vector<Codegen::TrampolineSite>& existing) {
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, existing, report, displacements, {}, false, {}, &guards);
+        require(sites.empty() && displacements.empty(), "a leaf whose only other store lies in an island was patched");
+        return report;
+    };
+    const auto lowered = frame({island, jump});
+    require(lowered.Skipped.empty() && lowered.Guarded == 1 && lowered.LoweredSites == std::vector<Domain::VirtualAddress>{island.Address}, "the island that holds the leaf's store was not named as one to lower rsp around");
+    auto wrapped = island;
+    Codegen::LowerRspAroundStub(wrapped);
+    require(wrapped.Body == std::vector<std::uint8_t>{0x48, 0x8d, 0x64, 0x24, 0x80, 0x48, 0x89, 0x37, 0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00, 0xe9, 0x00, 0x00, 0x00, 0x00, 0xe9, 0x00, 0x00, 0x00, 0x00} &&
+            wrapped.ReturnBranchOffset == 21 && wrapped.Relocations.size() == 1 && wrapped.Relocations[0].DisplacementOffset == 17 && wrapped.Relocations[0].InstructionEnd == 21 && wrapped.Relocations[0].SiteTarget == -10,
+            "the island's stub does not raise rsp again before the jump with which it leaves");
+    const auto alone = frame({jump});
+    require(alone.Guarded == 0 && alone.LoweredSites.empty() && alone.Skipped.size() == 1, "a leaf whose short jump leads to no island was counted as guarded");
+    island.Body = {0x50, 0x48, 0x89, 0x37, 0x58, 0xe9, 0x00, 0x00, 0x00, 0x00, 0xe9, 0x00, 0x00, 0x00, 0x00};
+    island.Relocations = {{6, 10, -10}};
+    island.ReturnBranchOffset = 10;
+    const auto pushes = frame({island, jump});
+    require(pushes.Guarded == 0 && pushes.LoweredSites.empty() && pushes.Skipped.size() == 1, "a leaf whose store lies in an island that pushes was counted as guarded");
+}
+
+void lowersRspInTheWindowThatMadeRoomForAnIsland() {
+    const auto input = image({{0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x85, 0xff, 0x74, 0x02, 0x53, 0x5b, 0x05, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0x37, 0x48, 0x89, 0xf0, 0x48, 0x89, 0x3a, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3}});
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    const auto begin = input.functions.front().Begin;
+    const auto siteAt = [&](const std::size_t at, const std::size_t length, std::vector<std::uint8_t> body, std::vector<Codegen::StubRelocation> relocations) {
+        Codegen::TrampolineSite site;
+        site.Address = begin + at;
+        site.Offset = site.Address - Base;
+        site.Length = length;
+        const auto original = input.bytes.begin() + static_cast<std::ptrdiff_t>(site.Offset);
+        site.OriginalBytes.assign(original, original + static_cast<std::ptrdiff_t>(length));
+        site.InPlace = body.size() == length;
+        site.ReturnBranchOffset = site.InPlace ? 0 : body.size() - 5;
+        site.Body = std::move(body);
+        site.Relocations = std::move(relocations);
+        return site;
+    };
+    auto window = siteAt(12, 5, {0x05, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0x37, 0x48, 0x89, 0xf0, 0xe9, 0x00, 0x00, 0x00, 0x00, 0xe9, 0x00, 0x00, 0x00, 0x00}, {{12, 16, 11}});
+    const auto island = siteAt(17, 5, {0x48, 0x8d, 0xa4, 0x24, 0x70, 0xff, 0xff, 0xff, 0x48, 0x89, 0x3a, 0x48, 0x8d, 0xa4, 0x24, 0x90, 0x00, 0x00, 0x00, 0xe9, 0x00, 0x00, 0x00, 0x00, 0xe9, 0x00, 0x00, 0x00, 0x00}, {{20, 24, 9}});
+    const auto jump = siteAt(23, 3, {0xeb, 0xf8, 0xcc}, {});
+    const auto frame = [&] {
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {window, island, jump}, report, displacements, {}, false, {}, &guards);
+        require(sites.empty() && displacements.empty(), "a leaf whose stores lie in other stubs was patched");
+        return report;
+    };
+    const auto lowered = frame();
+    require(lowered.Skipped.empty() && lowered.Guarded == 1 && lowered.LoweredSites == std::vector<Domain::VirtualAddress>{window.Address}, "a store that an island pushed into the window before it was not guarded there");
+    window.Body[0] = 0x53;
+    window.Body[1] = window.Body[2] = window.Body[3] = window.Body[4] = 0x90;
+    const auto pushes = frame();
+    require(pushes.Guarded == 0 && pushes.LoweredSites.empty() && pushes.Skipped.size() == 1, "a leaf was counted as guarded although the window that holds its store pushes");
+}
+
+void leavesStubsAloneThatStoreBelowTheRedZone() {
+    const std::vector<std::uint8_t> store{0x48, 0x89, 0x37};
+    const auto guarded = [&](const std::uint8_t frame, const std::vector<std::uint8_t>& inside, const std::vector<std::uint8_t>& own = {0x53, 0x5b}) {
+        std::vector<std::uint8_t> code{0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x85, 0xff, 0x74, static_cast<std::uint8_t>(own.size())};
+        append(code, own);
+        append(code, {0x48, 0x89, 0x37, 0x48, 0x89, 0xf0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3});
+        const auto input = image({code});
+        const Codegen::RedZoneStoreGuards guards{input.segments};
+        Codegen::TrampolineSite site;
+        site.Address = input.functions.front().Begin + 10 + own.size();
+        site.Offset = site.Address - Base;
+        site.Length = 6;
+        site.OriginalBytes = {0x48, 0x89, 0x37, 0x48, 0x89, 0xf0};
+        site.Body = {0x48, 0x8d, 0xa4, 0x24, static_cast<std::uint8_t>(-frame), 0xff, 0xff, 0xff};
+        append(site.Body, inside);
+        append(site.Body, {0x48, 0x8d, 0xa4, 0x24, frame, 0x00, 0x00, 0x00});
+        site.ReturnBranchOffset = site.Body.size();
+        append(site.Body, {0xe9, 0x00, 0x00, 0x00, 0x00});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {site}, report, displacements, {}, false, {}, &guards);
+        require(sites.empty() && displacements.empty() && (report.LoweredSites.empty() || inside == store), "a stub that pushes was named as one to lower rsp around");
+        return report.Guarded == 1 && report.Skipped.empty() && report.LoweredSites.empty();
+    };
+    require(guarded(0x90, {0x51, 0x48, 0x89, 0x37, 0x59}), "a leaf whose store runs with rsp already below the red zone was left unguarded");
+    require(guarded(0x88, {0x51, 0x48, 0x89, 0x37}), "a stub that lowers rsp by just the red zone and the leaf's push was refused");
+    require(!guarded(0x78, {0x51, 0x48, 0x89, 0x37, 0x59}), "a stub that stores inside the red zone was accepted");
+    require(!guarded(0x88, {0x59, 0x48, 0x89, 0x37, 0x51}), "a stub that pops rsp back into the red zone before its store was accepted");
+    require(!guarded(0x90, {0x51, 0x48, 0x89, 0xc4, 0x48, 0x89, 0x37, 0x59}), "a stub that loads rsp from a register was accepted");
+    require(!guarded(0x90, {0x5c, 0x48, 0x89, 0x37}) && !guarded(0x90, {0x8f, 0xc4, 0x48, 0x89, 0x37}), "a stub that pops rsp itself was accepted");
+    require(!guarded(0x78, {0x51, 0x59}) && !guarded(0x78, {0x6a, 0x01, 0x59}), "a stub that pushes inside the red zone was accepted");
+    require(!guarded(0x88, {0x8f, 0x07, 0x48, 0x89, 0x37}), "a stub that pops to memory and then stores inside the red zone was accepted");
+    require(!guarded(0x90, {0x48, 0x89, 0x37, 0x48, 0xc8, 0x00, 0x00, 0x00}), "a stub with an enter was accepted");
+    const std::vector<std::uint8_t> allocates{0x48, 0x8d, 0x64, 0x24, 0xc0, 0x48, 0x8d, 0x64, 0x24, 0x40};
+    require(!guarded(0x80, store), "a push of the leaf itself was counted as protection of its red zone");
+    require(!guarded(0xb8, store, allocates), "an allocation of the leaf itself was counted as protection of its red zone");
+    require(guarded(0xc0, store, allocates), "a stub that lowers rsp by the red zone and the leaf's allocation was refused");
+}
+
 void guardsLeavesTooShortToFrame() {
     const auto input = image({{0x48, 0x89, 0x7c, 0x24, 0xf8, 0xc3}});
     const Codegen::RedZoneStoreGuards guards{input.segments};
@@ -3171,6 +3287,9 @@ int main() {
         guardsLeavesTooShortToFrame();
         carriesJumpsBehindGuardedStores();
         lowersRspInOtherPatchesThatHoldAStore();
+        lowersRspInAnIslandThatHoldsAStore();
+    lowersRspInTheWindowThatMadeRoomForAnIsland();
+    leavesStubsAloneThatStoreBelowTheRedZone();
         keepsTheEncodingOfRspOperandsCarriedAfterAGuardedStore();
         readsJumpTablesAndReachesShortStoresThroughPadding();
         skipsSwitchesWhoseTableIsUnknownForWidening();

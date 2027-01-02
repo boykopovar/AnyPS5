@@ -13,10 +13,13 @@ PLAIN_SITE = b"\x90" * len(SITE)
 RIP_DISPLACEMENT = 0x10F6
 RIP_SITE = bytes.fromhex("0f 38 cc 15") + struct.pack("<i", RIP_DISPLACEMENT)
 EXTRQ_SITE = bytes.fromhex("66 0f 78 c0 07 03")
-CASES = (("plain", PLAIN_SITE), ("stub", SITE), ("rip", RIP_SITE), ("symbolic", SITE), ("extrq", EXTRQ_SITE))
+SHORT_EXTRQ = bytes.fromhex("66 0f 79 c1")
+ISLAND_ENTRY = bytes.fromhex("74 02 eb 04")
+ISLAND_SITE = ISLAND_ENTRY + SHORT_EXTRQ + bytes.fromhex("48 83 c0 01") * 4
+CASES = (("plain", PLAIN_SITE), ("stub", SITE), ("rip", RIP_SITE), ("symbolic", SITE), ("extrq", EXTRQ_SITE), ("island", ISLAND_SITE))
 
 
-def guest_fixture(site, symbolic=False):
+def guest_fixture(site, symbolic=False, spacing=0x10):
     image = bytearray(0xA00)
     image[:16] = b"\x7fELF\x02\x01\x01" + bytes(9)
     struct.pack_into("<HHIQQQIHHHHHH", image, 16,
@@ -35,7 +38,7 @@ def guest_fixture(site, symbolic=False):
     image[0x400:0x500] = b"\x90" * 0x100
     code = bytes((0xEB, len(site))) + site + b"\xc3"
     image[0x400:0x400 + len(code)] = code
-    image[0x410:0x410 + len(code)] = code
+    image[0x400 + spacing:0x400 + spacing + len(code)] = code
     for index, tag in enumerate(tags):
         struct.pack_into("<qQ", image, 0x600 + index * 16, *tag)
     struct.pack_into("<II", image, 0x840, 1, 1)
@@ -125,6 +128,20 @@ def check_extrq_trampoline(read, site_address):
     assert continuation == site_address + len(EXTRQ_SITE), (target, continuation)
 
 
+def check_island(read, site_address):
+    jump = site_address + len(ISLAND_ENTRY)
+    patched = read(jump, len(SHORT_EXTRQ))
+    assert patched[0] == 0xEB and patched[2:] == b"\xcc\xcc", patched.hex()
+    island = jump + 2 + struct.unpack_from("<b", patched, 1)[0]
+    patched = read(island, 5)
+    assert patched[0] == 0xE9, patched.hex()
+    target = island + 5 + struct.unpack_from("<i", patched, 1)[0]
+    body = read(target, 160)
+    continuations = [target + at + 5 + struct.unpack_from("<i", body, at + 1)[0]
+                     for at in range(len(body) - 4) if body[at] == 0xE9]
+    assert jump + len(SHORT_EXTRQ) in continuations, body.hex()
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-guest-intel-") as directory:
@@ -132,13 +149,14 @@ def main():
         for windows in (False, True):
             for kind, site in CASES:
                 has_stub = kind != "plain"
+                spacing = 0x20 if kind == "island" else 0x10
                 case = work / ("windows" if windows else "linux") / kind
                 module_dir = case / "sce_module"
                 module_dir.mkdir(parents=True)
                 source = case / "input.elf"
                 output = case / ("output.exe" if windows else "output.elf")
                 source.write_bytes(main_fixture())
-                (module_dir / "sample.prx").write_bytes(guest_fixture(site, symbolic=kind == "symbolic"))
+                (module_dir / "sample.prx").write_bytes(guest_fixture(site, symbolic=kind == "symbolic", spacing=spacing))
                 arguments = [str(relinker), "--to-intel"]
                 if windows:
                     arguments.append("--windows")
@@ -151,13 +169,13 @@ def main():
                     assert data[:2] == b"MZ", (windows, has_stub)
                     sections = pe_sections(data)
                     code = next(section for section in sections if section[0] == b".elf0")
-                    site_addresses = (code[1] + 2, code[1] + 0x12)
+                    site_addresses = (code[1] + 2, code[1] + 2 + spacing)
                     read = lambda address, size: pe_bytes_at(data, sections, address, size)
                     assert any(section[0] == b".amdstub" for section in sections) == has_stub
                 else:
                     assert data[:4] == b"\x7fELF", (windows, has_stub)
                     loads = elf_loads(data)
-                    site_addresses = SITE_ADDRESSES
+                    site_addresses = (SITE_ADDRESSES[0], SITE_ADDRESSES[0] + spacing)
                     read = lambda address, size: elf_bytes_at(data, loads, address, size)
                 if kind == "rip":
                     for site_address in site_addresses:
@@ -165,6 +183,9 @@ def main():
                 elif kind == "extrq":
                     for site_address in site_addresses:
                         check_extrq_trampoline(read, site_address)
+                elif kind == "island":
+                    for site_address in site_addresses:
+                        check_island(read, site_address)
                 elif has_stub:
                     for site_address in site_addresses:
                         check_trampoline(read, site_address)
