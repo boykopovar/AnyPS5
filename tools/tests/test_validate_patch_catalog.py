@@ -186,6 +186,17 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertEqual(output, "")
         self.assertIn("duplicate contributor", errors)
 
+    def test_test_record_error_identifies_index_and_field_without_rejecting_neighbor(self):
+        invalid = dict(self.entry, tested=[
+            {"stage": "launch", "result": "passed", "evidence": "Reached title screen"},
+            {"stage": "gameplay", "result": "passed", "evidence": "Saved", "date": "2026-02-30"},
+        ])
+        result, output, errors = self.run_validator([invalid, self.entry])
+        self.assertEqual(result, 2)
+        self.assertEqual(output, "")
+        self.assertIn("Catalog entry 1 ('patch.toml'): invalid: tested[1].date: tested date must be a valid calendar date", errors)
+        self.assertNotIn("Catalog entry 2 ('patch.toml'): invalid", errors)
+
     def test_patch_file_requires_format_one(self):
         self.patch.write_text('[[patch]]\ntarget = "module.prx"\nva = 0x1000\nexpected = "00"\nvalue = "01"\n')
         result, _, errors = self.run_validator()
