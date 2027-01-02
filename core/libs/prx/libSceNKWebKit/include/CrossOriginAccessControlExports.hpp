@@ -23,4 +23,8 @@ NKWebKit::WtfAbi::ExpectedVoidString APS5_VABI _ZN7WebCore24passesAccessControlC
     const NKWebKit::WebCoreAbi::ResourceResponseBase* response, NKWebKit::WebCoreAbi::StoredCredentialsPolicy storedCredentialsPolicy,
     const NKWebKit::WebCoreAbi::SecurityOrigin* securityOrigin, const NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisabler* checkDisabler);
 
+void* APS5_VABI _ZN7WebCore33validateCrossOriginResourcePolicyERKNS_14SecurityOriginERKN3WTF3URLERKNS_16ResourceResponseE(
+    void* result, const NKWebKit::WebCoreAbi::SecurityOrigin* securityOrigin, const NKWebKit::WtfAbi::URL* requestURL,
+    const NKWebKit::WebCoreAbi::ResourceResponseBase* response);
+
 }

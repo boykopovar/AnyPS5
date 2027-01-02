@@ -423,7 +423,6 @@ int APS5_VABI _ZNK7WebCore5Frame24isAlwaysOnLoggingAllowedEv();
 int APS5_VABI _ZNK7WebCore17JSDOMGlobalObject12currentEventEv();
 int APS5_VABI _ZNK7WebCore9DOMWindow8documentEv();
 int APS5_VABI _ZN7WebCore11RemoteFrameC2EONS_21GlobalFrameIdentifierE();
-int APS5_VABI _ZN7WebCore33validateCrossOriginResourcePolicyERKNS_14SecurityOriginERKN3WTF3URLERKNS_16ResourceResponseE();
 int APS5_VABI _ZN7WebCore16WebSocketChannelC2ERNS_8DocumentERNS_22WebSocketChannelClientERNS_14SocketProviderE();
 int APS5_VABI libSceNKWebKitLegacyUnknown_DT5Wcmk2vwQ_nid_no_patch();
 int APS5_VABI _ZN7WebCore11DisplayList18DrawFocusRingRectsD1Ev();

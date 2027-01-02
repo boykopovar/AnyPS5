@@ -26,6 +26,7 @@
  */
 
 // Derived from https://github.com/WebKit/WebKit/blob/73a35b43be7ae44c084885bd3fa4b403e59723c8/Source/WebCore/loader/CrossOriginAccessControl.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/loader/CrossOriginAccessControl.cpp
 /*
  * Copyright (C) 2008 Apple Inc. All Rights Reserved.
  *
@@ -52,18 +53,81 @@
  *
  */
 
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/network/HTTPParsers.cpp
+/*
+ * Copyright (C) 2006 Alexey Proskuryakov (ap@webkit.org)
+ * Copyright (C) 2006-2017 Apple Inc. All rights reserved.
+ * Copyright (C) 2009 Torch Mobile Inc. http://www.torchmobile.com/
+ * Copyright (C) 2009 Google Inc. All rights reserved.
+ * Copyright (C) 2011 Apple Inc. All Rights Reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1.  Redistributions of source code must retain the above copyright
+ *     notice, this list of conditions and the following disclaimer.
+ * 2.  Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ * 3.  Neither the name of Apple Inc. ("Apple") nor the names of
+ *     its contributors may be used to endorse or promote products derived
+ *     from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE AND ITS CONTRIBUTORS "AS IS" AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL APPLE OR ITS CONTRIBUTORS BE LIABLE FOR ANY
+ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+// Derived from https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WebCore/platform/RegistrableDomain.h
+/*
+ * Copyright (C) 2019 Apple Inc. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY APPLE INC. AND ITS CONTRIBUTORS ``AS IS''
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR ITS CONTRIBUTORS
+ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+ * THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginAccessControlExports.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginPreflightExports.hpp"
 #include "prx/libSceNKWebKit/include/NetworkValueExports.hpp"
+#include "prx/libSceNKWebKit/include/PublicSuffixExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/LongReferrer.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/ResourceErrorLayout.hpp"
+#include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -88,6 +152,7 @@ using NKWebKit::WebCoreAbi::StoredCredentialsPolicy;
 using NKWebKit::WtfAbi::ExpectedVoidString;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
+using NKWebKit::WtfAbi::URL;
 
 struct ErrnoGuard {
     int savedErrno = errno;
@@ -151,14 +216,16 @@ StringView Literal(std::string_view text) {
     return {text.data(), static_cast<unsigned>(text.size()), true};
 }
 
-bool EqualsLiteral(const String& string, std::string_view literal) {
-    if (!string.impl) return false;
-    const StringView view = NKWebKit::WtfAbi::ViewOf(string.impl);
+bool EqualsLiteral(const StringView& view, std::string_view literal) {
     if (view.length != literal.size()) return false;
     for (unsigned index = 0; index < view.length; ++index) {
         if (NKWebKit::WtfAbi::CodeUnitAt(view, index) != static_cast<unsigned char>(literal[index])) return false;
     }
     return true;
+}
+
+bool EqualsLiteral(const String& string, std::string_view literal) {
+    return string.impl && EqualsLiteral(NKWebKit::WtfAbi::ViewOf(string.impl), literal);
 }
 
 bool Contains(const String& string, char16_t unit) {
@@ -229,6 +296,48 @@ ExpectedVoidString AccessControlCheck(const ResourceResponseBase& response, Stor
             return ExpectedVoidString(Concatenate({Literal("Credentials flag is true, but Access-Control-Allow-Credentials is not \"true\".")}));
     }
     return ExpectedVoidString();
+}
+
+StringView Slice(const StringView& text, unsigned start, unsigned length) {
+    return {static_cast<const unsigned char*>(text.data) + start * (text.is8Bit ? sizeof(char) : sizeof(char16_t)), length, text.is8Bit};
+}
+
+StringView WithoutOuterHTTPSpaces(const StringView& text) {
+    const auto isHTTPSpace = [&](unsigned index) {
+        const char16_t unit = NKWebKit::WtfAbi::CodeUnitAt(text, index);
+        return unit == u' ' || unit == u'\n' || unit == u'\t' || unit == u'\r';
+    };
+    unsigned start = 0;
+    unsigned end = text.length;
+    while (start < end && isHTTPSpace(start)) ++start;
+    while (end > start && isHTTPSpace(end - 1)) --end;
+    return Slice(text, start, end - start);
+}
+
+bool HasRegistrableDomain(const StringView& host, const String& domainHost) {
+    const String registrableDomain = _ZN7WebCore28topPrivatelyControlledDomainERKN3WTF6StringE(&domainHost);
+    const String& chosen = registrableDomain.impl && registrableDomain.impl->length ? registrableDomain : domainHost;
+    const StringView domain = chosen.impl && chosen.impl->length ? NKWebKit::WtfAbi::ViewOf(chosen.impl) : Literal("nullOrigin");
+    if (!host.length) return EqualsLiteral(domain, "nullOrigin");
+    if (host.length < domain.length) return false;
+    const unsigned start = host.length - domain.length;
+    for (unsigned index = 0; index < domain.length; ++index) {
+        if (NKWebKit::WtfAbi::CodeUnitAt(host, start + index) != NKWebKit::WtfAbi::CodeUnitAt(domain, index)) return false;
+    }
+    return !start || NKWebKit::WtfAbi::CodeUnitAt(host, start - 1) == u'.';
+}
+
+bool ResourcePolicyCancelsLoad(const SecurityOrigin& securityOrigin, const ResourceResponseBase& response) {
+    const URL& url = response.url;
+    if (_ZNK7WebCore14SecurityOrigin10canRequestERKN3WTF3URLE(&securityOrigin, &url)) return false;
+    const String header = _ZNK7WebCore20ResourceResponseBase15httpHeaderFieldENS_14HTTPHeaderNameE(&response, HTTPHeaderName::CrossOriginResourcePolicy);
+    if (!header.impl) return false;
+    const StringView policy = WithoutOuterHTTPSpaces(NKWebKit::WtfAbi::ViewOf(header.impl));
+    if (EqualsLiteral(policy, "same-origin")) return true;
+    if (!EqualsLiteral(policy, "same-site")) return false;
+    const auto origin = NKWebKit::WebCoreAbi::ViewSecurityOrigin(securityOrigin);
+    return origin.isUnique || !HasRegistrableDomain(_ZNK3WTF3URL4hostEv(&url), origin.data.host)
+        || (EqualsLiteral(origin.data.protocol, "http") && EqualsLiteral(_ZNK3WTF3URL8protocolEv(&url), "https"));
 }
 
 }
@@ -380,6 +489,32 @@ LegacyResourceRequestBase APS5_VABI _ZN7WebCore35createAccessControlPreflightReq
     if (unsafeHeaders.impl && unsafeHeaders.impl->length)
         NKWebKit::HttpAbi::UpdateCommonHeader_nid_no_patch(headers, HTTPHeaderName::AccessControlRequestHeaders, unsafeHeaders, false);
     return preflightRequest;
+}
+
+void* APS5_VABI _ZN7WebCore33validateCrossOriginResourcePolicyERKNS_14SecurityOriginERKN3WTF3URLERKNS_16ResourceResponseE(
+    void* result, const SecurityOrigin* securityOrigin, const URL* requestURL, const ResourceResponseBase* response) {
+    constexpr unsigned longestAddress = 1024;
+    constexpr std::size_t errorOffset = alignof(NKWebKit::NetworkAbi::LegacyResourceError);
+    NKWebKit::RequireWebKit610(__func__);
+    if (!result) throw std::invalid_argument("null WTF::Optional<WebCore::ResourceError>");
+    if (!securityOrigin) throw std::invalid_argument("null WebCore::SecurityOrigin");
+    if (!requestURL) throw std::invalid_argument("null WTF::URL");
+    if (!response) throw std::invalid_argument("null WebCore::ResourceResponse");
+    const bool isCancelled = ResourcePolicyCancelsLoad(*securityOrigin, *response);
+    if (isCancelled) {
+        const String address = _ZNK3WTF3URL30stringCenterEllipsizedToLengthEj(&response->url, longestAddress);
+        String description = Concatenate({Literal("Cancelled load to "), NKWebKit::WtfAbi::ViewOf(address.impl),
+                                          Literal(" because it violates the resource's Cross-Origin-Resource-Policy response header.")});
+        String domain = Concatenate({Literal("WebKitInternal")});
+        NKWebKit::NetworkAbi::ConstructProgramError(static_cast<std::byte*>(result) + errorOffset, [&](auto& error) {
+            error.domain = std::move(domain);
+            error.failingURL = NKWebKit::NetworkAbi::URL(*requestURL);
+            error.localizedDescription = std::move(description);
+            error.type = NKWebKit::WebCoreAbi::ResourceErrorType::AccessControl;
+        });
+    }
+    *static_cast<bool*>(result) = isCancelled;
+    return result;
 }
 
 }
