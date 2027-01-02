@@ -204,6 +204,10 @@ void TestWritableRows() {
     RunUntilIdle();
     const auto paintPage = [&](auto... arguments) { WKPagePaint(page.page, arguments...); };
     Require(!stops(paintPage, end - 4 * stride, 0.0, 2.0) && stops(paintPage, end - 4 * stride, 0.0, 3.0) && stops(paintPage, end - 4 * stride, 2.0, 1.0));
+
+    pages.MakeOnlySecondPageWritable();
+    Require(!stops(paintPage, end - 4 * stride, 2.0, 1.0) && stops(paintPage, end - 4 * stride, 1.0, 1.0));
+    Require(!stops(paintView, end - 4 * stride, 4.0, 1.0) && stops(paintView, end - 4 * stride, 3.0, 1.0));
 }
 
 void RunTurns(int count) {
