@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
@@ -1053,7 +1054,10 @@ void CheckPacked16Clear(const AgcDriver::Graphics::Context& context, AgcDriver::
     Require(cleared, refusal != nullptr ? refusal : "the packed storage image could not be cleared");
     texture.WriteBack();
     recorder.Submit();
-    Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "wait for packed storage clear");
+    {
+        const AgcDriver::Graphics::QueueAccess access(context.queue);
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "wait for packed storage clear");
+    }
     for (std::size_t offset = 0; offset < bytes; offset += sizeof(word)) {
         std::uint32_t actual;
         std::memcpy(&actual, data + offset, sizeof(actual));

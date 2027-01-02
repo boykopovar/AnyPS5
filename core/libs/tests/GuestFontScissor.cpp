@@ -229,6 +229,22 @@ static void CheckOffSurfacePositions(FontHandle font) {
     Require(std::abs(RenderGlyph(font, 3e9f, 100.0f, false).output.ImageMetrics.bearingX - bearing) <= 512.0f);
 }
 
+static void CheckRenderedPointMetrics(FontHandle font) {
+    for (const auto& [dpiX, dpiY] : {std::pair{96u, 96u}, {96u, 144u}, {144u, 144u}, {72u, 72u}}) {
+        Require(sceFontSetResolutionDpi(font, dpiX, dpiY) == SCE_FONT_OK);
+        Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
+        for (const auto& [w, h] : {std::pair{11.0f, 11.0f}, {0.0f, 12.0f}, {12.0f, 0.0f}, {13.9f, 13.9f}}) {
+            Require(sceFontSetupRenderScalePoint(font, w, h) == SCE_FONT_OK);
+            FontGlyphMetrics measured{};
+            Require(sceFontGetRenderCharGlyphMetrics(font, 'A', &measured) == SCE_FONT_OK);
+            const auto drawn = RenderGlyph(font, 10.0f, 100.0f, false).metrics;
+            Require(measured.Horizontal.advance == drawn.Horizontal.advance);
+            Require(measured.width == drawn.width && measured.height == drawn.height);
+            Require(measured.Horizontal.bearingX == drawn.Horizontal.bearingX && measured.Horizontal.bearingY == drawn.Horizontal.bearingY);
+        }
+    }
+}
+
 static void CheckRenderedSlant(FontHandle font) {
     Require(sceFontSetupRenderScalePixel(font, 40.0f, 40.0f) == SCE_FONT_OK);
     Require(sceFontSetupRenderEffectSlant(font, 0.0f) == SCE_FONT_OK);
@@ -390,6 +406,7 @@ int main() {
     CheckRenderedClipping(font);
     CheckRenderedSlant(font);
     CheckOffSurfacePositions(font);
+    CheckRenderedPointMetrics(font);
     Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
     Require(sceFontDestroyRenderer(&renderer) == SCE_FONT_OK);
     Require(sceFontCloseFont(font) == SCE_FONT_OK);

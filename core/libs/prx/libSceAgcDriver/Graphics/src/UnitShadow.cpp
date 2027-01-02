@@ -439,8 +439,10 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
             for (std::uint64_t at = piece.address; at < piece.address + piece.size;) {
                 const auto next = std::min(piece.address + piece.size, (at & ~(UnitBytes - 1)) + UnitBytes);
                 const auto bytes = static_cast<std::size_t>(next - at);
-                if (GuestMemory::UnchangedSinceCollected(at, bytes, checked)) GuestMemory::StoreOwnBytes(at, host->Bytes().subspan(static_cast<std::size_t>(piece.offset + (at - piece.address)), bytes));
-                else Stats().staleDroppedCpu.fetch_add(1, std::memory_order_relaxed);
+                if (GuestMemory::UnchangedSinceCollected(at, bytes, checked)) {
+                    const GuestMemory::ImageSaveScope saving;
+                    GuestMemory::StoreOwnBytes(at, host->Bytes().subspan(static_cast<std::size_t>(piece.offset + (at - piece.address)), bytes));
+                } else Stats().staleDroppedCpu.fetch_add(1, std::memory_order_relaxed);
                 at = next;
             }
         }
@@ -569,6 +571,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
     std::uint64_t bytes = 0;
     std::size_t units = 0;
     const auto checked = GuestMemory::TrackerGeneration();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiled;
     {
         // The stamps judged below see every CPU store into the live selected units up to now: a
         // store no collect walked yet would read as fresh and the copy would land over it. Every
@@ -578,6 +581,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
             std::lock_guard lock(registry.mutex);
             for (auto unit = first; unit <= last; ++unit) {
                 if (!selected[static_cast<std::size_t>(unit - first)] || !shadow->Live(unit)) continue;
+                retiled.emplace_back(unit, shadow->generation[unit]);
                 walkFirst = std::min(walkFirst, unit);
                 walkLast = std::max(walkLast, unit);
             }
@@ -587,10 +591,19 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
         const auto walkEnd = std::min(shadow->UnitBegin(walkLast + 1), shadow->ImportEnd());
         if (walkEnd > walkBegin) GuestMemory::CollectWritesUncached(walkBegin, static_cast<std::size_t>(walkEnd - walkBegin));
     }
+    std::vector<std::uint64_t> overwritten;
+    for (const auto& [unit, generation] : retiled) {
+        const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
+        if (unitEnd <= unitBegin) continue;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        GuestMemory::AliasWrittenRanges(unitBegin, static_cast<std::size_t>(unitEnd - unitBegin), generation, ranges);
+        if (!ranges.empty()) overwritten.push_back(unit);
+    }
     {
         std::lock_guard lock(registry.mutex);
         std::vector<std::uint8_t> changed, cpu;
         changedUnits(*shadow, first, last, changed, cpu);
+        for (const auto unit : overwritten) changed[static_cast<std::size_t>(unit - first)] = GuestMemory::BlockWritten;
         std::uint32_t ended = 0;
         for (auto unit = first; unit <= last; ++unit) {
             const auto k = static_cast<std::size_t>(unit - first);

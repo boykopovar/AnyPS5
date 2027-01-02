@@ -23,4 +23,20 @@ int main() {
     try { buffer.IsComplete(next + 1); }
     catch (const std::invalid_argument&) { rejected = true; }
     Require(rejected);
+    const auto shown = buffer.Reserve();
+    const auto queued = buffer.Reserve();
+    Require(buffer.Reached().empty() && buffer.AreComplete(buffer.Reached()));
+    buffer.Reach(shown);
+    const auto reached = buffer.Reached();
+    Require(reached.size() == 1 && reached.front() == shown && !buffer.AreComplete(reached));
+    buffer.Reach(queued);
+    buffer.Complete(shown);
+    Require(buffer.AreComplete(reached));
+    Require(buffer.Reached().size() == 1 && buffer.Reached().front() == queued);
+    buffer.Complete(queued);
+    Require(buffer.Reached().empty());
+    rejected = false;
+    try { buffer.Reach(queued); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    Require(rejected);
 }

@@ -4,6 +4,7 @@ import io
 import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -181,6 +182,17 @@ class PerformanceCompareTests(unittest.TestCase):
         self.assertEqual(phases["steady"]["change"], 0)
         self.assertNotIn("other", phases)
 
+    def test_rank_changes_compare_phase_totals_at_the_same_precision(self):
+        self.baseline.update(presents=1000, top_phases_ms_per_frame={"falling": 0.001},
+                             phase_totals_ms={"falling": 0.600, "rising": 0.400})
+        self.candidate.update(presents=500, top_phases_ms_per_frame={"rising": 0.000},
+                              phase_totals_ms={"falling": 0.100, "rising": 0.200})
+        phases = performance_compare.compare(self.baseline, self.candidate)["top_phases_ms_per_frame"]
+        self.assertEqual(phases["rising"], {"baseline": 0.0004, "candidate": 0.0004, "change": 0, "change_pct": 0})
+        self.assertEqual(phases["falling"]["baseline"], 0.0006)
+        self.assertEqual(phases["falling"]["candidate"], 0.0002)
+        self.assertAlmostEqual(phases["falling"]["change_pct"], -200 / 3)
+
     def test_exact_trace_selection_does_not_pick_the_last_session(self):
         self.write(self.before, self.baseline, self.candidate)
         self.write(self.after, self.candidate, self.baseline)
@@ -304,6 +316,24 @@ class PerformanceCompareTests(unittest.TestCase):
                     self.assertIn("after.jsonl:2: trace_dropped_threads.worker disagrees with trace_dropped",
                                   result.stderr)
 
+    def test_unbound_counts_require_drop_flag(self):
+        self.write(self.before, self.baseline)
+        for draw, storage in ((7, 0), (0, 3), (7, 3), (0, 0)):
+            with self.subTest(draw=draw, storage=storage):
+                candidate = dict(self.candidate, owned_draw_counts={"OwnedDraw.unbound": draw},
+                                 owned_storage_counts={"OwnedStorage.unbound": storage})
+                self.write(self.after, candidate)
+                result = self.run_cli("--json")
+                if draw or storage:
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("after.jsonl:2: unbound counts disagree with trace_dropped", result.stderr)
+                    candidate["trace_dropped"] = True
+                    self.write(self.after, candidate)
+                    result = self.run_cli("--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["candidate"], candidate)
+
     def test_unbound_counts_and_thread_event_loss_are_reported_independently(self):
         for draw, storage in ((3, 0), (0, 2), (3, 2)):
             for lost in (0, 2):
@@ -362,7 +392,7 @@ class PerformanceCompareTests(unittest.TestCase):
 
     def test_native_unsigned_maxima(self):
         maximum = 2**64 - 1
-        document = dict(self.baseline, cpu_threads=2**32 - 1, memory_mib=maximum, presents=maximum,
+        document = dict(self.baseline, cpu_threads=2**32 - 1, memory_mib=maximum, presents=maximum, trace_dropped=True,
                         window=dict(self.baseline["window"], first_present=maximum),
                         graphics_track={"Graphics.Copy": maximum}, owned_draw_counts={"OwnedDraw.unbound": maximum})
         self.assertEqual(performance_compare.validate(document), document)
@@ -911,6 +941,35 @@ def write_ppm(path, width, height, rgb_bytes):
 
 
 class FrameIntervalSummaryTests(unittest.TestCase):
+    def test_one_pct_low_reports_the_samples_it_averages(self):
+        for count, samples in ((100, 1), (101, 2)):
+            with self.subTest(count=count):
+                intervals = [10.0] * (count - samples) + [40.0, 60.0][-samples:]
+                summary = performance_compare.summarize_frame_intervals(intervals)
+                self.assertEqual(summary["one_pct_low_samples"], samples)
+                slowest = sorted(intervals)[-samples:]
+                self.assertAlmostEqual(summary["one_pct_low_fps"], 1000.0 / (sum(slowest) / samples))
+    def test_cpu_per_present_reports_process_and_named_threads(self):
+        baseline = dict(copy.deepcopy(SUMMARY), process_cpu_ms_per_present=12.0,
+                        thread_cpu_ms_per_present={"presenter": 3.0, "queue worker 0x0": 4.0})
+        candidate = dict(copy.deepcopy(SUMMARY), process_cpu_ms_per_present=9.0,
+                         thread_cpu_ms_per_present={"presenter": 0.0})
+        report = performance_compare.compare(baseline, candidate)
+        cpu = report["cpu_ms_per_present"]
+        self.assertEqual((cpu["process"]["change"], cpu["process"]["change_pct"]), (-3.0, -25.0))
+        self.assertEqual((cpu["threads"]["presenter"]["change"], cpu["threads"]["presenter"]["change_pct"]), (-3.0, -100.0))
+        self.assertEqual(cpu["threads"]["presenter"]["candidate"], 0.0)
+        self.assertIsNone(cpu["threads"]["queue worker 0x0"]["change"])
+        rendered = performance_compare.markdown(report)
+        self.assertIn("## CPU time per present (ms)", rendered)
+        self.assertIn("| process | 12.000 | 9.000 | -3.000 | -25.000 |", rendered)
+        plain = performance_compare.compare(copy.deepcopy(SUMMARY), copy.deepcopy(SUMMARY))
+        self.assertNotIn("cpu_ms_per_present", plain)
+        self.assertNotIn("CPU time per present", performance_compare.markdown(plain))
+        with self.assertRaisesRegex(ValueError, "thread_cpu_ms_per_present.presenter must be a finite, non-negative number"):
+            performance_compare.validate(dict(baseline, thread_cpu_ms_per_present={"presenter": -1.0}))
+        performance_compare.validate(baseline)
+
     def test_summarize_tails_one_pct_low_and_hitches(self):
         intervals = [16.0] * 196 + [40.0, 55.0, 120.0, 200.0]
         summary = performance_compare.summarize_frame_intervals(intervals)
@@ -969,6 +1028,142 @@ class FrameIntervalSummaryTests(unittest.TestCase):
             replay_json.write_text(json.dumps({"frame_ms": {"each": [16.0, 17.0, 20.0]}}), encoding="utf-8")
             self.assertEqual(performance_compare.load_frame_intervals(replay_json), [16.0, 17.0, 20.0])
 
+            quoted_jsonl = Path(directory) / "quoted.jsonl"
+            quoted_jsonl.write_text(
+                '{"frame_ms": 16.0, "log": "[FrameTiming] frame=9 flip_interval_ms=160.0"}\n'
+                '{"frame_ms": 18.0}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(performance_compare.load_frame_intervals(quoted_jsonl), [16.0, 18.0])
+
+            quoted_array = Path(directory) / "quoted.json"
+            quoted_array.write_text(json.dumps([{"frame_ms": 16.0, "log": "[FrameTiming] flip_interval_ms=160.0"}]),
+                                    encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "interval\\[0\\] must be a number"):
+                performance_compare.load_frame_intervals(quoted_array)
+
+            prefixed_log = Path(directory) / "prefixed.log"
+            prefixed_log.write_text("stderr: [FrameTiming] frame=1 flip_interval_ms=16.500\n", encoding="utf-8")
+            self.assertEqual(performance_compare.load_frame_intervals(prefixed_log), [16.5])
+
+    def test_frame_timing_interval_tokens_must_be_complete_and_unique(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def load(text):
+                path = Path(directory) / "frame-timing.log"
+                path.write_text(text, encoding="utf-8")
+                return performance_compare.load_frame_intervals(path)
+
+            self.assertEqual(load("[FrameTiming] frame=1 output=1\n"
+                                  "[FrameTiming] frame=2 flip_interval_ms=16.5\n"), [16.5])
+            for token in ("120e", "120ms", "n/a", "0", "-4", "1e400"):
+                with self.subTest(token=token), self.assertRaisesRegex(ValueError, rf":2: invalid flip_interval_ms '{re.escape(token)}'"):
+                    load("[FrameTiming] frame=1 output=1\n"
+                         f"[FrameTiming] frame=2 flip_interval_ms={token} gpu_busy_ms=4.0\n")
+            with self.assertRaisesRegex(ValueError, ":1: more than one flip_interval_ms field"):
+                load("[FrameTiming] frame=1 flip_interval_ms=16.5 flip_interval_ms=16.5\n")
+
+    def test_unterminated_last_frame_timing_record_is_skipped(self):
+        complete = ("[FrameTiming] frame=1 output=1\n"
+                    "[FrameTiming] frame=2 flip_interval_ms=16.667 gpu_busy_ms=4.000\n")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame-timing.log"
+            for tail in ("[FrameTiming] frame=3 flip_interval_ms=1", "[FrameTiming] frame=3 flip_interval_ms=",
+                         "[FrameTi"):
+                path.write_text(complete + tail, encoding="utf-8")
+                errors = io.StringIO()
+                with self.subTest(tail=tail), patch("sys.stderr", errors):
+                    self.assertEqual(performance_compare.load_frame_intervals(path), [16.667])
+                    self.assertEqual(errors.getvalue(),
+                                     f"warning: {path}:3: skipped unterminated frame timing record\n")
+
+    def test_terminated_and_json_records_are_kept_with_an_unterminated_end(self):
+        cases = (("[FrameTiming] flip_interval_ms=16.667\n  ", [16.667], None),
+                 ('{"frame_ms": 16}\n{"frame_ms": 99, "log": "[FrameTiming] x"}', [16.0, 99.0], None),
+                 ("\n\n[FrameTiming] flip_interval_ms=16.667\n[FrameTiming] flip_interval_ms=1", [16.667], 4),
+                 ("16\n# [FrameTiming] end", [16.0], None))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame-timing.log"
+            for text, intervals, skipped in cases:
+                path.write_text(text, encoding="utf-8")
+                errors = io.StringIO()
+                with self.subTest(text=text), patch("sys.stderr", errors):
+                    self.assertEqual(performance_compare.load_frame_intervals(path), intervals)
+                    expected = f"warning: {path}:{skipped}: skipped unterminated frame timing record\n" if skipped else ""
+                    self.assertEqual(errors.getvalue(), expected)
+
+    def test_marker_mentioned_outside_a_timing_record_does_not_hide_a_broken_end(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame-timing.log"
+            for first in ('{"frame_ms": 16, "log": "[FrameTiming] x"}', "# [FrameTiming] x\n16"):
+                path.write_text(first + "\n[", encoding="utf-8")
+                with self.subTest(first=first), self.assertRaisesRegex(ValueError, r"invalid number '\['"):
+                    performance_compare.load_frame_intervals(path)
+
+    def test_frame_interval_diagnostics_use_physical_line_numbers(self):
+        cases = (
+            ("bad", "invalid number 'bad'", ""),
+            ('{"ms":}', "Expecting value", ""),
+            ("[FrameTiming] flip_interval_ms=bad", "invalid flip_interval_ms 'bad'",
+             "[FrameTiming] flip_interval_ms="),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "after.log"
+            for malformed, message, tail in cases:
+                path.write_text(f"\n\n\n\n16\n{malformed}\n{tail}", encoding="utf-8")
+                errors = io.StringIO()
+                with self.subTest(malformed=malformed), patch("sys.stderr", errors):
+                    with self.assertRaisesRegex(ValueError, message) as raised:
+                        performance_compare.load_frame_intervals(path)
+                    self.assertTrue(str(raised.exception).startswith(f"{path}:6: "), str(raised.exception))
+                    warning = f"warning: {path}:7: skipped unterminated frame timing record\n"
+                    self.assertEqual(errors.getvalue(), warning if tail else "")
+
+    def test_interval_validation_reports_physical_line_and_index(self):
+        cases = (
+            ("\n\n16\n-1\n", 4, "interval[1] must be finite and positive"),
+            ('\n\n{"ms":16}\n{"ms":false}\n', 4, "interval[1] must be a number"),
+            ("16\f0\n", 1, "interval[1] must be finite and positive"),
+            ('{"ms":16}\n{"ms":' + '9' * 400 + '}\n', 2, "interval[1] must be finite and positive"),
+            ('{"ms":16}\u2028{"ms":false}\n', 1, "interval[1] must be a number"),
+            ("[\n16,\n0\n]", None, "interval[1] must be finite and positive"),
+            ('{"frame_ms":{"each":[0,-1]}}', None,
+             "interval[1] must be finite and non-negative"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "intervals.log"
+            for text, line, message in cases:
+                with self.subTest(text=text):
+                    path.write_bytes(text.encode("utf-8"))
+                    with self.assertRaises(ValueError) as raised:
+                        performance_compare.load_frame_intervals(path)
+                    location = f"{path}:{line}" if line is not None else str(path)
+                    self.assertEqual(str(raised.exception), f"{location}: {message}")
+
+            path.write_bytes(b'{"frame_ms":{"each":[0,16]}}')
+            self.assertEqual(performance_compare.load_frame_intervals(path), [0.0, 16.0])
+
+    def test_row_separators_do_not_advance_physical_line_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "intervals.log"
+            for separator in ("\f", "\u0085", "\u2028", "\u2029"):
+                with self.subTest(separator=separator):
+                    path.write_bytes(f"{separator}16\nbad\n".encode("utf-8"))
+                    with self.assertRaises(ValueError) as raised:
+                        performance_compare.load_frame_intervals(path)
+                    self.assertEqual(str(raised.exception), f"{path}:2: invalid number 'bad'")
+
+                    text = (f'{{"ms":16}}{separator}{{"ms":17}}\r\n'
+                            "[FrameTiming] flip_interval_ms=1")
+                    path.write_bytes(text.encode("utf-8"))
+                    errors = io.StringIO()
+                    with patch("sys.stderr", errors):
+                        self.assertEqual(performance_compare.load_frame_intervals(path),
+                                         [16.0, 17.0])
+                    self.assertEqual(
+                        errors.getvalue(),
+                        f"warning: {path}:2: skipped unterminated frame timing record\n",
+                    )
+
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             empty_path = Path(directory) / "empty.txt"
@@ -995,6 +1190,43 @@ class VisualTripletTests(unittest.TestCase):
             write_ppm(ppm, 3, 2, raw)
             for p in (p24, p32, ppm):
                 self.assertEqual(performance_compare.load_rgb_image(p), (3, 2, raw))
+
+    def test_bmp_pixel_data_may_not_start_inside_the_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "one.bmp"
+            write_bmp(path, 1, 1, [bytes([255, 255, 255])], bpp=24, top_down=False)
+            data = bytearray(path.read_bytes())
+            struct.pack_into("<I", data, 10, 50)
+            path.write_bytes(bytes(data))
+            with self.assertRaisesRegex(ValueError, "starts inside the 54-byte header"):
+                performance_compare.load_rgb_image(path)
+            gapped = bytes(data[:54]) + bytes(4) + bytes(data[54:])
+            gapped = bytearray(gapped)
+            struct.pack_into("<I", gapped, 10, 58)
+            path.write_bytes(bytes(gapped))
+            self.assertEqual(performance_compare.load_rgb_image(path), (1, 1, bytes([255, 255, 255])))
+
+    def test_cli_refuses_bmp_offset_inside_header_with_exit_two(self):
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "before.jsonl"
+            after = Path(directory) / "after.jsonl"
+            for p in (before, after):
+                p.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8")
+            white = Path(directory) / "white.bmp"
+            black = Path(directory) / "black.bmp"
+            write_bmp(white, 1, 1, [bytes([255, 255, 255])], bpp=24, top_down=False)
+            write_bmp(black, 1, 1, [bytes([0, 0, 0])], bpp=24, top_down=False)
+            bad = Path(directory) / "bad.bmp"
+            data = bytearray(white.read_bytes())
+            struct.pack_into("<I", data, 10, 50)
+            bad.write_bytes(bytes(data))
+            run = subprocess.run([sys.executable, str(Path(performance_compare.__file__)), str(before), str(after),
+                                  "--visual-triplet", str(black), str(black), str(bad), "--json"],
+                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("starts inside the 54-byte header", run.stderr)
+            self.assertNotIn("Traceback", run.stderr)
+            self.assertEqual(run.stdout, "")
 
     def test_localized_tile_regression_is_caught_by_triplet_gate(self):
         with tempfile.TemporaryDirectory() as directory:

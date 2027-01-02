@@ -80,7 +80,7 @@ void run() {
     const WindowsLoadImage image(Source, elfHeaders());
     const auto endRva = image.GetEndRva();
 
-    auto sections = image.BuildSections();
+    auto sections = WindowsLoadImage(image).TakeSections();
     auto nextRva = endRva;
     WindowsTrampolineBuilder().Build({site(0x1002), site(0x1010)}, image, sections, nextRva);
     require(sections.size() == 3 && sections.back().Name == ".amdstub" && sections.back().Rva == endRva, "Stub section was not appended");
@@ -88,7 +88,7 @@ void run() {
     require(sections[0].Data[2] == 0xE9 && sections[0].Data[7] == 0x90 && sections[0].Data[0x10] == 0xE9 && sections[0].Data[0x15] == 0x90, "Sites were not replaced by jumps");
     require(sections.back().Data.size() < Codegen::SharedStubData().size(), "Shared stub data was placed for stubs that do not use it");
 
-    auto sharedSections = image.BuildSections();
+    auto sharedSections = WindowsLoadImage(image).TakeSections();
     auto sharedRva = endRva;
     auto shared = site(0x1002);
     shared.Body = {0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00, 0xE9, 0x00, 0x00, 0x00, 0x00};
@@ -104,7 +104,7 @@ void run() {
     std::memcpy(&displacement, stubs.data() + stubOffset + 3, sizeof(displacement));
     require(static_cast<std::int64_t>(stubOffset) + 7 + displacement == static_cast<std::int64_t>(constant), "Shared stub relocation does not point at its constant");
 
-    const auto fresh = image.BuildSections();
+    const auto fresh = WindowsLoadImage(image).TakeSections();
     requireRejected(image, {site(0x1002), site(0x1004)}, fresh, endRva, "Overlapping AMD-only trampoline sites");
     requireRejected(image, {site(0x1004), site(0x1002)}, fresh, endRva, "Overlapping AMD-only trampoline sites");
     requireRejected(image, {site(0x1002), site(0x1002)}, fresh, endRva, "Overlapping AMD-only trampoline sites");
@@ -119,7 +119,27 @@ void run() {
     requireRejected(image, {site(0x1002)}, fresh, endRva - SectionAlignment, "Windows trampoline section overlaps preceding section");
     requireRejected(image, {site(0x1002)}, sections, nextRva, "Duplicate Windows trampoline section");
 
-    auto untouched = image.BuildSections();
+    auto inPlace = site(0x1010);
+    inPlace.Body = {0xEB, 0x02};
+    inPlace.Length = inPlace.Body.size();
+    inPlace.OriginalBytes.resize(inPlace.Length);
+    inPlace.InPlace = true;
+    auto mixedSections = WindowsLoadImage(image).TakeSections();
+    auto mixedRva = endRva;
+    WindowsTrampolineBuilder().Build({inPlace, site(0x1002)}, image, mixedSections, mixedRva);
+    require(mixedSections[0].Data[0x10] == 0xEB && mixedSections[0].Data[0x11] == 0x02 && mixedSections[0].Data[0x12] == SiteBytes[2] && mixedSections[0].Data[2] == 0xE9, "Bytes written in place were not put beside a stub's jump");
+    auto inPlaceSections = WindowsLoadImage(image).TakeSections();
+    auto inPlaceRva = endRva;
+    WindowsTrampolineBuilder().Build({inPlace}, image, inPlaceSections, inPlaceRva);
+    require(inPlaceSections.size() == fresh.size() && inPlaceRva == endRva && inPlaceSections[0].Data[0x10] == 0xEB, "Bytes written in place added a stub section");
+    requireRejected(image, {site(0x1010), inPlace}, fresh, endRva, "Overlapping AMD-only trampoline sites");
+    auto rewritten = inPlace;
+    rewritten.OriginalBytes[0] = 0x90;
+    requireRejected(image, {site(0x1002), rewritten}, fresh, endRva, "AMD-only site bytes changed before patching");
+    inPlace.Body.push_back(0x90);
+    requireRejected(image, {inPlace}, fresh, endRva, "Invalid AMD-only trampoline site");
+
+    auto untouched = WindowsLoadImage(image).TakeSections();
     auto untouchedRva = endRva;
     WindowsTrampolineBuilder().Build({}, image, untouched, untouchedRva);
     require(untouched.size() == fresh.size() && untouchedRva == endRva, "Empty site list changed the image");

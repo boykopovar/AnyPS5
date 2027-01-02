@@ -185,7 +185,7 @@ int DriveExitOrder() {
     std::puts("Guest finalizers ran before shutdown");
     return 0;
 }
-int DriveRelaunch() {
+void CheckRelaunch() {
     const auto self = OwnExecutable();
     const auto secondary = self.parent_path() / ("picker.picker.bin" + self.extension().string());
     std::filesystem::copy_file(self, secondary, std::filesystem::copy_options::overwrite_existing);
@@ -204,8 +204,6 @@ int DriveRelaunch() {
     for (int attempt = 0; attempt < 100 && std::filesystem::exists(secondary) && !std::filesystem::remove(secondary, ignored); ++attempt)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     Require(text == "shutdown\narguments: --secondary|two words|quote\"d\\|\nsecondary shutdown\nrelaunched\n");
-    std::puts("Guest relaunch completed");
-    return 0;
 }
 
 int DriveExitDrain() {
@@ -292,7 +290,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (argc > firstArgument && std::strcmp(argv[firstArgument], "--relaunch-driver") == 0) {
-        return DriveRelaunch();
+        CheckRelaunch();
+#ifndef _WIN32
+        SetVariable("APS5_EBOOT", {});
+        CheckRelaunch();
+#endif
+        std::puts("Guest relaunch completed");
+        return 0;
     }
     if (argc > firstArgument && std::strcmp(argv[firstArgument], "--relaunch") == 0) {
         LibcRegisterShutdown_nid_postfix(MainShutdown);

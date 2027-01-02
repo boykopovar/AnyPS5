@@ -3129,12 +3129,13 @@ int main() {
                 b.emit(opcode, IrType::Void, {&old, &written, &active});
                 break;
             case IrOpcode::LoadBufferU32:
-                b.keep(b.select(exec, b.emit(opcode, IrType::U32, {&b.emit(IrOpcode::GetBufferResource, IrType::BufferResource, {}), &written, &b.constant(0u), &b.constant(0u), &active}), old));
+                b.keep(b.select(exec, b.emit(opcode, IrType::U32, {&b.emit(IrOpcode::GetBufferResource, IrType::BufferResource, {}), &written, &b.constant(0u), &b.constant(0u), &old, &active}), old));
                 break;
             case IrOpcode::ImageRead: {
                 auto& address = b.emit(IrOpcode::MakeImageAddress, IrType::ImageAddress, {&written, &old});
                 auto& image = b.emit(IrOpcode::GetImageResource, IrType::ImageResource, {});
-                auto& read = b.emit(opcode, IrType::U32x4, {&image, &address, &active});
+                auto& previous = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&old, &old, &old, &old});
+                auto& read = b.emit(opcode, IrType::U32x4, {&image, &address, &previous, &active});
                 b.keep(b.select(exec, b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&read, &b.constant(0u)}), old));
                 break;
             }

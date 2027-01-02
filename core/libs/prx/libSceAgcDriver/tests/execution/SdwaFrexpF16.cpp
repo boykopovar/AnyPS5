@@ -294,8 +294,8 @@ void CheckRefused(AgcDriver::VulkanDevice& device) {
         const char* expectedError;
     };
     const std::array<RefusedCase, 3> cases{{
-        {0x7e14b2f9u, 0x00000404u, "is not supported"},
-        {0x7e14b4f9u, 0x00000404u, "is not supported"},
+        {0x7e14b2f9u, 0x00070404u, "VOP1 SDWA selector is invalid"},
+        {0x7e14b4f9u, 0x00070404u, "VOP1 SDWA selector is invalid"},
         {0x7e14b2f9u, 0x00041804u, "is not supported"},
     }};
     for (const auto& c : cases) {

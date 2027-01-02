@@ -14,6 +14,7 @@
 #include <limits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -589,6 +590,32 @@ void htileFillDropTests() {
     }
     Require(keys() == DccKeys::Clear1111, "a drop must leave a later fill noted outside a dispatch");
     forget();
+    const auto forgetPart = [&](std::size_t begin, std::size_t size) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address + begin), size);
+    };
+    constexpr std::size_t parts = 4u;
+    for (const bool recorded : {false, true}) {
+        {
+            PendingHtileFill fill;
+            NoteHtileDepthClear(address - bytes, bytes * parts, 0u, fill.note);
+            forgetPart(bytes, bytes);
+            Require(RegisteredHtileFillCount() == base + 2u && keys() == DccKeys::Uncompressed, "a pending fill that lost its middle must keep both ends pending");
+            if (recorded) fill.Commit();
+        }
+        Require(RegisteredHtileFillCount() == (recorded ? base + 2u : base), recorded ? "a recorded fill must keep the ends beside a replaced range" : "a dropped dispatch must take back every part of its fill that a replacement left");
+        Require(keys() == (recorded ? DccKeys::Clear1111 : DccKeys::Uncompressed), recorded ? "a recorded fill must prove the clear of the part that was kept" : "a dropped dispatch must not leave a sampled clear in a part of its fill");
+        forgetPart(0u - bytes, bytes * parts);
+    }
+    NoteHtileDepthClear(address, bytes);
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        forgetPart(bytes / 2u, bytes / 2u);
+    }
+    Require(keys() == DccKeys::Uncompressed, "a dropped refill must not bring back the replaced part of an earlier fill");
+    Require(RegisteredHtileFillCount() == base + 1u, "a dropped refill must bring back the part of an earlier fill that was not replaced");
+    forget();
     Require(RegisteredHtileFillCount() == base, "the fill drop tests must leave the registry as they found it");
 }
 
@@ -971,6 +998,94 @@ void packedFloatDccClearTests() {
     }
 }
 
+void color1555DccClearTests() {
+    for (std::uint32_t swap = 0; swap < 4; ++swap) Require(DccAlphaOnMsb(VK_FORMAT_A1R5G5B5_UNORM_PACK16, swap) == (swap < 2u), "a 1_5_5_5 target with component swap " + std::to_string(swap) + " did not keep its DCC alpha in the field that holds the export alpha");
+    struct Case {
+        DccKeys keys;
+        bool alphaOnMsb;
+        std::uint16_t texel;
+        std::array<float, 4> clear;
+    };
+    for (const auto& test : {Case{DccKeys::Clear0000, true, 0x0000u, {0, 0, 0, 0}}, Case{DccKeys::Clear0001, true, 0x8000u, {0, 0, 0, 1}}, Case{DccKeys::Clear1110, true, 0x7fffu, {1, 1, 1, 0}}, Case{DccKeys::Clear1111, true, 0xffffu, {1, 1, 1, 1}},
+                             Case{DccKeys::Clear0000, false, 0x0000u, {0, 0, 0, 0}}, Case{DccKeys::Clear0001, false, 0x001fu, {0, 0, 1, 0}}, Case{DccKeys::Clear1110, false, 0xffe0u, {1, 1, 0, 1}}, Case{DccKeys::Clear1111, false, 0xffffu, {1, 1, 1, 1}}}) {
+        const std::string what = std::string("the ") + DccKeysName(test.keys) + " DCC clear of an A1R5G5B5 target with its DCC alpha " + (test.alphaOnMsb ? "in bit 15" : "in bits 0-4");
+        std::array<std::uint16_t, 8> texels{};
+        texels.fill(0x5a5au);
+        Require(FillDccClear(VK_FORMAT_A1R5G5B5_UNORM_PACK16, test.keys, test.alphaOnMsb, std::as_writable_bytes(std::span(texels))), what + " was not encoded");
+        for (const auto texel : texels) Require(texel == test.texel, what + " stored the wrong halfword");
+        std::array<std::uint32_t, 4> pattern{};
+        std::memcpy(pattern.data(), texels.data(), sizeof(pattern));
+        VkClearColorValue clear{};
+        Require(ClearColorForTexel(VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, pattern, clear), what + " has no host clear value");
+        for (std::uint32_t component = 0; component < 4; ++component) Require(clear.float32[component] == test.clear[component], what + " cleared the wrong A1R5G5B5 components");
+    }
+}
+
+void dccClearChannelTests() {
+    std::array<std::byte, 16> texels{};
+    alignas(64) std::array<std::uint8_t, 16> keys{};
+    GuestTextureResource resource{};
+    resource.dccAddress = reinterpret_cast<std::uint64_t>(keys.data());
+    const auto read = [&](std::uint32_t format, std::uint8_t key) {
+        keys.fill(key);
+        resource.format = format;
+        return TextureClearKeys(resource, keys.size() * 256u);
+    };
+    for (const std::uint32_t format : {1u, 2u, 5u, 6u, 7u, 8u, 11u, 12u, 13u}) {
+        const auto name = "guest format " + std::to_string(format);
+        Require(read(format, 0x00) == DccKeys::Clear0000 && read(format, 0x40) == DccKeys::Clear0001 && read(format, 0x80) == DccKeys::Clear1110 && read(format, 0xc0) == DccKeys::Clear1111, name + " must keep its 0000, 0001, 1110 and 1111 DCC clear codes");
+    }
+    for (const auto format : {VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R8_SINT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R32_SFLOAT}) {
+        for (const bool alphaOnMsb : {false, true}) {
+            for (const auto keys : {DccKeys::Clear0001, DccKeys::Clear1110, DccKeys::Clear1111}) Require(FillDccClear(format, keys, alphaOnMsb, texels), std::string("a one-channel ") + DccKeysName(keys) + " DCC clear was not encoded");
+        }
+    }
+    for (const bool alphaOnMsb : {false, true}) {
+        std::array<std::uint8_t, 16> pairs{};
+        Require(FillDccClear(VK_FORMAT_R8G8_UNORM, DccKeys::Clear0001, alphaOnMsb, std::as_writable_bytes(std::span(pairs))), "a two-channel 0001 DCC clear was not encoded");
+        for (std::size_t index = 0; index < pairs.size(); ++index) Require(pairs[index] == ((index % 2u == 1u) == alphaOnMsb ? 0xffu : 0u), "a two-channel 0001 DCC clear did not set the channel gfx8_get_dcc_clear_parameters takes as alpha");
+    }
+}
+
+void packed16DccClearTests() {
+    alignas(64) std::array<std::uint8_t, 4> keys{};
+    GuestTextureResource resource{};
+    resource.width = 16;
+    resource.height = 16;
+    resource.dccAddress = reinterpret_cast<std::uint64_t>(keys.data());
+    const auto check = [&](std::uint32_t format, bool alphaOnMsb, std::uint8_t key, std::uint16_t expected) {
+        resource.format = format;
+        resource.dccAlphaOnMsb = alphaOnMsb;
+        keys.fill(key);
+        const auto name = "guest format " + std::to_string(format) + " under DCC key " + std::to_string(key) + (alphaOnMsb ? " with alpha on the MSB" : " with alpha on the LSB");
+        const auto proved = TextureClearKeys(resource, 1024);
+        Require(proved != DccKeys::Uncompressed, name + " is read as stored");
+        std::array<std::uint16_t, 8> texels{};
+        texels.fill(0x5a5au);
+        ReadTextureSurface(resource, proved, std::as_writable_bytes(std::span(texels)));
+        for (const auto texel : texels) Require(texel == expected, name + " read the wrong clear texel");
+    };
+    for (const auto alphaOnMsb : {false, true}) {
+        for (const std::uint32_t format : {133u, 135u, 136u}) {
+            check(format, alphaOnMsb, 0x00, 0x0000u);
+            check(format, alphaOnMsb, 0xc0, 0xffffu);
+        }
+    }
+    check(135u, false, 0x40, 0x0001u);
+    check(135u, false, 0x80, 0xfffeu);
+    check(135u, true, 0x40, 0xf800u);
+    check(135u, true, 0x80, 0x07ffu);
+    check(136u, false, 0x40, 0x000fu);
+    check(136u, false, 0x80, 0xfff0u);
+    check(136u, true, 0x40, 0xf000u);
+    check(136u, true, 0x80, 0x0fffu);
+    resource.format = 133u;
+    for (const std::uint8_t key : {std::uint8_t{0x40}, std::uint8_t{0x80}}) {
+        keys.fill(key);
+        Require(TextureClearKeys(resource, 1024) == DccKeys::Uncompressed, "a 5_6_5 texture, which has no alpha channel, encoded a DCC clear code that sets alpha apart from color");
+    }
+}
+
 void fillContractTests() {
     std::array<std::uint32_t, 4> texels;
     texels.fill(0xdeadbeefu);
@@ -1201,6 +1316,9 @@ void RunTextureFormatTests() {
     replacedCopyTests();
     htileDescriptorProofTests();
     packedFloatDccClearTests();
+    color1555DccClearTests();
+    dccClearChannelTests();
+    packed16DccClearTests();
     fillContractTests();
     singleComponentDccClearTests();
     gcnBufferFormatTests();

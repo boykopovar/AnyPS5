@@ -21,6 +21,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <initializer_list>
@@ -43,6 +44,7 @@ struct DriverTestAccess {
         pending.donor = donor;
     }
     static void LearnPendingRelocation(std::uint64_t key) { Driver::Get().learnPendingRelocation(key); }
+    static std::shared_ptr<const ShaderRecompiler::RecompileResult> PatchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) { return Driver::patchDataWords(variant, words); }
     static std::shared_ptr<const DrawRelocation> Relocation(std::uint64_t identity) {
         const auto found = Driver::Get().drawRelocations.find(identity);
         return found == Driver::Get().drawRelocations.end() ? nullptr : found->second;
@@ -416,6 +418,35 @@ void RelocatedStagesKeepTheirRegisteredViews() {
     GuestAllocations::Mutation().Remove(texels.data());
 }
 
+void PatchedStagesShareTheBindingsTheyDoNotChange() {
+    ShaderRecompiler::SetGcnGuestShaders(false);
+    const std::vector<std::uint32_t> descriptor{Low(Buffer.data()), High(Buffer.data()) | (16u << 16u), 4u, 0x20077facu};
+    auto donor = std::make_shared<RecompileResult>();
+    donor->bindings.push_back(GuestBuffer(descriptor, false));
+    donor->bindings.push_back(GuestBuffer({Low(Buffer.data()) + 0x100u, descriptor[1], 4u, descriptor[3]}, false));
+    donor->bindings.back().binding = 1;
+    donor->bindings.Share();
+    const auto shares = std::getenv("APS5_NO_SHARED_RESULT_BINDINGS") == nullptr;
+
+    const auto moved = Variant(donor);
+    moved->descriptorPatches = {{0u, 0u, descriptor[0] + 0x200u}};
+    Driver::applyShaderDataPatches(*moved);
+    Require(moved->compiled != donor && !moved->compiled->bindings.SharesItem(donor->bindings, 0) && moved->compiled->bindings.SharesItem(donor->bindings, 1) == shares, "a stage patched with a moved descriptor did not keep the bindings the patches left alone");
+    const RecompileResult again = *moved->compiled;
+    Require(again.bindings.SharesItem(moved->compiled->bindings, 0) == shares && again.bindings.SharesItem(moved->compiled->bindings, 1) == shares, "a patched stage did not share its bindings with the stages made from it");
+    Require(std::as_const(moved->compiled->bindings)[0].guestDescriptor[0] == descriptor[0] + 0x200u && std::as_const(donor->bindings)[0].guestDescriptor[0] == descriptor[0], "patching a stage changed the stage it was made from");
+
+    const auto filled = Variant(donor);
+    filled->flatBinding = 1;
+    filled->dataPositions = {0u};
+    filled->dataSlots = {2u};
+    const auto patched = DriverTestAccess::PatchDataWords(*filled, {9u});
+    Require(patched != donor && patched->bindings.SharesItem(donor->bindings, 0) == shares && !patched->bindings.SharesItem(donor->bindings, 1), "a stage with data words written did not keep the bindings it did not write");
+    const RecompileResult next = *patched;
+    Require(next.bindings.SharesItem(patched->bindings, 0) == shares && next.bindings.SharesItem(patched->bindings, 1) == shares, "a stage with data words written did not share its bindings with the stages made from it");
+    Require(std::as_const(patched->bindings)[1].guestDescriptor[2] == 9u && std::as_const(donor->bindings)[1].guestDescriptor[2] == 4u, "writing data words changed the stage they were written for");
+}
+
 void BufferValueWordsKeyByNothing() {
     const RelocatableUserWord word{4u, {}, true, 0u};
     bool readable = true;
@@ -516,6 +547,7 @@ int main() {
     try {
         CalleeWordsAreKeyedByTheirCode();
         BufferValueWordsArePatchedInTheirBinding();
+        PatchedStagesShareTheBindingsTheyDoNotChange();
         BufferValueWordsKeyByNothing();
         ForwardedWordsExcludeEveryInterpretedWord();
         RelocatedStagesKeepTheirRegisteredViews();

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -18,6 +19,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "BindlessImageAbi.hpp"
+#include "ShaderDiskCache.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "SpirvBackend/SpirvCullDistances.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
@@ -236,6 +238,10 @@ bool GeneratedAfterVertex(const State& state, std::span<const CompiledShader> sh
     return state.rectList || BarycentricPatches(state, shaders) || (state.stages.path == ShaderPath::Vertex && std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Geometry; }));
 }
 
+bool StereoGeometryStage(const State& state, std::span<const CompiledShader> shaders) {
+    return state.stereoViewport != 0u && state.stages.path == ShaderPath::Vertex && !shaders.empty() && shaders.back().program != nullptr && !shaders.back().program->barycentricEmulation.active;
+}
+
 bool FragmentInterlock(std::span<const CompiledShader> shaders) {
     return std::any_of(shaders.begin(), shaders.end(), [](const CompiledShader& shader) {
         if (shader.stage != ShaderRecompiler::ShaderStage::Fragment || shader.program == nullptr) return false;
@@ -318,6 +324,12 @@ bool ReadsProvokingVertex(const ShaderRecompiler::RecompileResult& program) {
     });
 }
 
+bool WritesViewportIndex(const ShaderRecompiler::RecompileResult& program) {
+    ProvokingDecorations decorations;
+    if (!ReadProvokingDecorations(program, decorations)) return true;
+    return std::ranges::any_of(decorations.builtIns, [](const auto& builtIn) { return builtIn.second == spv::BuiltInViewportIndex; });
+}
+
 bool WritesProvokingVertexBuiltIn(const ShaderRecompiler::RecompileResult& program) {
     ProvokingDecorations decorations;
     if (!ReadProvokingDecorations(program, decorations)) return true;
@@ -329,12 +341,16 @@ bool WritesProvokingVertexBuiltIn(const ShaderRecompiler::RecompileResult& progr
 
 }
 
+bool BarycentricPatchTopology(const State& state, bool primitiveListRestart, bool indexed) {
+    return (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !primitiveListRestart)) || (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!state.primitiveRestart || !indexed));
+}
+
 bool LastVertexPatches(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast, bool tessellation, bool primitiveListRestart, bool indexed) {
     if (provokingVertexLast || !tessellation || state.provokingVertexMode != VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT) return false;
     if (state.rectList || state.stages.path != ShaderPath::Vertex || state.stages.mesh || state.stages.tessellation) return false;
     if (shaders.size() != 2u || shaders[0].stage != ShaderRecompiler::ShaderStage::Vertex || shaders[1].stage != ShaderRecompiler::ShaderStage::Fragment || shaders[0].program == nullptr || shaders[1].program == nullptr) return false;
     if (!ReadsProvokingVertex(*shaders[1].program) || WritesProvokingVertexBuiltIn(*shaders[0].program)) return false;
-    return (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!state.primitiveRestart || !primitiveListRestart)) || (state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!state.primitiveRestart || !indexed));
+    return BarycentricPatchTopology(state, primitiveListRestart, indexed);
 }
 
 bool LastVertexPerVertexInputs(const State& state, std::span<const CompiledShader> shaders, bool provokingVertexLast) {
@@ -372,6 +388,7 @@ void ValidateProvokingVertex(const Context& context, const State& state, std::sp
     if (!context.provokingVertexLast) {
         const bool observed = std::any_of(shaders.begin(), shaders.end(), [&](const CompiledShader& shader) {
             if (shader.stage == ShaderRecompiler::ShaderStage::Fragment) return shader.program == nullptr || ReadsProvokingVertex(*shader.program);
+            if (shader.stage == ShaderRecompiler::ShaderStage::Geometry && StereoGeometryStage(state, shaders)) return false;
             return shader.program != nullptr && WritesProvokingVertexBuiltIn(*shader.program);
         });
         if (!observed) return;
@@ -587,6 +604,11 @@ void appendKey(std::vector<std::byte>& key, const TValue& value) {
     static_assert(std::is_trivially_copyable_v<TValue>);
     const auto bytes = std::as_bytes(std::span(&value, 1));
     key.insert(key.end(), bytes.begin(), bytes.end());
+}
+
+const VkViewport* ClippedDepthBiasViewport(const State& state) {
+    if (!state.extraViewports.empty() || state.depthRemap.mode != 0 || state.depthClamp == RasterDepthClamp::WithoutClip) return nullptr;
+    return &state.viewport;
 }
 
 bool FallbackDepth16(const Context& context, const State& state) {
@@ -1273,7 +1295,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         VkPipelineViewportDepthClipControlCreateInfoEXT depthClip{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
         depthClip.negativeOneToOne = state.negativeOneToOne;
         if (state.negativeOneToOne) viewports.pNext = &depthClip;
-        Require(!patches || state.extraViewports.empty(), "a viewport index through the barycentric patch stages is unsupported");
+        Require(!patches || state.extraViewports.empty() || !WritesViewportIndex(*shaders.front().program), "a viewport index through the barycentric patch stages is unsupported");
         viewports.viewportCount = ViewportCount(state);
         viewports.scissorCount = ViewportCount(state);
         PipelineLibraryKeys keys;
@@ -1421,6 +1443,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             rendering.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
         }
         if (dynamicRendering) pipelineInfo.pNext = &rendering;
+        for (const auto& shader : shaders) ShaderRecompiler::ShaderDiskCache::ReleaseRead(shader.program->spirv);
         timing.Mark("modules_and_state");
         if (prebuilding && !libraries) {
             for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
@@ -1445,15 +1468,18 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
                 return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, created);
             }), "vkCreateGraphicsPipelines");
         };
-        if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, false, _modules);
-        else create(&pipeline);
-        if (alternateAlpha) {
-            blend.pAttachments = secondChannels.data();
-            create(&secondChannel);
-        }
-        if (state.depthBiasPerFace) {
-            raster.cullMode = VK_CULL_MODE_FRONT_BIT;
-            create(&backFaces);
+        {
+            const PipelineBuildClockPause pause(HostStall::guestBlocking && !PipelineJournalReplaying());
+            if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, false, _modules);
+            else create(&pipeline);
+            if (alternateAlpha) {
+                blend.pAttachments = secondChannels.data();
+                create(&secondChannel);
+            }
+            if (state.depthBiasPerFace) {
+                raster.cullMode = VK_CULL_MODE_FRONT_BIT;
+                create(&backFaces);
+            }
         }
         for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
         _modules.clear();
@@ -1468,7 +1494,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
 }
 
 bool Pipeline::Prebuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders) {
-    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return !shader.program->stencilReferences.empty(); })) return false;
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return !shader.program->stencilReferences.empty() || shader.program->stencilAttachmentExport; })) return false;
     struct Scope {
         Scope() { prebuilding = true; prebuilt = false; }
         ~Scope() { prebuilding = false; }
@@ -1574,8 +1600,9 @@ std::shared_ptr<Framebuffer> Pipeline::AcquireFramebuffer(std::span<const VkImag
     return framebuffer;
 }
 
-void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents, VkImageLayout colorLayout) const {
+void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents, VkImageLayout colorLayout, bool samplesDepth) const {
     const auto commands = recording.Commands();
+    Require(!samplesDepth || dynamicRendering, "sampling an attached depth target requires dynamic rendering");
     if (dynamicRendering) {
         const auto views = framebuffer.Views();
         Require(views.size() == attachments, "render targets do not match the pipeline's attachments");
@@ -1594,7 +1621,7 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
             depth.imageView = views.back();
             depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            depth.storeOp = samplesDepth ? VK_ATTACHMENT_STORE_OP_NONE_KHR : VK_ATTACHMENT_STORE_OP_STORE;
         }
         VkRenderingInfoKHR rendering{VK_STRUCTURE_TYPE_RENDERING_INFO_KHR};
         rendering.renderArea = {{0, 0}, extent};
@@ -1642,7 +1669,7 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
         return;
     }
     if (depthBias) {
-        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant);
+        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant, ClippedDepthBiasViewport(state));
         recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.depthBiasSlope, constant.representation);
     }
     if (!depthBounds) return;
@@ -1655,7 +1682,7 @@ void Pipeline::setLibraryState(CommandState& recording, const State& state) cons
     const auto [minDepthBounds, maxDepthBounds] = depthBounds ? HostDepthBounds(context, state) : std::pair{0.0f, 1.0f};
     recording.SetCullMode(context, overrideNoCull ? VK_CULL_MODE_NONE : state.cullMode);
     recording.SetFrontFace(context, state.frontFace);
-    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
+    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant, ClippedDepthBiasViewport(state)) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
     recording.SetDepthBias(context, constant.value, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f, constant.representation);
     if (dynamicDepthBiasEnable) recording.SetDepthBiasEnable(context, depthBias);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
@@ -1719,7 +1746,7 @@ void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, co
     recording.BindPipeline(context, backFaces, dynamicSlots);
     setColorWriteMasks(recording, state, masked, false);
     setViewports(recording, state);
-    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant);
+    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant, ClippedDepthBiasViewport(state));
     recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.backDepthBiasSlope, constant.representation);
     if (depthBounds) {
         const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
@@ -2236,7 +2263,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         return nullptr;
     };
     const auto record = [&] {
-        if (PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+        if (context.persistPipelineJournal && PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
     };
     std::shared_ptr<Pipeline> resident;
     const auto serveResident = [&] {
@@ -2305,6 +2332,8 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             if (waited[0] != '\0') traceFirstGraphicsUse(waited, "wait");
         }
         try {
+            const PipelineBuildClockPause pause(HostStall::guestBlocking && !PipelineJournalReplaying()
+                && joined->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
             resident = joined->result.get();
         } catch (...) {
             if (buildingRequest) throw;

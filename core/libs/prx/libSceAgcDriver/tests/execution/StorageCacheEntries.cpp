@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -18,7 +19,6 @@
 #include <mutex>
 #include <span>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -397,9 +397,10 @@ int main(int argc, char** argv) {
                 Require(cached == !images[surface].expired(), "surface " + std::to_string(surface) + (cached ? " is cached but its weak image expired" : " was evicted but its image is still alive"));
             }
             if (profile) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10500));
+                StorageTexture::AgeTrafficReportForTest(std::chrono::seconds(10));
                 StorageTexture::FlushPending(base + (Surfaces - 1u) * stride, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
                 device->WaitIdle();
+                AgcDriver::ProfileOutput_nid_no_patch().Flush();
             }
         } catch (...) {
             release();

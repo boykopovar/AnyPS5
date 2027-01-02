@@ -264,18 +264,17 @@ void TestReleasedView() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     if (!ProcessParametersFixture::Install(processParameters.data(), processParameters.size())) return 1;
-    for (const std::uint32_t version : {0u, 0x03200001u, 0x04000001u, 0x05ffffffu, 0x06000000u, 0x08600001u, 0x09000000u, 0x11000001u}) {
-        std::memcpy(processParameters.data() + 0x14, &version, sizeof(version));
-        const bool isWebKit616 = version >= kFirstVersionWithWebKit616;
-        TestStart();
-        TestCallbacks();
-        TestInspectionDefault(isWebKit616);
-        TestTerminate();
-        TestRelatedPages();
-        for (const bool loads : {false, true}) TestClose(loads, isWebKit616);
-        TestReleasedView();
-        RunUntilIdle();
-    }
+    const std::uint32_t version = argc > 1 ? static_cast<std::uint32_t>(std::strtoul(argv[1], nullptr, 16)) : 0;
+    std::memcpy(processParameters.data() + 0x14, &version, sizeof(version));
+    const bool isWebKit616 = version >= kFirstVersionWithWebKit616;
+    TestStart();
+    TestCallbacks();
+    TestInspectionDefault(isWebKit616);
+    TestTerminate();
+    TestRelatedPages();
+    for (const bool loads : {false, true}) TestClose(loads, isWebKit616);
+    TestReleasedView();
+    RunUntilIdle();
 }

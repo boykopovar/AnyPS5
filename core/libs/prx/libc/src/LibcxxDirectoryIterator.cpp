@@ -51,7 +51,7 @@ enum class CacheType : std::uint8_t {
     IteratedNonSymlink = 2,
 };
 
-struct DirectoryEntry {
+struct alignas(16) DirectoryEntry {
     std::array<unsigned char, 24> path {};
     std::uint64_t padding = 0;
     std::uint64_t size = UnknownSize;
@@ -65,6 +65,7 @@ struct DirectoryEntry {
 };
 
 static_assert(sizeof(DirectoryEntry) == 80);
+static_assert(alignof(DirectoryEntry) == 16);
 static_assert(offsetof(DirectoryEntry, size) == 32);
 static_assert(offsetof(DirectoryEntry, writeTimeLow) == 48);
 static_assert(offsetof(DirectoryEntry, symlinkPermissions) == 64);

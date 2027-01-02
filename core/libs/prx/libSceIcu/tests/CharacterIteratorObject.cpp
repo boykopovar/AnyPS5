@@ -377,6 +377,63 @@ void UCharIterators() {
     Expect(Rejects([&] { _ZNK6icu_6822UCharCharacterIterator5cloneEv_nid_postfix(nullptr); }), "clone of a null iterator is rejected");
 }
 
+void Navigation() {
+    using ReadUnit = char16_t (APS5_VABI*)(void*);
+    using ReadPoint = std::int32_t (APS5_VABI*)(void*);
+    using Seek = std::int32_t (APS5_VABI*)(void*, std::int32_t, std::int32_t);
+    static const char16_t data[]{u'x', 0xd83d, 0xde00, u'c', 0xd830, u'z', 0xd812, 0xdc18};
+    const Icu::ConstChar16Ptr text{data};
+    Memory iterator(UCharsSize);
+    auto* p = iterator.get();
+    _ZN6icu_6822UCharCharacterIteratorC1ENS_14ConstChar16PtrEiiii_nid_postfix(p, &text, 8, 1, 7, 2);
+    ExpectInt(_ZNK6icu_6817CharacterIterator10startIndexEv_nid_postfix(p), 1, "bounded start");
+    ExpectInt(_ZNK6icu_6817CharacterIterator8endIndexEv_nid_postfix(p), 7, "bounded end");
+    ExpectInt(_ZNK6icu_6822UCharCharacterIterator9current32Ev_nid_postfix(p), 0x1f600, "trail sees the pair");
+    ExpectInt(_ZNK6icu_6822UCharCharacterIterator7currentEv_nid_postfix(p), 0xde00, "unit sees the trail");
+    ExpectInt(_ZN6icu_6822UCharCharacterIterator10setIndex32Ei_nid_postfix(p, 2), 0x1f600, "seek to trail");
+    ExpectFields(p, 8, 1, 1, 7, "seek realigns to lead");
+    ExpectInt(SlotAt<ReadPoint>(p, 6)(p), 0x1f600, "next32PostInc");
+    ExpectInt(SlotAt<ReadUnit>(p, 5)(p), u'c', "nextPostInc");
+    ExpectInt(SlotAt<ReadPoint>(p, 6)(p), 0xd830, "isolated lead");
+    ExpectInt(SlotAt<ReadPoint>(p, 14)(p), 0xd812, "pair split by end");
+    ExpectInt(SlotAt<ReadPoint>(p, 20)(p), 0xffff, "next32 at last");
+    ExpectInt(_ZN6icu_6822UCharCharacterIterator7hasNextEv_nid_postfix(p), 0, "past end");
+    ExpectInt(SlotAt<ReadPoint>(p, 22)(p), 0xd812, "previous32 at end");
+    ExpectInt(SlotAt<Seek>(p, 25)(p, -5, 2), 1, "move32 from end");
+    ExpectInt(_ZN6icu_6822UCharCharacterIterator11hasPreviousEv_nid_postfix(p), 0, "at start");
+    ExpectInt(SlotAt<Seek>(p, 24)(p, INT32_MAX, 1), 7, "move clamps without wrapping");
+    ExpectInt(SlotAt<Seek>(p, 25)(p, INT32_MIN, 1), 1, "move32 handles the minimum delta");
+    ExpectInt(_ZN6icu_6817CharacterIterator12firstPostIncEv_nid_postfix(p), 0xd83d, "base dispatch for units");
+    ExpectInt(_ZN6icu_6817CharacterIterator14first32PostIncEv_nid_postfix(p), 0x1f600, "base dispatch for points");
+    ExpectFields(p, 8, 3, 1, 7, "dispatch advanced");
+    Memory base(BaseSize);
+    _ZN6icu_6817CharacterIteratorC2Ev_nid_postfix(base.get());
+    const auto* original = Vtable(base.get());
+    Expect(_ZN6icu_6817CharacterIteratoraSERKS0__nid_postfix(base.get(), p) == base.get(), "base assignment result");
+    ExpectFields(base.get(), 8, 3, 1, 7, "base assignment");
+    Expect(original == Vtable(base.get()) && base.CanaryIntact(), "base assignment keeps the receiving vtable");
+    _ZN6icu_6817CharacterIteratorD1Ev_nid_postfix(base.get());
+    Memory copy(UCharsSize);
+    _ZN6icu_6822UCharCharacterIteratorC1Ev_nid_postfix(copy.get());
+    Expect(_ZN6icu_6822UCharCharacterIteratoraSERKS0__nid_postfix(copy.get(), p) == copy.get(), "assignment result");
+    Expect(SlotAt<Equals>(p, EqualsSlot)(p, copy.get()), "assignment copied the text and bounds");
+    ExpectInt(_ZNK6icu_6822UCharCharacterIterator8hashCodeEv_nid_postfix(p),
+              _ZNK6icu_6822UCharCharacterIterator8hashCodeEv_nid_postfix(copy.get()), "equal iterators hash equally");
+    _ZN6icu_6822UCharCharacterIterator7setTextENS_14ConstChar16PtrEi_nid_postfix(copy.get(), &text, -1);
+    ExpectFields(copy.get(), 0, 0, 0, 0, "setText with negative length empties the range");
+    ExpectInt(SlotAt<ReadPoint>(copy.get(), 11)(copy.get()), 0xffff, "empty first32");
+    const auto* id = _ZN6icu_6822UCharCharacterIterator16getStaticClassIDEv_nid_postfix();
+    Expect(id && id == _ZNK6icu_6822UCharCharacterIterator17getDynamicClassIDEv_nid_postfix(p), "dynamic class ID");
+    Expect(id != _ZN6icu_6823StringCharacterIterator16getStaticClassIDEv_nid_postfix(), "different iterator class IDs");
+    const Icu::ConstChar16Ptr missing{reinterpret_cast<const char16_t*>(1)};
+    _ZN6icu_6822UCharCharacterIterator7setTextENS_14ConstChar16PtrEi_nid_postfix(p, &missing, 3);
+    Expect(Rejects([&] { SlotAt<ReadPoint>(p, 6)(p); }), "reject unreadable text");
+    ExpectFields(p, 3, 0, 0, 3, "failed read keeps position");
+    Expect(iterator.CanaryIntact() && copy.CanaryIntact(), "navigation respects both object bounds");
+    _ZN6icu_6822UCharCharacterIteratorD1Ev_nid_postfix(p);
+    _ZN6icu_6822UCharCharacterIteratorD1Ev_nid_postfix(copy.get());
+}
+
 void ClassIds() {
     const void* id = _ZN6icu_6823StringCharacterIterator16getStaticClassIDEv_nid_postfix();
     Expect(id != nullptr && id == _ZN6icu_6823StringCharacterIterator16getStaticClassIDEv_nid_postfix(), "StringCharacterIterator has a fixed class ID");
@@ -392,6 +449,7 @@ int main() {
     ForwardBase();
     CharacterIteratorBase();
     UCharIterators();
+    Navigation();
     ClassIds();
     ExpectInt(liveAllocations, 0, "every object from uprv_malloc is released");
     std::puts("guest ICU character iterator object tests passed");

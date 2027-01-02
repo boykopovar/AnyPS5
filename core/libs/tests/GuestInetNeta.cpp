@@ -164,6 +164,8 @@ int main() {
     *__error_nid_postfix() = 55;
     RequireFault(inet_neta_nid_postfix(0x0a000000u, exactEnd, 16));
     Require(*__error_nid_postfix() == 55);
+    RequireFault(inet_neta_nid_postfix(0xc0a80100u, exactEnd, 12));
+    Require(*__error_nid_postfix() == 55);
     pages.ProtectPage(0, true, true);
     return 0;
 }

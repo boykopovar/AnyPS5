@@ -1,0 +1,5 @@
+# shader
+
+## add Functional
+
+- [3D depth comparisons](../../../core/shader/recompiler/SpirvBackend/src/SpirvImageEmitter.cpp) (`image_sample_c`, `_c_lz`, `_c_lz_o`, `image_gather4_c_lz` and `_c_lz_o` through a 3D T#) throw for a LOD other than 0 unless the view has one level, derivatives, gathers without `_lz`, samples through different min and mag or anisotropic filters, min/max reduction, border color tables, unnormalized coordinates, image or sampler tables, disagreeing samplers, and integer and converted formats. Measured with a [hardware oracle](../HW_ORACLE.md) on gfx1036, the samples also on gfx1010, not the PS5's gfx1013. The shader compares fetched texels: a sample weights eight in 1/256 steps, coordinate ties to even; a gather returns the four a 3D gather reads. Half-border modes act as edge modes on a point-filtered axis of a sample. 16_UNORM clamps the reference to [0,1]. Other color formats compare nothing: DST_SEL 1 reads integer 1, the rest 0 (8_UNORM, 16_FLOAT and 8_8_8_8_UNORM measured in 3D).

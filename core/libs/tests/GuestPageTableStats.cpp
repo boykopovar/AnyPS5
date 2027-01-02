@@ -91,6 +91,27 @@ static void CheckCpuGranules() {
     RequireTaken(before, 0, 0);
 }
 
+static void CheckFirstGpuMapping() {
+    auto* base = Reserve();
+    const auto before = Used();
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, 2 * PageTableGranule, PageTableGranule, 0, &phys) == 0);
+    RequireTaken(before, 0, 0);
+    void* first = base;
+    Require(sceKernelMapDirectMemory(&first, PageTableGranule, 0x33, 0x10, phys, PageTableGranule) == 0 && first == base);
+    RequireTaken(before, 2, 4);
+    void* second = base + PageTableGranule;
+    Require(sceKernelMapDirectMemory(&second, PageTableGranule, 0x33, 0x10, phys + static_cast<std::int64_t>(PageTableGranule), PageTableGranule) == 0);
+    Require(second == base + PageTableGranule);
+    RequireTaken(before, 3, 4);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), PageTableGranule) == 0);
+    RequireTaken(before, 2, 4);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), GpuDirectorySpan * 2) == 0);
+    RequireTaken(before, 1, 3);
+    Require(sceKernelReleaseDirectMemory(phys, 2 * PageTableGranule) == 0);
+    RequireTaken(before, 1, 3);
+}
+
 static void CheckGpuEntries() {
     auto* base = Reserve();
     const auto before = Used();
@@ -157,6 +178,7 @@ int main() {
     CheckFaultingArguments();
     CheckTraceMemoryStats();
     CheckCpuGranules();
+    CheckFirstGpuMapping();
     CheckGpuEntries();
     CheckGpuDirectMapping();
     return 0;

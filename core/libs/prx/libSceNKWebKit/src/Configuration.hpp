@@ -1,11 +1,14 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
+#include "prx/libSceNKWebKit/src/SessionCookieJar.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -46,17 +49,12 @@ public:
 
 class Page : public ObjectOf<ObjectType::Page> {
 public:
-    bool canGoBack = false;
-    bool canGoForward = false;
     bool isSuspended = false;
     bool isControlledByAutomation = false;
     bool mediaCaptureEnabled = true;
     bool isContentEditable = false;
     bool selectionIsRange = false;
     bool isPlayingAudio = false;
-    bool navigatedBack = false;
-    bool navigatedForward = false;
-    Retained<Object> currentBackForwardListItem;
     Retained<Frame> mainFrame;
     mutable Retained<Inspector> inspector;
     bool suppressScrollbarAnimations = false;
@@ -83,8 +81,11 @@ public:
     bool rubberBandsAtTop = true;
     double pageZoomFactor = 1.0;
     double textZoomFactor = 1.0;
+    double pageScaleFactor = 1.0;
+    std::optional<float> customDeviceScaleFactor;
     bool isClosed = false;
     bool activeDOMObjectsAndAnimationsSuspended = false;
+    mutable std::mutex loadStateMutex;
     std::optional<std::u16string> title;
     Retained<URL> activeURL;
     Retained<URL> provisionalURL;
@@ -116,6 +117,7 @@ public:
     Retained<Object> backForwardList;
     View* view = nullptr;
     std::shared_ptr<PageLoader> loader;
+    InstanceCounter<Page> counter;
 };
 class WebsiteDataStore : public ObjectOf<ObjectType::WebsiteDataStore> {
 public:
@@ -142,6 +144,7 @@ public:
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectFromPairs;
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
     std::unordered_set<std::string> veryPrevalentResourceHosts;
+    WebCoreAbi::SessionCookieJar cookies;
 };
 const Retained<Object>& DefaultWebsiteDataStore();
 
@@ -242,6 +245,10 @@ mutable Retained<IconDatabase> iconDatabase;
     Retained<Object> defaultPageGroup;
     std::shared_ptr<WebProcess> unlaunchedProcess;
     std::vector<std::weak_ptr<WebProcess>> webProcesses;
+    WKContextConnectionClientV0 connectionClient{};
+    WKContextHistoryClientV0 historyClient{};
+    WKContextInjectedBundleClientV2 injectedBundleClient{};
+    bool visitedLinksPopulated = false;
 };
 
 class WebsiteDataStoreConfiguration final : public ObjectOf<ObjectType::WebsiteDataStoreConfiguration> {

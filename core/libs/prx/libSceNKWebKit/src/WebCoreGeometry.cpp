@@ -48,7 +48,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
-#include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFormExport.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -173,6 +174,51 @@ float LayoutToFloat(int value) {
     return static_cast<float>(value) / 64.0f;
 }
 
+template <typename TRect>
+void SetLocationAndSizeFromEdges(TRect& rect, float left, float top, float right, float bottom) {
+    rect.m_location = {left, top};
+    rect.m_size.m_width = right - left;
+    rect.m_size.m_height = bottom - top;
+}
+
+template <typename TRect>
+void Unite(TRect& self, const TRect& other) {
+    if (other.m_size.m_width <= 0.0f || other.m_size.m_height <= 0.0f) {
+        return;
+    }
+    if (self.m_size.m_width <= 0.0f || self.m_size.m_height <= 0.0f) {
+        self = other;
+        return;
+    }
+    float minX = std::min(self.m_location.m_x, other.m_location.m_x);
+    float minY = std::min(self.m_location.m_y, other.m_location.m_y);
+    float maxX = std::max(self.m_location.m_x + self.m_size.m_width, other.m_location.m_x + other.m_size.m_width);
+    float maxY = std::max(self.m_location.m_y + self.m_size.m_height, other.m_location.m_y + other.m_size.m_height);
+    SetLocationAndSizeFromEdges(self, minX, minY, maxX, maxY);
+}
+
+template <typename TSize>
+TSize APS5_VABI ConstrainedBetween(const TSize* guestSelf, const TSize& guestMin, const TSize& guestMax) {
+    constexpr const char* function = "_ZNK7WebCore9FloatSize18constrainedBetweenERKS0_S2_";
+    const auto self = LoadGuest(guestSelf, function);
+    const auto min = LoadGuest(&guestMin, function);
+    const auto max = LoadGuest(&guestMax, function);
+    return TSize{
+        std::max(min.m_width, std::min(max.m_width, self.m_width)),
+        std::max(min.m_height, std::min(max.m_height, self.m_height))
+    };
+}
+
+template <typename TRect>
+TRect APS5_VABI UnionRect(const NKWebKit::WtfAbi::Vector<TRect>& rects) {
+    constexpr const char* function = "_ZN7WebCore9unionRectERKN3WTF6VectorINS_9FloatRectELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE";
+    TRect result;
+    for (const auto& rect : rects) {
+        Unite(result, LoadGuest(&rect, function));
+    }
+    return result;
+}
+
 }  // namespace
 }  // namespace WebCore
 
@@ -251,114 +297,91 @@ WebCore::FloatPoint APS5_VABI _ZNK7WebCore10FloatPoint18constrainedBetweenERKS0_
     };
 }
 
-WebCore::FloatSize APS5_VABI _ZNK7WebCore9FloatSize18constrainedBetweenERKS0_S2_(
-    const WebCore::FloatSize* guestSelf, const WebCore::FloatSize& guestMin, const WebCore::FloatSize& guestMax) {
-    const auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
-    const auto* self = &selfValue;
-    const auto min = WebCore::LoadGuest(&guestMin, __func__);
-    const auto max = WebCore::LoadGuest(&guestMax, __func__);
-    return WebCore::FloatSize{
-        std::max(min.m_width, std::min(max.m_width, self->m_width)),
-        std::max(min.m_height, std::min(max.m_height, self->m_height))
-    };
+[[gnu::used]] const void* APS5_VABI FloatSizeConstrainedBetween_nid_no_patch() {
+    return NKWebKit::ProgramForm(WebCore::ConstrainedBetween<WebCore::FloatSize>, WebCore::ConstrainedBetween<WebCore::FloatSize613>);
 }
 
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZNK7WebCore9FloatSize18constrainedBetweenERKS0_S2_")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("FloatSizeConstrainedBetween_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZNK7WebCore9FloatSize18constrainedBetweenERKS0_S2_"));
+
 bool APS5_VABI _ZNK7WebCore9FloatSize6isZeroEv(const WebCore::FloatSize* guestSelf) {
-    const auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
+    const auto selfValue = WebCore::LoadProgramFloats(guestSelf, __func__);
     const auto* self = &selfValue;
     return std::abs(self->m_width) < std::numeric_limits<float>::epsilon()
         && std::abs(self->m_height) < std::numeric_limits<float>::epsilon();
 }
 
 void APS5_VABI _ZN7WebCore9FloatRect5scaleEff(WebCore::FloatRect* guestSelf, float sx, float sy) {
-    auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
+    auto selfValue = WebCore::LoadProgramFloats(guestSelf, __func__);
     auto* self = &selfValue;
     self->m_location.m_x *= sx;
     self->m_location.m_y *= sy;
     self->m_size.m_width *= sx;
     self->m_size.m_height *= sy;
-    WebCore::StoreGuest(guestSelf, selfValue, __func__);
+    WebCore::StoreProgramFloats(guestSelf, selfValue, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9FloatRect5uniteERKS0_(WebCore::FloatRect* guestSelf, const WebCore::FloatRect& guestOther) {
-    auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
-    auto* self = &selfValue;
-    const auto other = WebCore::LoadGuest(&guestOther, __func__);
-    [&] {
-        if (other.m_size.m_width <= 0.0f || other.m_size.m_height <= 0.0f) {
-            return;
-        }
-        if (self->m_size.m_width <= 0.0f || self->m_size.m_height <= 0.0f) {
-            *self = other;
-            return;
-        }
-        float minX = std::min(self->m_location.m_x, other.m_location.m_x);
-        float minY = std::min(self->m_location.m_y, other.m_location.m_y);
-        float maxX = std::max(self->m_location.m_x + self->m_size.m_width, other.m_location.m_x + other.m_size.m_width);
-        float maxY = std::max(self->m_location.m_y + self->m_size.m_height, other.m_location.m_y + other.m_size.m_height);
-        self->m_location = {minX, minY};
-        self->m_size = {maxX - minX, maxY - minY};
-    }();
-    WebCore::StoreGuest(guestSelf, selfValue, __func__);
+    auto selfValue = WebCore::LoadProgramFloats(guestSelf, __func__);
+    const auto other = WebCore::LoadProgramFloats(&guestOther, __func__);
+    WebCore::Unite(selfValue, other);
+    WebCore::StoreProgramFloats(guestSelf, selfValue, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9FloatRect6extendERKNS_10FloatPointE(WebCore::FloatRect* guestSelf, const WebCore::FloatPoint& guestP) {
-    auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
+    auto selfValue = WebCore::LoadProgramFloats(guestSelf, __func__);
     auto* self = &selfValue;
     const auto p = WebCore::LoadGuest(&guestP, __func__);
     float minX = std::min(self->m_location.m_x, p.m_x);
     float minY = std::min(self->m_location.m_y, p.m_y);
     float maxX = std::max(self->m_location.m_x + self->m_size.m_width, p.m_x);
     float maxY = std::max(self->m_location.m_y + self->m_size.m_height, p.m_y);
-    self->m_location = {minX, minY};
-    self->m_size = {maxX - minX, maxY - minY};
-    WebCore::StoreGuest(guestSelf, selfValue, __func__);
+    WebCore::SetLocationAndSizeFromEdges(*self, minX, minY, maxX, maxY);
+    WebCore::StoreProgramFloats(guestSelf, selfValue, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9FloatRect9intersectERKS0_(WebCore::FloatRect* guestSelf, const WebCore::FloatRect& guestOther) {
-    auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
+    auto selfValue = WebCore::LoadProgramFloats(guestSelf, __func__);
     auto* self = &selfValue;
-    const auto other = WebCore::LoadGuest(&guestOther, __func__);
+    const auto other = WebCore::LoadProgramFloats(&guestOther, __func__);
     float l = std::max(self->m_location.m_x, other.m_location.m_x);
     float t = std::max(self->m_location.m_y, other.m_location.m_y);
     float r = std::min(self->m_location.m_x + self->m_size.m_width, other.m_location.m_x + other.m_size.m_width);
     float b = std::min(self->m_location.m_y + self->m_size.m_height, other.m_location.m_y + other.m_size.m_height);
     if (l >= r || t >= b) {
-        self->m_location = {0.0f, 0.0f};
-        self->m_size = {0.0f, 0.0f};
-    } else {
-        self->m_location = {l, t};
-        self->m_size = {r - l, b - t};
+        l = t = r = b = 0.0f;
     }
-    WebCore::StoreGuest(guestSelf, selfValue, __func__);
+    WebCore::SetLocationAndSizeFromEdges(*self, l, t, r, b);
+    WebCore::StoreProgramFloats(guestSelf, selfValue, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9FloatRectC1ERKNS_7IntRectE(WebCore::FloatRect* guestSelf, const WebCore::IntRect& guestR) {
-    WebCore::FloatRect selfValue{};
+    WebCore::FloatRect613 selfValue{};
     auto* self = &selfValue;
     const auto r = WebCore::LoadGuest(&guestR, __func__);
     self->m_location.m_x = static_cast<float>(r.m_location.m_x);
     self->m_location.m_y = static_cast<float>(r.m_location.m_y);
     self->m_size.m_width = static_cast<float>(r.m_size.m_width);
     self->m_size.m_height = static_cast<float>(r.m_size.m_height);
-    WebCore::StoreGuest(guestSelf, selfValue, __func__);
+    WebCore::StoreProgramFloats(guestSelf, selfValue, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9FloatRectC2ERKNS_7IntRectE(WebCore::FloatRect* guestSelf, const WebCore::IntRect& guestR) {
-    WebCore::FloatRect selfValue{};
+    WebCore::FloatRect613 selfValue{};
     auto* self = &selfValue;
     const auto r = WebCore::LoadGuest(&guestR, __func__);
     self->m_location.m_x = static_cast<float>(r.m_location.m_x);
     self->m_location.m_y = static_cast<float>(r.m_location.m_y);
     self->m_size.m_width = static_cast<float>(r.m_size.m_width);
     self->m_size.m_height = static_cast<float>(r.m_size.m_height);
-    WebCore::StoreGuest(guestSelf, selfValue, __func__);
+    WebCore::StoreProgramFloats(guestSelf, selfValue, __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore9FloatRect10intersectsERKS0_(const WebCore::FloatRect* guestSelf, const WebCore::FloatRect& guestOther) {
-    const auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
+    const auto selfValue = WebCore::LoadProgramFloats(guestSelf, __func__);
     const auto* self = &selfValue;
-    const auto other = WebCore::LoadGuest(&guestOther, __func__);
+    const auto other = WebCore::LoadProgramFloats(&guestOther, __func__);
     return self->m_size.m_width > 0.0f && self->m_size.m_height > 0.0f
         && other.m_size.m_width > 0.0f && other.m_size.m_height > 0.0f
         && self->m_location.m_x < other.m_location.m_x + other.m_size.m_width
@@ -368,9 +391,9 @@ bool APS5_VABI _ZNK7WebCore9FloatRect10intersectsERKS0_(const WebCore::FloatRect
 }
 
 bool APS5_VABI _ZNK7WebCore9FloatRect21inclusivelyIntersectsERKS0_(const WebCore::FloatRect* guestSelf, const WebCore::FloatRect& guestOther) {
-    const auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
+    const auto selfValue = WebCore::LoadProgramFloats(guestSelf, __func__);
     const auto* self = &selfValue;
-    const auto other = WebCore::LoadGuest(&guestOther, __func__);
+    const auto other = WebCore::LoadProgramFloats(&guestOther, __func__);
     return self->m_size.m_width >= 0.0f && self->m_size.m_height >= 0.0f
         && other.m_size.m_width >= 0.0f && other.m_size.m_height >= 0.0f
         && self->m_location.m_x <= other.m_location.m_x + other.m_size.m_width
@@ -381,7 +404,7 @@ bool APS5_VABI _ZNK7WebCore9FloatRect21inclusivelyIntersectsERKS0_(const WebCore
 
 bool APS5_VABI _ZNK7WebCore9FloatRect8containsERKNS_10FloatPointENS0_12ContainsModeE(
     const WebCore::FloatRect* guestSelf, const WebCore::FloatPoint& guestPoint, std::uint32_t containsMode) {
-    const auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
+    const auto selfValue = WebCore::LoadProgramFloats(guestSelf, __func__);
     const auto* self = &selfValue;
     const auto point = WebCore::LoadGuest(&guestPoint, __func__);
     if (containsMode == 0) {
@@ -397,9 +420,9 @@ bool APS5_VABI _ZNK7WebCore9FloatRect8containsERKNS_10FloatPointENS0_12ContainsM
 }
 
 bool APS5_VABI _ZNK7WebCore9FloatRect8containsERKS0_(const WebCore::FloatRect* guestSelf, const WebCore::FloatRect& guestOther) {
-    const auto selfValue = WebCore::LoadGuest(guestSelf, __func__);
+    const auto selfValue = WebCore::LoadProgramFloats(guestSelf, __func__);
     const auto* self = &selfValue;
-    const auto other = WebCore::LoadGuest(&guestOther, __func__);
+    const auto other = WebCore::LoadProgramFloats(&guestOther, __func__);
     return self->m_location.m_x <= other.m_location.m_x
         && self->m_location.m_x + self->m_size.m_width >= other.m_location.m_x + other.m_size.m_width
         && self->m_location.m_y <= other.m_location.m_y
@@ -440,24 +463,24 @@ bool APS5_VABI _ZNK7WebCore9FloatQuad13isRectilinearEv(const WebCore::FloatQuad*
 
 void APS5_VABI _ZN7WebCore16FloatRoundedRectC1ERKNS_9FloatRectERKNS0_5RadiiE(
     WebCore::FloatRoundedRect* guestSelf, const WebCore::FloatRect& guestRect, const WebCore::FloatRoundedRect::Radii& guestRadii) {
-    WebCore::FloatRoundedRect selfValue{};
+    WebCore::FloatRoundedRect613 selfValue{};
     auto* self = &selfValue;
-    const auto rect = WebCore::LoadGuest(&guestRect, __func__);
-    const auto radii = WebCore::LoadGuest(&guestRadii, __func__);
+    const auto rect = WebCore::LoadProgramFloats(&guestRect, __func__);
+    const auto radii = WebCore::LoadProgramFloats(&guestRadii, __func__);
     self->m_rect = rect;
     self->m_radii = radii;
-    WebCore::StoreGuest(guestSelf, selfValue, __func__);
+    WebCore::StoreProgramFloats(guestSelf, selfValue, __func__);
 }
 
 void APS5_VABI _ZN7WebCore16FloatRoundedRectC2ERKNS_9FloatRectERKNS0_5RadiiE(
     WebCore::FloatRoundedRect* guestSelf, const WebCore::FloatRect& guestRect, const WebCore::FloatRoundedRect::Radii& guestRadii) {
-    WebCore::FloatRoundedRect selfValue{};
+    WebCore::FloatRoundedRect613 selfValue{};
     auto* self = &selfValue;
-    const auto rect = WebCore::LoadGuest(&guestRect, __func__);
-    const auto radii = WebCore::LoadGuest(&guestRadii, __func__);
+    const auto rect = WebCore::LoadProgramFloats(&guestRect, __func__);
+    const auto radii = WebCore::LoadProgramFloats(&guestRadii, __func__);
     self->m_rect = rect;
     self->m_radii = radii;
-    WebCore::StoreGuest(guestSelf, selfValue, __func__);
+    WebCore::StoreProgramFloats(guestSelf, selfValue, __func__);
 }
 
 void APS5_VABI _ZN7WebCore8IntPointC1ERKNS_10FloatPointE(WebCore::IntPoint* guestSelf, const WebCore::FloatPoint& guestP) {
@@ -493,7 +516,7 @@ WebCore::IntPoint APS5_VABI _ZNK7WebCore8IntPoint18constrainedBetweenERKS0_S2_(
 void APS5_VABI _ZN7WebCore7IntSizeC1ERKNS_9FloatSizeE(WebCore::IntSize* guestSelf, const WebCore::FloatSize& guestS) {
     WebCore::IntSize selfValue{};
     auto* self = &selfValue;
-    const auto s = WebCore::LoadGuest(&guestS, __func__);
+    const auto s = WebCore::LoadProgramFloats(&guestS, __func__);
     self->m_width = WebCore::ClampToInteger(s.m_width);
     self->m_height = WebCore::ClampToInteger(s.m_height);
     WebCore::StoreGuest(guestSelf, selfValue, __func__);
@@ -502,7 +525,7 @@ void APS5_VABI _ZN7WebCore7IntSizeC1ERKNS_9FloatSizeE(WebCore::IntSize* guestSel
 void APS5_VABI _ZN7WebCore7IntSizeC2ERKNS_9FloatSizeE(WebCore::IntSize* guestSelf, const WebCore::FloatSize& guestS) {
     WebCore::IntSize selfValue{};
     auto* self = &selfValue;
-    const auto s = WebCore::LoadGuest(&guestS, __func__);
+    const auto s = WebCore::LoadProgramFloats(&guestS, __func__);
     self->m_width = WebCore::ClampToInteger(s.m_width);
     self->m_height = WebCore::ClampToInteger(s.m_height);
     WebCore::StoreGuest(guestSelf, selfValue, __func__);
@@ -584,7 +607,7 @@ void APS5_VABI _ZN7WebCore7IntRectC1ERKNS_10LayoutRectE(WebCore::IntRect* guestS
 void APS5_VABI _ZN7WebCore7IntRectC1ERKNS_9FloatRectE(WebCore::IntRect* guestSelf, const WebCore::FloatRect& guestR) {
     WebCore::IntRect selfValue{};
     auto* self = &selfValue;
-    const auto r = WebCore::LoadGuest(&guestR, __func__);
+    const auto r = WebCore::LoadProgramFloats(&guestR, __func__);
     self->m_location.m_x = WebCore::ClampToInteger(r.m_location.m_x);
     self->m_location.m_y = WebCore::ClampToInteger(r.m_location.m_y);
     self->m_size.m_width = WebCore::ClampToInteger(r.m_size.m_width);
@@ -606,7 +629,7 @@ void APS5_VABI _ZN7WebCore7IntRectC2ERKNS_10LayoutRectE(WebCore::IntRect* guestS
 void APS5_VABI _ZN7WebCore7IntRectC2ERKNS_9FloatRectE(WebCore::IntRect* guestSelf, const WebCore::FloatRect& guestR) {
     WebCore::IntRect selfValue{};
     auto* self = &selfValue;
-    const auto r = WebCore::LoadGuest(&guestR, __func__);
+    const auto r = WebCore::LoadProgramFloats(&guestR, __func__);
     self->m_location.m_x = WebCore::ClampToInteger(r.m_location.m_x);
     self->m_location.m_y = WebCore::ClampToInteger(r.m_location.m_y);
     self->m_size.m_width = WebCore::ClampToInteger(r.m_size.m_width);
@@ -681,7 +704,7 @@ void APS5_VABI _ZN7WebCore10LayoutRect5uniteERKS0_(WebCore::LayoutRect* guestSel
 void APS5_VABI _ZN7WebCore10LayoutRectC1ERKNS_9FloatRectE(WebCore::LayoutRect* guestSelf, const WebCore::FloatRect& guestR) {
     WebCore::LayoutRect selfValue{};
     auto* self = &selfValue;
-    const auto r = WebCore::LoadGuest(&guestR, __func__);
+    const auto r = WebCore::LoadProgramFloats(&guestR, __func__);
     self->m_location.m_x.m_value = WebCore::ClampToInteger(r.m_location.m_x * 64.0f);
     self->m_location.m_y.m_value = WebCore::ClampToInteger(r.m_location.m_y * 64.0f);
     self->m_size.m_width.m_value = WebCore::ClampToInteger(r.m_size.m_width * 64.0f);
@@ -692,7 +715,7 @@ void APS5_VABI _ZN7WebCore10LayoutRectC1ERKNS_9FloatRectE(WebCore::LayoutRect* g
 void APS5_VABI _ZN7WebCore10LayoutRectC2ERKNS_9FloatRectE(WebCore::LayoutRect* guestSelf, const WebCore::FloatRect& guestR) {
     WebCore::LayoutRect selfValue{};
     auto* self = &selfValue;
-    const auto r = WebCore::LoadGuest(&guestR, __func__);
+    const auto r = WebCore::LoadProgramFloats(&guestR, __func__);
     self->m_location.m_x.m_value = WebCore::ClampToInteger(r.m_location.m_x * 64.0f);
     self->m_location.m_y.m_value = WebCore::ClampToInteger(r.m_location.m_y * 64.0f);
     self->m_size.m_width.m_value = WebCore::ClampToInteger(r.m_size.m_width * 64.0f);
@@ -810,19 +833,18 @@ bool APS5_VABI _ZNK7WebCore11RoundedRect8containsERKNS_10LayoutRectE(
     return true;
 }
 
-WebCore::FloatRect APS5_VABI _ZN7WebCore9unionRectERKN3WTF6VectorINS_9FloatRectELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE(
-    const NKWebKit::WtfAbi::Vector<WebCore::FloatRect>& rects) {
-    WebCore::FloatRect result;
-    for (const auto& rect : rects) {
-        _ZN7WebCore9FloatRect5uniteERKS0_(&result, rect);
-    }
-    return result;
+[[gnu::used]] const void* APS5_VABI UnionRect_nid_no_patch() {
+    return NKWebKit::ProgramForm(WebCore::UnionRect<WebCore::FloatRect>, WebCore::UnionRect<WebCore::FloatRect613>);
 }
+
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZN7WebCore9unionRectERKN3WTF6VectorINS_9FloatRectELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("UnionRect_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZN7WebCore9unionRectERKN3WTF6VectorINS_9FloatRectELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE"));
 
 unsigned APS5_VABI _ZN7WebCore25TextureMapperBackingStore25calculateExposedTileEdgesERKNS_9FloatRectES3_(
     const WebCore::FloatRect& guestTotalRect, const WebCore::FloatRect& guestTileRect) {
-    const auto totalRect = WebCore::LoadGuest(&guestTotalRect, __func__);
-    const auto tileRect = WebCore::LoadGuest(&guestTileRect, __func__);
+    const auto totalRect = WebCore::LoadProgramFloats(&guestTotalRect, __func__);
+    const auto tileRect = WebCore::LoadProgramFloats(&guestTileRect, __func__);
     unsigned exposedEdges = WebCore::TextureMapper::NoEdges;
     if (!tileRect.x()) {
         exposedEdges |= WebCore::TextureMapper::LeftEdge;

@@ -170,6 +170,7 @@ int main() {
     Require(poolStats.pool_size == 0 && poolStats.max_inuse_size == 0 && poolStats.current_inuse_size == 0 && poolStats.reserved == 0);
     Require(sceHttp2GetMemoryPoolStats(ctx, &poolStats) == kOk);
     Require(poolStats.pool_size == 0x80000);
+    Require(poolStats.max_inuse_size == 0x1640 && poolStats.current_inuse_size == 0x1640 && poolStats.reserved == 0);
 
     RequireErrno(sceHttp2GetAuthEnabled(tmpl, reinterpret_cast<int*>(span.end() - 2)), kErrNullPointer);
     RequireErrno(sceHttp2GetAuthEnabled(tmpl, reinterpret_cast<int*>(ro.ptr())), kErrNullPointer);

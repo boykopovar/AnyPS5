@@ -25,8 +25,8 @@ extern "C" {
 bool APS5_VABI _ZN7WebCore32isSimpleCrossOriginAccessRequestERKN3WTF6StringERKNS_13HTTPHeaderMapE(
     const NKWebKit::WtfAbi::String& method, const NKWebKit::HttpAbi::HTTPHeaderMap& headers);
 void APS5_VABI _ZN7WebCore39cleanHTTPRequestHeadersForAccessControlERNS_15ResourceRequestEN3WTF9OptionSetINS_29HTTPHeadersToKeepFromCleaningEEE(
-    NKWebKit::WebCoreAbi::ResourceRequestBase* request, std::uint8_t headersToKeep);
+    void* request, std::uint8_t headersToKeep);
 void APS5_VABI _ZN7WebCore29updateRequestForAccessControlERNS_15ResourceRequestERNS_14SecurityOriginENS_23StoredCredentialsPolicyE(
-    NKWebKit::WebCoreAbi::ResourceRequestBase* request, NKWebKit::WebCoreAbi::SecurityOrigin* securityOrigin, std::uint8_t storedCredentialsPolicy);
+    void* request, NKWebKit::WebCoreAbi::SecurityOrigin* securityOrigin, std::uint8_t storedCredentialsPolicy);
 
 }

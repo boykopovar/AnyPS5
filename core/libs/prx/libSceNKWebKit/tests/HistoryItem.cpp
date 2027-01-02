@@ -106,6 +106,18 @@ static void TestStrings() {
     urlString.impl = originalString.impl = referrerString.impl = titleString.impl = alternateString.impl = contentTypeString.impl = nextString.impl = nullptr;
 }
 
+static void TestAtoms() {
+    const auto* text = reinterpret_cast<const unsigned char*>("http://atom/");
+    HistoryItem item;
+    String atom = _ZN3WTF14AtomStringImpl3addEPKhj(text, 12);
+    _ZN7WebCore11HistoryItem12setURLStringERKN3WTF6StringE(&item, &atom);
+    Require(item.urlString.impl == atom.impl && atom.impl->refCount == 4);
+    atom = String();
+    Require(_ZN3WTF14AtomStringImpl6lookUpEPKhj(text, 12).impl == item.urlString.impl);
+    Clear(item);
+    Require(!item.urlString.impl && !_ZN3WTF14AtomStringImpl6lookUpEPKhj(text, 12).impl);
+}
+
 static void TestScalars() {
     HistoryItem item;
     item.shouldRestoreScrollPosition = true;
@@ -765,11 +777,12 @@ static void TestGuestPointers() {
     Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItem18setFormContentTypeERKN3WTF6StringE(readOnlyItem, &empty); }, "_ZN7WebCore11HistoryItem18setFormContentTypeERKN3WTF6StringE"));
     Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItem9setTargetERKN3WTF6StringE(readOnlyItem, &empty); }, "_ZN7WebCore11HistoryItem9setTargetERKN3WTF6StringE"));
 
-    StringImpl terminatingImpl{2, 0, nullptr, 16};
-    item.urlString.impl = &terminatingImpl;
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItem12setURLStringERKN3WTF6StringE(&item, &empty); }, "_ZN7WebCore11HistoryItem12setURLStringERKN3WTF6StringE"));
-    Require(item.urlString.impl == &terminatingImpl && terminatingImpl.refCount == 2);
-    item.urlString.impl = nullptr;
+    for (StringImpl terminatingImpl : {StringImpl{2, 0, nullptr, 32}, StringImpl{2, 3, pages.Guard(), 4u | 16u}}) {
+        item.urlString.impl = &terminatingImpl;
+        Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItem12setURLStringERKN3WTF6StringE(&item, &empty); }, "_ZN7WebCore11HistoryItem12setURLStringERKN3WTF6StringE"));
+        Require(item.urlString.impl == &terminatingImpl && terminatingImpl.refCount == 2);
+        item.urlString.impl = nullptr;
+    }
 
     IntPoint point{1, 2};
     Require(ThrowsNotImplemented([&] { _ZN7WebCore11HistoryItem17setScrollPositionERKNS_8IntPointE(readOnlyItem, &point); }, "_ZN7WebCore11HistoryItem17setScrollPositionERKNS_8IntPointE"));
@@ -828,6 +841,7 @@ static void TestGuestPointers() {
 
 int main() {
     TestStrings();
+    TestAtoms();
     TestScalars();
     TestContainers();
     TestCachedPageExpiry();

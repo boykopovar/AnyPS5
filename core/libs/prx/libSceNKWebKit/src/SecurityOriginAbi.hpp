@@ -1,6 +1,6 @@
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityOrigin.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from WebKit/WebKit/Source/WebCore/page/SecurityOrigin.h@5b9a715490246c58c0957c2d1e8102c5f965d98f
-// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOrigin.h@7dba47c0816064cba98c0aae6bb92ffd683eac85
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOrigin.h@43f3e97af583e463b214bdee5b6277e568522d2e
 /*
  * Copyright (C) 2007-2018 Apple Inc. All rights reserved.
  *
@@ -31,7 +31,7 @@
 
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityOriginData.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
 // Derived from WebKit/WebKit/Source/WebCore/page/SecurityOriginData.h@5b9a715490246c58c0957c2d1e8102c5f965d98f
-// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOriginData.h@7dba47c0816064cba98c0aae6bb92ffd683eac85
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityOriginData.h@43f3e97af583e463b214bdee5b6277e568522d2e
  /*
  * Copyright (C) 2011, 2015, 2023 Apple Inc. All rights reserved.
  *

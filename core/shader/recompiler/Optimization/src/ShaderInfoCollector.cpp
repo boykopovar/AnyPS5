@@ -478,6 +478,7 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
 }
 
 void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, ShaderInfo& info) {
+    bool stereoX = false;
     for (const auto& block : program.Blocks()) {
         for (const IrValue* inst : block->Instructions()) {
             if (inst->Opcode() != IrOpcode::SetAttribute) {
@@ -522,6 +523,7 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
                         if (output.layer) {
                             AddOutput(info, StageOutputKind::Layer, 0, 0, "gl_Layer");
                         }
+                        stereoX = stereoX || (output.stereoX && program.Resources().stage == IrShaderStage::Vertex);
                         if (output.clipDistance != std::numeric_limits<std::uint32_t>::max()) {
                             AddOutput(info, StageOutputKind::ClipDistance, output.clipDistance, 0, "gl_ClipDistance");
                         }
@@ -541,6 +543,12 @@ void CollectOutputs(const IrProgram& program, ShaderStageInputInfo inputInfo, Sh
             }
         }
     }
+    if (!stereoX) return;
+    std::uint32_t location = 0;
+    for (const auto& output : info.outputs) {
+        if (output.kind == StageOutputKind::Parameter) location = std::max(location, output.location + 1u);
+    }
+    if (location <= MaxStereoXLocation) AddOutput(info, StageOutputKind::StereoX, location, location, "out_stereo_x");
 }
 
 std::uint16_t SamplerUseOf(IrOpcode opcode, const IrProgram& program, const MemoryInfo& memory) {
