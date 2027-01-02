@@ -532,10 +532,12 @@ void SetBudgets() {
     _putenv_s("APS5_RESOURCE_CACHE_TABLE_ELEMENTS", "8192");
     _putenv_s("APS5_DISPATCH_CACHE_BYTES", "16777216");
     _putenv_s("APS5_DRAW_CACHE_BYTES", "16777216");
+    _putenv_s("APS5_NO_THIN_DRAW", "1");
 #else
     setenv("APS5_RESOURCE_CACHE_TABLE_ELEMENTS", "8192", 1);
     setenv("APS5_DISPATCH_CACHE_BYTES", "16777216", 1);
     setenv("APS5_DRAW_CACHE_BYTES", "16777216", 1);
+    setenv("APS5_NO_THIN_DRAW", "1", 1);
 #endif
 }
 
