@@ -2315,7 +2315,7 @@ std::vector<std::size_t> FindBoxes(std::span<const std::uint8_t> movie, std::str
     return found;
 }
 
-void TestVariableDurationVideoSeek() {
+void WriteVariableDurationMovie(bool longLastFrame) {
     std::vector<std::uint8_t> movie(AnamorphicMovie.begin(), AnamorphicMovie.end());
     const auto box = [&](std::string_view name) {
         const auto boxes = FindBoxes(movie, name);
@@ -2335,15 +2335,42 @@ void TestVariableDurationVideoSeek() {
     movie.insert(movie.begin() + stts + 24, 8, 0);
     for (const auto at : containers) write(at, read(at) + 8);
     write(stts + 12, 2);
-    write(stts + 16, 1);
-    write(stts + 20, 768);
-    write(stts + 24, 2);
-    write(stts + 28, 384);
+    write(stts + 16, longLastFrame ? 2 : 1);
+    write(stts + 20, longLastFrame ? 384 : 768);
+    write(stts + 24, longLastFrame ? 1 : 2);
+    write(stts + 28, longLastFrame ? 768 : 384);
     {
         std::ofstream file("app0/avplayer-variable.mp4", std::ios::binary | std::ios::trunc);
         file.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
         Check(static_cast<bool>(file), "cannot write variable-duration movie");
     }
+}
+
+void TestVariableDurationVideoLoop(bool longLastFrame) {
+    WriteVariableDurationMovie(longLastFrame);
+    Events events;
+    auto init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "variable loop init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/avplayer-variable.mp4") == 0, "variable loop source failed");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "variable loop enable video failed");
+    Check(sceAvPlayerSetLooping(player, 1) == 0, "variable loop enable looping failed");
+    Check(sceAvPlayerStart(player) == 0, "variable loop start failed");
+    AvPlayerFrameInfoEx frame{};
+    const auto take = [&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; };
+    for (const auto pts : {0u, longLastFrame ? 25u : 50u, longLastFrame ? 50u : 75u}) {
+        AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, pts);
+        Check(WaitFor(take) && frame.timestamp == pts, "unexpected variable loop picture");
+    }
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 99.0);
+    Check(!WaitFor(take, 100) && events.Count(EventWarning, LoopingBack) == 0, "loop cut the final picture short");
+    AvPlayer::SetAvPlayerClockForTest_nid_no_patch(player, 100.0);
+    Check(WaitFor(take) && frame.timestamp == 0, "loop held the final picture past its end");
+    Check(sceAvPlayerClose(player) == 0, "variable loop close failed");
+}
+
+void TestVariableDurationVideoSeek() {
+    WriteVariableDurationMovie(false);
     for (const auto position : {40u, 50u, 74u, 75u}) {
         Events events;
         auto init = InitData(&events);
@@ -4286,6 +4313,8 @@ int main(int argc, char** argv) {
         TestExtendedExports();
         TestSampleAspect();
         TestVariableDurationVideoSeek();
+        TestVariableDurationVideoLoop(true);
+        TestVariableDurationVideoLoop(false);
         TestFullRangeVideo();
         TestWithoutAllocators();
         TestOptionalVideoBuffersRespectMemoryLimit();
