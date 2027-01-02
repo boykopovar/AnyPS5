@@ -1540,6 +1540,20 @@ int AwaitConnection(Socket& socket, int flags, std::chrono::steady_clock::time_p
     }
 }
 #endif
+#ifdef __APPLE__
+bool NeverConnectedStream(Socket& socket) {
+    if (socket.type != 1) return false;
+    {
+        std::lock_guard lock(socket.modeMutex);
+        if (socket.connectStarted) return false;
+    }
+    const int saved = errno;
+    char next = 0;
+    const bool unconnected = ::recv(socket.value, &next, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == ENOTCONN;
+    errno = saved;
+    return unconnected;
+}
+#endif
 int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, bool remainder = false) {
     if (send && LocalDatagram(socket)) return 0;
     const auto started = std::chrono::steady_clock::now();
@@ -1549,10 +1563,7 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
         if (ReceiveEnded(socket)) return 0;
     }
 #elif defined(__APPLE__)
-    if (!send && !remainder && socket.type == 1) {
-        std::lock_guard lock(socket.modeMutex);
-        if (!socket.connectStarted) return 0;
-    }
+    if (!send && !remainder && NeverConnectedStream(socket)) return 0;
 #endif
     if (!remainder && (flags & GuestDontWait) != 0) {
 #ifdef _WIN32
