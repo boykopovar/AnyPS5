@@ -7414,7 +7414,10 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
         ~Finishing() {
             recorder.removeLabels(*batch);
             if (batch->fenceUnconfirmed) static_cast<void>(owner.release());
-            else recorder.release(*batch);
+            else {
+                StorageTexture::ReleaseStoredReadTraps(recorder, 0, batch->serial);
+                recorder.release(*batch);
+            }
             for (auto** link = &recorder.finishing; *link != nullptr; link = &(*link)->nextFinishing) {
                 if (*link == batch) {
                     *link = batch->nextFinishing;
@@ -7594,6 +7597,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
         resetPendingLabels();
         LabelDemand::ReleaseSubmitted(*this);
     }
+    StorageTexture::ReleaseStoredReadTraps(*this, batch->predictedSerial, batch->predictedSerial);
     release(*batch);
     try {
         publishPendingWrites();

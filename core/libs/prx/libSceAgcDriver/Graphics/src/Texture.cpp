@@ -6713,6 +6713,7 @@ namespace {
 
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 std::atomic<bool> labelTrapsSet{false};
+std::atomic<std::size_t> storedReadTrapCount{0};
 
 std::uint64_t TrapPage() {
 #ifdef _WIN32
@@ -7071,6 +7072,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
         for (const auto* texture : failed) {
             const bool guarded = texture->readTrapped.load(std::memory_order_acquire) || std::any_of(texture->takenReadTraps.begin(), texture->takenReadTraps.end(), [](const auto& trap) { return !trap->released.load(std::memory_order_acquire); });
             if (!texture->dirty || guarded || !TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) continue;
+            texture->adoptStoredReadTrap();
             texture->readTrapped.store(true, std::memory_order_release);
             texture->readTrapGeneration = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
         }
@@ -7634,6 +7636,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     const auto bytes = static_cast<std::size_t>(texture->guestBytes);
     if (!texture->readTrapped.load(std::memory_order_acquire) && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
     if (!TrapTextureReads(address, bytes)) return false;
+    texture->adoptStoredReadTrap();
     texture->readTrapped.store(true, std::memory_order_release);
     return true;
 }
@@ -7740,6 +7743,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 const bool blocks = blocksImport(texture);
                 if (trapped && !blocks && pending.labelSettled && texture->readTrapGeneration == generation) continue;
                 if (!blocks && !sharesPage(texture) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) {
+                    texture->adoptStoredReadTrap();
                     texture->readTrapped.store(true, std::memory_order_release);
                     texture->readTrapGeneration = generation;
                     continue;
@@ -7767,6 +7771,9 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         }
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
+#if defined(__linux__) || defined(_WIN32)
+    WaitForStoredReadTraps(refusedImports);
+#endif
     const auto rearmRefused = [device](std::uint64_t address, std::size_t bytes) {
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
@@ -10131,6 +10138,89 @@ void StorageTexture::takeReadTraps(const StorageTexture& source, const std::vect
 #endif
 }
 
+std::vector<StorageTexture::StoredReadTrap>& StorageTexture::StoredReadTraps() {
+    static auto* const traps = new std::vector<StoredReadTrap>;
+    return *traps;
+}
+
+void StorageTexture::adoptStoredReadTrap() const {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (takenOwnReadTrap()) return;
+    const auto& stored = StoredReadTraps();
+    const auto found = std::find_if(stored.begin(), stored.end(), [&](const StoredReadTrap& entry) { return entry.trap->address == descriptor.baseAddress && entry.trap->bytes == guestBytes && !entry.trap->released.load(std::memory_order_acquire); });
+    if (found == stored.end()) return;
+    takenReadTraps.push_back(found->trap);
+    holdsTakenTraps.store(true, std::memory_order_release);
+#endif
+}
+
+void StorageTexture::keepReadTrapsUntilStored() noexcept {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (!labelTrapsSet.load(std::memory_order_relaxed) || !guardsReads()) return;
+    const auto* recorder = recorderFor(context);
+    const auto serial = recorder != nullptr ? recorder->PendingWriterSerial(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) : 0;
+    if (serial == 0) {
+        releaseReadTraps(false);
+        return;
+    }
+    try {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        auto& stored = StoredReadTraps();
+        stored.reserve(stored.size() + takenReadTraps.size() + 1);
+        const auto keep = [&](const std::shared_ptr<const SharedReadTrap>& trap) {
+            if (trap->released.load(std::memory_order_acquire)) return;
+            const bool kept = std::any_of(stored.begin(), stored.end(), [&](const StoredReadTrap& entry) { return entry.trap == trap && entry.recorder == recorder && entry.serial == serial; });
+            if (!kept) stored.push_back({trap, recorder, serial});
+        };
+        if (readTrapped.load(std::memory_order_acquire) && !takenOwnReadTrap()) keep(std::make_shared<const SharedReadTrap>(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)));
+        for (const auto& trap : takenReadTraps) keep(trap);
+        readTrapped.store(false, std::memory_order_release);
+        holdsTakenTraps.store(false, std::memory_order_release);
+        takenReadTraps.clear();
+        storedReadTrapCount.store(stored.size(), std::memory_order_release);
+    } catch (...) {
+        releaseReadTraps(false);
+    }
+#endif
+}
+
+void StorageTexture::ReleaseStoredReadTraps(const Recorder& recorder, std::uint64_t first, std::uint64_t last) noexcept {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (storedReadTrapCount.load(std::memory_order_acquire) == 0) return;
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    auto& stored = StoredReadTraps();
+    std::erase_if(stored, [&](const StoredReadTrap& entry) { return entry.recorder == &recorder && entry.serial >= first && entry.serial <= last; });
+    storedReadTrapCount.store(stored.size(), std::memory_order_release);
+#else
+    static_cast<void>(recorder);
+    static_cast<void>(first);
+    static_cast<void>(last);
+#endif
+}
+
+void StorageTexture::WaitForStoredReadTraps(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& runs) {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (runs.empty() || storedReadTrapCount.load(std::memory_order_acquire) == 0 || Recorder::InCompletion()) return;
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr) return;
+    std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
+    {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        for (const auto& entry : StoredReadTraps()) {
+            const auto refuses = [&](const auto& run) { return entry.trap->address < run.first + run.second && run.first < entry.trap->address + entry.trap->bytes; };
+            if (entry.recorder == recorder && std::any_of(runs.begin(), runs.end(), refuses)) ranges.emplace_back(entry.trap->address, entry.trap->bytes);
+        }
+    }
+    for (const auto& [address, bytes] : ranges) recorder->SyncThrough(address, bytes);
+#else
+    static_cast<void>(runs);
+#endif
+}
+
 bool StorageTexture::guardsReads() const {
     return readTrapped.load(std::memory_order_acquire) || holdsTakenTraps.load(std::memory_order_acquire);
 }
@@ -10389,7 +10479,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         StorageTexture& texture;
         int exceptions = std::uncaught_exceptions();
         ~ReleaseReadTrap() {
-            if (std::uncaught_exceptions() == exceptions) texture.releaseReadTraps(false);
+            if (std::uncaught_exceptions() == exceptions) texture.keepReadTrapsUntilStored();
         }
     } releaseReadTrap{*this};
     constexpr std::uint64_t block = 65536;

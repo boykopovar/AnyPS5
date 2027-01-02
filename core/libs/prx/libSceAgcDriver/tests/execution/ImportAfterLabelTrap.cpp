@@ -36,6 +36,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -219,7 +220,7 @@ void RecordClear(const Context& context, Recorder& recorder, const std::shared_p
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
-enum class SharedTrap { SplitHandOver, ClearedKeys, IdleStore };
+enum class SharedTrap { SplitHandOver, ClearedKeys, IdleStore, RecordedStore };
 
 bool RunSharedTrap(AgcDriver::VulkanDevice& device, SharedTrap mode) {
     const bool clearedKeys = mode == SharedTrap::ClearedKeys;
@@ -277,7 +278,7 @@ bool RunSharedTrap(AgcDriver::VulkanDevice& device, SharedTrap mode) {
             image.reset();
         }
     } cleanup{recorder, image, alias};
-    std::lock_guard gpu(Memory::GpuMutex());
+    std::unique_lock gpu(Memory::GpuMutex());
     std::uint32_t stamp = 0;
     const auto label = [&] {
         const auto value = ++stamp;
@@ -291,6 +292,58 @@ bool RunSharedTrap(AgcDriver::VulkanDevice& device, SharedTrap mode) {
     image->MarkDirty();
     label();
     Require(image->HasUnstoredResults() && trapped(), Text("a label did not trap the reads of the pending image"));
+    if (mode == SharedTrap::RecordedStore) {
+        recorder.Sync();
+        Require(image->HasUnstoredResults(), Text("the label did not leave the results pending"));
+        Require(trapped(), Text("the label did not leave the read trap in place"));
+        Require(StorageTexture::FlushPending(address, bytes, nullptr, "buffer copy source"), Text("the GPU access did not store the image"));
+        const bool held = trapped();
+        const bool open = recorder.PendingWriteOverlaps(address, bytes);
+        gpu.unlock();
+        std::uint8_t read = 0;
+        std::thread([&] { read = *static_cast<volatile const std::uint8_t*>(block.Data()); }).join();
+        gpu.lock();
+        recorder.Sync();
+        const auto stored = block.Data()[0];
+        std::printf("trapped after the store %d, store still pending %d, read 0x%02x, after the batch 0x%02x\n", held, open, read, stored);
+        Require(stored == 0x21, Text("the results were not stored"));
+        Require(read == 0x21, Text("a read after the label saw the bytes from before the recorded store"));
+        RecordClear(context, recorder, image, 0x43);
+        image->MarkDirty();
+        label();
+        recorder.Sync();
+        Require(image->HasUnstoredResults() && trapped(), Text("a label did not trap the reads of the second results"));
+        Require(StorageTexture::FlushPending(address, bytes, nullptr, "buffer copy source") && trapped(), Text("the read trap went away before the recorded store ran"));
+        const auto failsBesideStore = [&](const auto& action, const std::string& what) {
+            bool failed = false;
+            try {
+                action();
+            } catch (const std::exception&) {
+                failed = true;
+            }
+            Require(failed, what + " did not fail");
+            Require(recorder.PendingWriteOverlaps(address, bytes), what + " finished the earlier store");
+            Require(trapped(), what + " released the read trap of the earlier store");
+        };
+        recorder.Submit();
+        Recorder::FailNextOpensForTest(1);
+        failsBesideStore([&] { static_cast<void>(recorder.Commands()); }, "a batch that could not be opened");
+        Recorder::FailNextOpensForTest(0);
+        static_cast<void>(recorder.Commands());
+        Recorder::FailNextSubmitsForTest(1);
+        failsBesideStore([&] { recorder.Submit(); }, "a batch that could not be submitted");
+        Recorder::FailNextSubmitsForTest(0);
+        RecordClear(context, recorder, image, 0x65);
+        image->MarkDirty();
+        label();
+        recorder.Sync();
+        Require(!image->HasUnstoredResults() || trapped(), Text("the end of the earlier store released the read trap of the newer results"));
+        image->Flush("import after label trap");
+        recorder.Sync();
+        Require(!image->HasUnstoredResults() && !trapped(), Text("a read trap stayed after the store that kept it finished"));
+        Require(block.Data()[0] == 0x65, Text("the newest results were not stored"));
+        return true;
+    }
     const auto handOvers = StorageTexture::ClearHandOvers();
     alias = StorageTexture::Create(context, detiler, larger, 0);
     alias->Refresh();
@@ -821,7 +874,7 @@ int main(int argc, char** argv) {
             std::puts("import after label trap discard tests passed");
             return 0;
         }
-        const std::array<std::pair<const char*, SharedTrap>, 3> shared{{{"--split-hand-over", SharedTrap::SplitHandOver}, {"--cleared-keys-hand-over", SharedTrap::ClearedKeys}, {"--shared-idle-store", SharedTrap::IdleStore}}};
+        const std::array<std::pair<const char*, SharedTrap>, 4> shared{{{"--split-hand-over", SharedTrap::SplitHandOver}, {"--cleared-keys-hand-over", SharedTrap::ClearedKeys}, {"--shared-idle-store", SharedTrap::IdleStore}, {"--recorded-store", SharedTrap::RecordedStore}}};
         if (const auto found = std::find_if(shared.begin(), shared.end(), [&](const auto& entry) { return mode == entry.first; }); found != shared.end()) {
             if (!RunSharedTrap(*device, found->second)) return VulkanTestSkipped;
             std::puts("import after label trap shared trap tests passed");
