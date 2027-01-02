@@ -6,6 +6,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include FT_MODULE_H
 #include FT_PARAMETER_TAGS_H
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -122,24 +124,75 @@ static void CheckLibraryPointers(GuestLibrary& library, const GuestOpenArgs& mem
     }
 }
 
-static void CheckUnsupportedOpen(GuestLibrary& library, const std::vector<unsigned char>& font) {
-    GuestParameter parameter{FT_PARAM_TAG_IGNORE_SBIX, nullptr};
-    void* driver = FT_Get_Module_nid_postfix(&library, "truetype");
-    Require(driver);
-    const auto before = NotImplementedCalls_nid_no_patch();
-    for (const std::uint32_t flag : {FT_OPEN_DRIVER, FT_OPEN_PARAMS}) {
-        GuestOpenArgs args{FT_OPEN_MEMORY | flag, font.data(), static_cast<std::int64_t>(font.size()),
-                           nullptr, nullptr, driver, 1, &parameter};
-        GuestFaceRec* face = nullptr;
-        bool rejected = false;
-        try {
-            FT_Open_Face_nid_postfix(&library, &args, 0, &face);
-        } catch (const std::runtime_error&) {
-            rejected = true;
-        }
-        Require(rejected && !face);
+static FT_Error OpensAsNative(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font, std::uint32_t flags, const char* driver, std::vector<GuestParameter> parameters = {}) {
+    std::vector<FT_Parameter> nativeParameters;
+    for (const auto& parameter : parameters)
+        if (std::in_range<FT_ULong>(parameter.tag)) nativeParameters.push_back({static_cast<FT_ULong>(parameter.tag), parameter.data});
+    void* guestDriver = driver ? FT_Get_Module_nid_postfix(&library, driver) : nullptr;
+    const FT_Module nativeDriver = driver ? FT_Get_Module(native, driver) : nullptr;
+    Require(!driver || (guestDriver && nativeDriver));
+    GuestOpenArgs guest{FT_OPEN_MEMORY | flags, font.data(), static_cast<std::int64_t>(font.size()), nullptr, nullptr, guestDriver,
+                        static_cast<std::int32_t>(parameters.size()), parameters.data()};
+    FT_Open_Args host{FT_OPEN_MEMORY | flags, font.data(), static_cast<FT_Long>(font.size()), nullptr, nullptr, nativeDriver,
+                      static_cast<FT_Int>(nativeParameters.size()), nativeParameters.data()};
+    GuestFaceRec* face = nullptr;
+    FT_Face expected = nullptr;
+    const FT_Error error = FT_Open_Face(native, &host, 0, &expected);
+    Require(FT_Open_Face_nid_postfix(&library, &guest, 0, &face) == error);
+    Require((error == 0) == (face != nullptr) && (error == 0) == (expected != nullptr));
+    if (face) {
+        SameFace(face, expected);
+        Require(FT_Done_Face_nid_postfix(face) == 0 && FT_Done_Face(expected) == 0);
     }
-    Require(NotImplementedCalls_nid_no_patch() == before + 2);
+    return error;
+}
+
+static bool NotImplementedOpen(GuestLibrary& library, const GuestOpenArgs& args) {
+    const auto before = NotImplementedCalls_nid_no_patch();
+    GuestFaceRec* face = nullptr;
+    try {
+        FT_Open_Face_nid_postfix(&library, &args, 0, &face);
+    } catch (const std::runtime_error&) {
+        return !face && NotImplementedCalls_nid_no_patch() == before + 1;
+    }
+    return false;
+}
+
+static void CheckOpenDriver(GuestLibrary& library, FT_Library native, const std::vector<unsigned char>& font) {
+    Require(OpensAsNative(library, native, font, FT_OPEN_DRIVER, nullptr) == 0);
+#if ANYPS5_FREETYPE_BUNDLED
+    Require(OpensAsNative(library, native, font, FT_OPEN_DRIVER, "truetype") == 0);
+    Require(OpensAsNative(library, native, font, FT_OPEN_DRIVER, "pcf") == FT_Err_Unknown_File_Format);
+    Require(OpensAsNative(library, native, font, FT_OPEN_DRIVER, "sfnt") == FT_Err_Invalid_Handle);
+    Require(OpensAsNative(library, native, font, FT_OPEN_DRIVER | FT_OPEN_PARAMS, "truetype", {{FT_PARAM_TAG_IGNORE_SBIX, nullptr}}) == 0);
+#endif
+    GuestOpenArgs foreign{FT_OPEN_MEMORY | FT_OPEN_DRIVER, font.data(), static_cast<std::int64_t>(font.size()), nullptr, nullptr,
+                          FT_Get_Module(native, "truetype"), 0, nullptr};
+    Require(NotImplementedOpen(library, foreign));
+}
+
+static void CheckOtherParameterTags(GuestLibrary& library, FT_Library native) {
+    const auto font = FontFixture::BuildFont(3, {{"sbix", FontFixture::Words({1, 1, 0, 1, 0, 12, 16, 72, 0, 20, 0, 20, 0, 20, 0, 20})}});
+    int data = 1;
+    const auto flags = [&](std::vector<GuestParameter> parameters) {
+        GuestOpenArgs args{FT_OPEN_MEMORY | FT_OPEN_PARAMS, font.data(), static_cast<std::int64_t>(font.size()), nullptr, nullptr, nullptr,
+                           static_cast<std::int32_t>(parameters.size()), parameters.data()};
+        GuestFaceRec* face = nullptr;
+        Require(OpensAsNative(library, native, font, FT_OPEN_PARAMS, nullptr, parameters) == 0);
+        Require(FT_Open_Face_nid_postfix(&library, &args, 0, &face) == 0 && face);
+        const auto result = face->face_flags;
+        Require(FT_Done_Face_nid_postfix(face) == 0);
+        return result;
+    };
+    const auto plain = flags({});
+    Require((plain & FT_FACE_FLAG_SBIX) != 0);
+    Require((flags({{FT_PARAM_TAG_IGNORE_SBIX, nullptr}}) & FT_FACE_FLAG_SBIX) == 0);
+    Require((flags({{FT_MAKE_TAG('a', 'b', 'c', 'd'), &data}, {FT_PARAM_TAG_IGNORE_SBIX, &data}}) & FT_FACE_FLAG_SBIX) == 0);
+    Require(flags({{FT_MAKE_TAG('a', 'b', 'c', 'd'), &data}, {FT_PARAM_TAG_UNPATENTED_HINTING, nullptr}, {FT_PARAM_TAG_INCREMENTAL, nullptr}}) == plain);
+    Require(flags({{(std::uint64_t{1} << 32) | FT_PARAM_TAG_IGNORE_SBIX, nullptr}}) == plain);
+    GuestParameter incremental{FT_PARAM_TAG_INCREMENTAL, &data};
+    GuestOpenArgs args{FT_OPEN_MEMORY | FT_OPEN_PARAMS, font.data(), static_cast<std::int64_t>(font.size()), nullptr, nullptr, nullptr, 1, &incremental};
+    Require(NotImplementedOpen(library, args));
 }
 
 static void CheckOpenParameters(GuestLibrary& library, FT_Library native) {
@@ -406,7 +459,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     Require(FT_Done_Face_nid_postfix(masked) == 0 && FT_Done_Face(nativeMasked) == 0);
 
     CheckOpenParameters(library, native);
-    CheckUnsupportedOpen(library, font);
+    CheckOpenDriver(library, native, font);
+    CheckOtherParameterTags(library, native);
     CheckStreamSeeks(library, native, font);
     Require(FT_Done_FreeType(library.host) == 0 && FT_Done_FreeType(native) == 0);
 #ifndef _WIN32
