@@ -312,6 +312,10 @@ void APS5_VABI WKPageSetPageLoaderClient(const void* pageRef, const WKPageClient
 void APS5_VABI WKPageSetPageNavigationClient(const void* pageRef, const WKPageClientBase* client);
 void APS5_VABI WKPageSetPagePolicyClient(const void* pageRef, const WKPageClientBase* client);
 void APS5_VABI WKPageSetPageStateClient(const void* pageRef, const WKPageClientBase* client);
+void APS5_VABI WKPageReload(const void* pageRef);
+void APS5_VABI WKPageReloadFromOrigin(const void* pageRef);
+void APS5_VABI WKPageReloadExpiredOnly(const void* pageRef);
+void APS5_VABI WKPageReloadWithoutContentBlockers(const void* pageRef);
 void APS5_VABI WKPageStopLoading(const void* pageRef);
 bool APS5_VABI WKPageTryClose(const void* pageRef);
 const void* APS5_VABI WKViewCreate(const void* configurationRef);

@@ -198,6 +198,34 @@ void TestCertificates() {
     RequirePart(scene.RunURL(plain), "\nfail CurlErrorDomain 35 'SSL connect error' " + plain + " | ");
 }
 
+void TestUpgradeHeader() {
+    const CertificateList trusted(RootPem);
+    const auto countOf = [](const std::vector<std::string>& requests) {
+        return std::ranges::count_if(requests, [](const std::string& request) { return request.find("\r\nUpgrade-Insecure-Requests: 1\r\n") != std::string::npos; });
+    };
+    {
+        SecureServer secure;
+        server->Serve("secure", {RedirectTo(secure.AddressAt("127.0.0.1"))});
+        NetworkScene scene;
+        scene.RunURL("secure");
+        scene.Reload();
+        RequireText(TitleOf(scene), "Secure");
+        const auto requests = secure.Close();
+        Require(requests.size() == 2 && countOf(requests) == 2);
+    }
+    SecureServer secure;
+    secure.answer = RedirectTo(server->root + "a.html").text;
+    server->TakeRequests();
+    NetworkScene scene;
+    scene.RunURL(secure.AddressAt("127.0.0.1"));
+    RequireText(TitleOf(scene), "A");
+    auto requests = server->TakeRequests();
+    Require(requests.size() == 1 && countOf(requests) == 0);
+    scene.Reload();
+    requests = server->TakeRequests();
+    Require(requests.size() == 1 && countOf(requests) == 1);
+}
+
 void TestLateCertificate() {
     const CertificateList trusted(ClientPem);
     SecureServer secure(ServerPem, ServerKey);
@@ -328,6 +356,25 @@ void TestSecureCookies() {
     Require(requests.size() == 2 && LineOf(requests[0], "Cookie") == "two=2; one=secret" && LineOf(requests[1], "Cookie") == "one=1; two=2");
 }
 
+void TestReloadsWithAdditionalRoot() {
+    SecureServer secure(ServerPem, ServerKey);
+    const CertificateList trusted(ClientPem);
+    const Owned dataStore(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    const auto use = [&dataStore](const char* text) { WKWebsiteDataStoreSetAdditionalRootCA(dataStore.Get(), Owned(WKStringCreateWithUTF8CString(text)).Get()); };
+    use(RootPem);
+    NetworkScene scene(WKContextCreate(), nullptr, dataStore.Get());
+    RequirePart(scene.RunURL(secure.AddressAt("localhost")), "\nresponse shown");
+    RequirePart(scene.Reload(), "\nresponse shown");
+    use(ClientPem);
+    RequirePart(scene.Reload(), "\nfail CurlErrorDomain 1024 ");
+    use(RootPem);
+    WKPageTerminate(scene.page);
+    RequirePart(scene.Reload(), "\nresponse shown");
+    use(ClientPem);
+    RequirePart(scene.Reload(), "\nfail CurlErrorDomain 1024 ");
+    Require(secure.Close().size() == 3);
+}
+
 void TestProxy() {
     const Environment all("all_proxy", server->root), plain("http_proxy", server->root), none("no_proxy", "");
     server->TakeRequests();
@@ -357,5 +404,5 @@ void TestCookiesOfProxy() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "secure.invalid=127.0.0.1");
-    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestInsecureForms, &TestSecureCookies, &TestCookiesOfProxy, &TestProxy});
+    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestReloadsWithAdditionalRoot, &TestUpgradeHeader, &TestInsecureForms, &TestSecureCookies, &TestCookiesOfProxy, &TestProxy});
 }
