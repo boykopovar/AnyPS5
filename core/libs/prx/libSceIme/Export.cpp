@@ -404,7 +404,7 @@ std::u16string AcceptedInsertUnits(const std::u16string& units, std::size_t curr
                                    std::uint32_t maxTextLength, bool multiline) {
     std::u16string accepted;
     for (const char16_t unit : units) {
-        if (!multiline && (unit == u'\n' || unit == u'\r')) continue;
+        if (!multiline && ImeHostText::IsLineBreak(unit)) continue;
         accepted.push_back(unit);
     }
     const std::size_t room = currentLength < maxTextLength ? maxTextLength - currentLength : 0;
