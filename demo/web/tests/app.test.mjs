@@ -1934,6 +1934,24 @@ test("inspection warnings follow the selected language without losing their app 
   assert.equal(get("warning-list").children[0].textContent, expected("ar"));
 });
 
+test("warning acknowledgement stays locked until the save picker returns to the selection", async t => {
+  const picker = deferred();
+  const { get, workers } = await setup(t, "warning-lock", { showSaveFilePicker: () => picker.promise });
+  const worker = await selected(get, workers, "app.zip");
+  const acknowledge = get("acknowledge");
+  const saving = get("convert").onclick();
+  assert.equal(acknowledge.disabled, true);
+  picker.reject(new DOMException("Cancelled", "AbortError"));
+  await saving;
+  assert.equal(acknowledge.disabled, false);
+  assert.equal(acknowledge.checked, true);
+  get("save").value = "memory";
+  get("save").listeners.get("change")();
+  await get("convert").onclick();
+  assert.equal(worker.messages.at(-1).type, "convert");
+  assert.equal(acknowledge.disabled, true);
+});
+
 test("batch warning guidance follows language, save mode and acknowledgement", async t => {
   const { get, workers } = await setup(t, "batch-warning-guidance", { showDirectoryPicker: async () => ({}) });
   get("save").value = "disk";

@@ -161,12 +161,13 @@ test("set() persists the locale to localStorage and applies it", t => {
   assert.equal(fakeDocument.documentElement.lang, "de");
 });
 
-test("index.html associates guidance notes with the convert, save and patch controls", () => {
+test("index.html associates guidance with the converter controls", () => {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/gu)].map(match => match[1]));
   for (const [control, expected] of [
     ["convert", ["ready-note", "release-message"]],
     ["save", ["save-note"]],
+    ["acknowledge", ["warning-list"]],
     ["patch", ["patch-note"]]
   ]) {
     const tag = html.match(new RegExp(`<[^>]+\\bid="${control}"[^>]*>`, "u"))?.[0];

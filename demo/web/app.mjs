@@ -208,7 +208,7 @@ function renderProgress() {
 }
 
 function lock(value) {
-  for (const id of ["choose", "choose-folder", "change", "target", "save", "intel"]) $(id).disabled = value || !supported || (id === "choose-folder" && !canChooseFolder);
+  for (const id of ["choose", "choose-folder", "change", "target", "save", "intel", "acknowledge"]) $(id).disabled = value || !supported || (id === "choose-folder" && !canChooseFolder);
 }
 
 let errorState = null;
