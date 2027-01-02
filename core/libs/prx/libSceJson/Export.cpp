@@ -193,13 +193,13 @@ void InitValue(Value& value) {
 }
 
 void DestroyValue(Value& value);
-void SetValue(Value& value, const Value& source);
+void SetIndependentValue(Value& value, const Value& source);
 void SetParent(Value& value, const Value* parent);
 
 void CopyValue(Value& value, const Value& source) {
     InitValue(value);
     try {
-        SetValue(value, source);
+        SetIndependentValue(value, source);
     } catch (...) {
         DestroyValue(value);
         throw;
@@ -264,7 +264,7 @@ void AssignArray(Array& array, const Array& source) {
     if (&array == &source) return;
     ListNode* target = array.head->next;
     const ListNode* item = source.head->next;
-    for (; item != source.head && target != array.head; item = item->next, target = target->next) SetValue(target->value, item->value);
+    for (; item != source.head && target != array.head; item = item->next, target = target->next) SetIndependentValue(target->value, item->value);
     if (item == source.head) {
         while (target != array.head) target = Erase(array, target);
     } else {
@@ -620,28 +620,31 @@ const void* PayloadAddress(const Value& value) {
     return nullptr;
 }
 
-bool OwnsPayload(const Value& owner, const void* payload) {
-    if (PayloadAddress(owner) == payload) return true;
-    if (owner.type == TypeArray && owner.payload.array != nullptr) {
-        const Array& array = *owner.payload.array;
-        for (const ListNode* node = array.head->next; node != array.head; node = node->next) {
-            if (OwnsPayload(node->value, payload)) return true;
-        }
-    } else if (owner.type == TypeObject && owner.payload.object != nullptr) {
-        const Object& object = *owner.payload.object;
-        for (TreeNode* node = object.head->left; node != object.head; node = Next(node)) {
-            if (&node->key == payload || OwnsPayload(node->value, payload)) return true;
-        }
+bool OwnsAddress(const Value& owner, const void* address);
+
+bool OwnsAddress(const Array& array, const void* address) {
+    for (const ListNode* node = array.head->next; node != array.head; node = node->next) {
+        if (OwnsAddress(node->value, address)) return true;
     }
     return false;
 }
 
-bool NestedPayload(const Value& value, const void* payload) {
-    return PayloadAddress(value) != payload && OwnsPayload(value, payload);
+bool OwnsAddress(const Object& object, const void* address) {
+    for (TreeNode* node = object.head->left; node != object.head; node = Next(node)) {
+        if (&node->key == address || OwnsAddress(node->value, address)) return true;
+    }
+    return false;
+}
+
+bool OwnsAddress(const Value& owner, const void* address) {
+    if (&owner == address || PayloadAddress(owner) == address) return true;
+    if (owner.type == TypeArray && owner.payload.array != nullptr) return OwnsAddress(*owner.payload.array, address);
+    if (owner.type == TypeObject && owner.payload.object != nullptr) return OwnsAddress(*owner.payload.object, address);
+    return false;
 }
 
 void SetString(Value& value, const String& source) {
-    if (NestedPayload(value, &source)) {
+    if (PayloadAddress(value) != &source && OwnsAddress(value, &source)) {
         LocalString copy;
         Assign(copy.text, source);
         SetString(value, copy.text);
@@ -651,29 +654,39 @@ void SetString(Value& value, const String& source) {
     Assign(*Required(value.payload.string), source);
 }
 
-void SetArray(Value& value, const Array& source) {
-    if (NestedPayload(value, &source)) {
-        LocalValue copy;
-        SetArray(copy.value, source);
-        SetArray(value, *copy.value.payload.array);
-        return;
-    }
+void CopyArray(Value& value, const Array& source) {
     SetType(value, TypeArray);
     AssignArray(*Required(value.payload.array), source);
 }
 
-void SetObject(Value& value, const Object& source) {
-    if (NestedPayload(value, &source)) {
-        LocalValue copy;
-        SetObject(copy.value, source);
-        SetObject(value, *copy.value.payload.object);
-        return;
-    }
+void CopyObject(Value& value, const Object& source) {
     SetType(value, TypeObject);
     AssignObject(*Required(value.payload.object), source);
 }
 
-void SetValue(Value& value, const Value& source) {
+void SetArray(Value& value, const Array& source) {
+    if (PayloadAddress(value) == &source) return;
+    if (OwnsAddress(value, &source) || OwnsAddress(source, &value)) {
+        LocalValue copy;
+        CopyArray(copy.value, source);
+        CopyArray(value, *copy.value.payload.array);
+        return;
+    }
+    CopyArray(value, source);
+}
+
+void SetObject(Value& value, const Object& source) {
+    if (PayloadAddress(value) == &source) return;
+    if (OwnsAddress(value, &source) || OwnsAddress(source, &value)) {
+        LocalValue copy;
+        CopyObject(copy.value, source);
+        CopyObject(value, *copy.value.payload.object);
+        return;
+    }
+    CopyObject(value, source);
+}
+
+void SetIndependentValue(Value& value, const Value& source) {
     switch (source.type) {
     case TypeNull:
         SetType(value, TypeNull);
@@ -694,14 +707,20 @@ void SetValue(Value& value, const Value& source) {
         SetString(value, *Required(source.payload.string));
         break;
     case TypeArray:
-        SetArray(value, *Required(source.payload.array));
+        CopyArray(value, *Required(source.payload.array));
         break;
     case TypeObject:
-        SetObject(value, *Required(source.payload.object));
+        CopyObject(value, *Required(source.payload.object));
         break;
     default:
         break;
     }
+}
+
+void SetValue(Value& value, const Value& source) {
+    if (source.type == TypeArray) SetArray(value, *Required(source.payload.array));
+    else if (source.type == TypeObject) SetObject(value, *Required(source.payload.object));
+    else SetIndependentValue(value, source);
 }
 
 template <typename Source>
