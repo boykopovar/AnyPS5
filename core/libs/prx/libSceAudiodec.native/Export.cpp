@@ -328,12 +328,14 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
         const bool readable = GuestReadable_nid_no_patch(au, auInfo.ui_au_size);
         errno = savedErrno;
         if (!readable) return AudiodecErrorInvalidAuPointer;
+    }
+    std::vector<std::uint8_t> auData;
+    if (!LoadAccessUnit(*instance.decoder, au, auInfo.ui_au_size, auData)) return AudiodecErrorInvalidAuPointer;
+    if (decode2 != 0) {
         lock.lock();
         const auto current = g_instances.find(handle);
         if (current == g_instances.end() || current->second != entry) return AudiodecErrorInvalidHandle;
     }
-    std::vector<std::uint8_t> auData;
-    if (!LoadAccessUnit(*instance.decoder, au, auInfo.ui_au_size, auData)) return AudiodecErrorInvalidAuPointer;
 
     const std::size_t bsiSize = instance.codecType == TypeAt9 ? sizeof(info.at9)
                                 : instance.codecType == TypeMp3 ? sizeof(info.mp3) : sizeof(info.m4aac);

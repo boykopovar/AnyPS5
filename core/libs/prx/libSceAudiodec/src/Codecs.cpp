@@ -552,6 +552,7 @@ public:
     At9Decoder(std::int32_t wordSize, const std::uint8_t (&config)[4]) : wordSize(wordSize) {
         std::memcpy(this->config, config, sizeof(this->config));
         Reset();
+        Atrac9GetCodecInfo(handle, &info);
     }
 
     ~At9Decoder() override { Atrac9ReleaseHandle(handle); }
@@ -560,7 +561,6 @@ public:
         if (handle) Atrac9ReleaseHandle(handle);
         handle = Atrac9GetHandle();
         if (!handle || Atrac9InitDecoder(handle, config) != 0) throw std::runtime_error("libSceAudiodec: cannot initialize the ATRAC9 decoder");
-        Atrac9GetCodecInfo(handle, &info);
     }
 
     DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) override {
