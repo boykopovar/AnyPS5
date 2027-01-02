@@ -30,6 +30,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAmpr>")
     endif()
 
+    add_test_executable(guest_ampr_expanded_memory_tests ${LIBS_INCLUDE_DIR}/tests/GuestAmprExpandedMemory.cpp)
+    target_include_directories(guest_ampr_expanded_memory_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_ampr_expanded_memory_tests PRIVATE libSceAmpr libkernel libc)
+    configure_windows_unwind(guest_ampr_expanded_memory_tests)
+    add_test(NAME guest_ampr_expanded_memory COMMAND guest_ampr_expanded_memory_tests)
+    set_tests_properties(guest_ampr_expanded_memory PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_ampr_expanded_memory PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAmpr>")
+    endif()
+
     add_test(NAME guest_ampr_markers COMMAND guest_ampr_tests)
     if(WIN32)
         set_tests_properties(guest_ampr_markers PROPERTIES ENVIRONMENT_MODIFICATION

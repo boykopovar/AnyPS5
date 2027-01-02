@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <limits>
@@ -25,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 static constexpr std::size_t MaxNopPayloadBytes = 60u;
 static constexpr int SCE_KERNEL_ERROR_EFAULT = 0x8002000E;
@@ -75,15 +77,60 @@ static std::uint32_t RemainingCommandBytes(const Apr::CommandBufferObject& buffe
     return buffer.size - buffer.offset;
 }
 
+struct CommandMemory {
+    std::uint8_t* base;
+    std::uint32_t bytes;
+};
+
 struct ExpandedCommandBuffer {
     std::uint8_t* originalBase;
     std::uint32_t originalSize;
-    std::uint8_t* allocation;
+    CommandMemory allocation;
 };
 
 static std::mutex g_expandedCommandBuffersMutex;
 static std::unordered_map<Apr::CommandBufferObject*, ExpandedCommandBuffer> g_expandedCommandBuffers;
 static constexpr std::uint32_t MAX_EXPANDED_BUFFER_CAPACITY = 32u * 1024u * 1024u;
+static constexpr std::uint32_t MIN_COMMAND_MEMORY_BYTES = 1024u;
+static constexpr std::uint32_t MAX_SPARE_COMMAND_MEMORY_BYTES = 64u * 1024u;
+static std::array<CommandMemory, 64> g_spareCommandMemory;
+static std::size_t g_spareCommandMemoryCount = 0;
+
+static CommandMemory TakeCommandMemory(std::uint32_t bytes) {
+    for (std::size_t index = 0; index < g_spareCommandMemoryCount; ++index) {
+        const auto spare = g_spareCommandMemory[index];
+        if (spare.bytes < bytes) continue;
+        g_spareCommandMemory[index] = g_spareCommandMemory[--g_spareCommandMemoryCount];
+        return spare;
+    }
+    const auto capacity = bytes <= MAX_SPARE_COMMAND_MEMORY_BYTES ? std::max(std::bit_ceil(bytes), MIN_COMMAND_MEMORY_BYTES) : bytes;
+    return {static_cast<std::uint8_t*>(GuestHeap::GuestHeapAllocate_nid_postfix(capacity)), capacity};
+}
+
+static void ReleaseCommandMemory(const CommandMemory& memory) {
+    if (memory.bytes <= MAX_SPARE_COMMAND_MEMORY_BYTES && g_spareCommandMemoryCount < g_spareCommandMemory.size()) {
+        g_spareCommandMemory[g_spareCommandMemoryCount++] = memory;
+        return;
+    }
+    GuestHeap::GuestHeapFree_nid_postfix(memory.base);
+}
+
+class CommandMemoryGuard {
+public:
+    explicit CommandMemoryGuard(const CommandMemory& memory) : memory(memory) {}
+    ~CommandMemoryGuard() {
+        if (held) ReleaseCommandMemory(memory);
+    }
+
+    CommandMemoryGuard(const CommandMemoryGuard&) = delete;
+    CommandMemoryGuard& operator=(const CommandMemoryGuard&) = delete;
+
+    void Keep() { held = false; }
+
+private:
+    CommandMemory memory;
+    bool held = true;
+};
 
 static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t bytes) {
     Apr::CommandBufferObject local{};
@@ -104,57 +151,52 @@ static int EnsureCommandCapacity(Apr::CommandBufferObject* buffer, std::uint32_t
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     auto expanded = g_expandedCommandBuffers.find(buffer);
     if (expanded == g_expandedCommandBuffers.end()) {
-        void* raw = nullptr;
+        CommandMemory memory{};
         try {
-            raw = GuestHeap::GuestHeapAllocate_nid_postfix(newSize);
+            memory = TakeCommandMemory(newSize);
         } catch (const std::bad_alloc&) {
             return SCE_KERNEL_ERROR_ENOMEM;
         }
-        if (!raw) return SCE_KERNEL_ERROR_ENOMEM;
-        std::unique_ptr<std::uint8_t, decltype(&GuestHeap::GuestHeapFree_nid_postfix)> allocation(
-            static_cast<std::uint8_t*>(raw),
-            GuestHeap::GuestHeapFree_nid_postfix);
+        if (!memory.base) return SCE_KERNEL_ERROR_ENOMEM;
+        CommandMemoryGuard allocation(memory);
         if (local.offset != 0u) {
             const ErrnoGuard guard;
-            if (!GuestCopyIn_nid_no_patch(allocation.get(), local.base, local.offset)) return SCE_KERNEL_ERROR_EFAULT;
+            if (!GuestCopyIn_nid_no_patch(memory.base, local.base, local.offset)) return SCE_KERNEL_ERROR_EFAULT;
         }
         const auto [inserted, created] = g_expandedCommandBuffers.emplace(
-            buffer, ExpandedCommandBuffer{local.base, local.size, allocation.get()});
+            buffer, ExpandedCommandBuffer{local.base, local.size, memory});
         if (!created) throw std::logic_error("AMPR: command buffer expansion state already exists");
-        local.base = inserted->second.allocation;
+        local.base = inserted->second.allocation.base;
         local.size = newSize;
         const ErrnoGuard guard;
         if (!GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local))) {
             g_expandedCommandBuffers.erase(inserted);
             return SCE_KERNEL_ERROR_EFAULT;
         }
-        allocation.release();
+        allocation.Keep();
         return 0;
     }
     {
         const ErrnoGuard guard;
         if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
     }
-    void* raw = nullptr;
+    CommandMemory memory{};
     try {
-        raw = GuestHeap::GuestHeapAllocate_nid_postfix(newSize);
+        memory = TakeCommandMemory(newSize);
     } catch (const std::bad_alloc&) {
         return SCE_KERNEL_ERROR_ENOMEM;
     }
-    if (!raw) return SCE_KERNEL_ERROR_ENOMEM;
-    std::unique_ptr<std::uint8_t, decltype(&GuestHeap::GuestHeapFree_nid_postfix)> allocation(
-        static_cast<std::uint8_t*>(raw),
-        GuestHeap::GuestHeapFree_nid_postfix);
+    if (!memory.base) return SCE_KERNEL_ERROR_ENOMEM;
+    CommandMemoryGuard allocation(memory);
     if (local.offset != 0u) {
-        std::memcpy(allocation.get(), expanded->second.allocation, local.offset);
+        std::memcpy(memory.base, expanded->second.allocation.base, local.offset);
     }
-    std::uint8_t* oldAllocation = expanded->second.allocation;
-    local.base = allocation.get();
+    local.base = memory.base;
     local.size = newSize;
     const ErrnoGuard guard;
     if (!GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local))) return SCE_KERNEL_ERROR_EFAULT;
-    expanded->second.allocation = allocation.release();
-    GuestHeap::GuestHeapFree_nid_postfix(oldAllocation);
+    allocation.Keep();
+    ReleaseCommandMemory(std::exchange(expanded->second.allocation, memory));
     return 0;
 }
 
@@ -170,7 +212,7 @@ static bool ReleaseExpandedCommandBuffer(Apr::CommandBufferObject* buffer) {
     local.offset = 0;
     local.numCommands = 0;
     if (!GuestCopyOut_nid_no_patch(buffer, &local, sizeof(local))) return false;
-    GuestHeap::GuestHeapFree_nid_postfix(expanded->second.allocation);
+    ReleaseCommandMemory(expanded->second.allocation);
     g_expandedCommandBuffers.erase(expanded);
     return true;
 }
@@ -195,7 +237,7 @@ static OriginalBaseRelease ReleaseExpandedCommandBufferByOriginalBase(const void
                 local.numCommands = 0;
                 if (!CopyGuestOut(oldBuffer, local)) return OriginalBaseRelease::RestoreFailed;
             }
-            GuestHeap::GuestHeapFree_nid_postfix(it->second.allocation);
+            ReleaseCommandMemory(it->second.allocation);
             g_expandedCommandBuffers.erase(it);
             return OriginalBaseRelease::Released;
         }
@@ -207,7 +249,7 @@ static void* ResolveBufferBase(void* base) {
     if (!base) return nullptr;
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     for (const auto& [buffer, expanded] : g_expandedCommandBuffers) {
-        if (expanded.originalBase == base) return expanded.allocation;
+        if (expanded.originalBase == base) return expanded.allocation.base;
     }
     return base;
 }
@@ -215,7 +257,7 @@ static void* ResolveBufferBase(void* base) {
 static void* OriginalBufferBase(const Apr::CommandBufferObject* buffer, void* base) {
     const std::lock_guard lock(g_expandedCommandBuffersMutex);
     const auto expanded = g_expandedCommandBuffers.find(const_cast<Apr::CommandBufferObject*>(buffer));
-    if (expanded != g_expandedCommandBuffers.end() && expanded->second.allocation == base) return expanded->second.originalBase;
+    if (expanded != g_expandedCommandBuffers.end() && expanded->second.allocation.base == base) return expanded->second.originalBase;
     return base;
 }
 
