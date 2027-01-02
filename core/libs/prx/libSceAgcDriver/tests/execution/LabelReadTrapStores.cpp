@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -267,6 +268,25 @@ void SwitchedOffStoresAtLabel() {
     Require(StoredAt(Read(surface.Texels())).size() >= 8, "with APS5_NO_LABEL_READ_TRAP set the label store did not publish the dispatch's results");
 }
 
+void BypassRearmsOnOutermostUnlock(std::size_t expected) {
+    ArenaSurface surface;
+    StoreThenLabel(surface.Texels(), "bypass rearm");
+    Require(Trapped(surface.Texels()), "a label did not trap a small storage image before the bypass read");
+    auto& gpu = AgcDriver::GuestMemory::GpuMutex();
+    std::unique_lock outer(gpu);
+    std::unique_lock inner(gpu);
+    const auto first = static_cast<volatile std::uint32_t*>(surface.Texels())[0];
+    static_cast<void>(first);
+    Require(!PageInaccessible(surface.Texels()), "a read while holding GpuMutex did not bypass its read trap");
+    Require(Pending(surface.Texels()), "a bypassing read resolved a trapped image instead of bypassing it");
+    inner.unlock();
+    Require(!PageInaccessible(surface.Texels()), "nested GpuMutex unlock rearmed a bypass-opened read trap before the outermost unlock");
+    outer.unlock();
+    Require(Trapped(surface.Texels()), "outermost GpuMutex unlock did not rearm a bypass-opened read trap");
+    Require(StoredAt(Read(surface.Texels())).size() == expected, "a read after GpuMutex unlock rearm did not see the dispatch's results");
+    Require(Untrapped(surface.Texels()), "reading a rearmed image did not store and untrap it");
+}
+
 }
 
 int main() {
@@ -303,6 +323,7 @@ int main() {
             UnreadStaysUnstored(stored.size());
             CpuStoreKeepsItsBytes(stored);
             DirectMemoryStoresAtLabel(stored.size());
+            BypassRearmsOnOutermostUnlock(stored.size());
         }
         AgcDriverShutdown_nid_postfix();
         std::puts(off ? "label read trap store tests passed with the traps off" : "label read trap store tests passed");
