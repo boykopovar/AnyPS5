@@ -4017,7 +4017,8 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
             std::lock_guard lk(g_mutex);
             auto it = g_socks.find(s);
             if (it == g_socks.end() || it->second.native != socket.native) return fail(NET_EBADF);
-            if (socket.type == NET_SOCK_STREAM) pending = GuestSockets::StreamPendingError(socket.native->value, pending);
+            if (socket.type == NET_SOCK_STREAM) pending = GuestSockets::StreamPendingError(socket.native->value, pending,
+                (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0);
             if (pending != 0 && pending == it->second.reported_error) pending = 0;
             else if (pending != 0) it->second.reported_error = pending;
 #endif

@@ -21,6 +21,7 @@ static constexpr int SocketLevel = 0xffff;
 static constexpr int LingerOption = 0x80;
 static constexpr int ErrorOption = 0x1007;
 static constexpr int ConnectionReset = 54;
+static constexpr int Peek = 2;
 static constexpr short Readable = 1;
 
 using Address = std::array<unsigned char, 16>;
@@ -55,6 +56,12 @@ static int PendingError(int descriptor) {
     Require((g_net ? sceNetGetsockopt(descriptor, SocketLevel, ErrorOption, &error, &size)
         : getsockopt_nid_postfix(descriptor, SocketLevel, ErrorOption, &error, &size)) == 0);
     return error;
+}
+
+static std::int64_t Receive(int descriptor, int flags) {
+    std::array<char, 8> received{};
+    return g_net ? sceNetRecv(descriptor, received.data(), received.size(), flags)
+        : recv_nid_postfix(descriptor, received.data(), received.size(), flags);
 }
 
 static void WaitReadable(int descriptor) {
@@ -96,6 +103,8 @@ static void CheckReceiveShut() {
     Require(send_nid_postfix(connection.peer, "data", 4, 0) == 4);
     WaitReadable(connection.socket);
     Require((g_net ? sceNetShutdown(connection.socket, 0) : shutdown_nid_postfix(connection.socket, 0)) == 0);
+    Require(PendingError(connection.socket) == 0);
+    for (const int flags : {Peek, 0, 0}) Require(Receive(connection.socket, flags) == 0);
     Require(PendingError(connection.socket) == 0);
     Close(connection.socket);
     Require(close_nid_postfix(connection.peer) == 0);

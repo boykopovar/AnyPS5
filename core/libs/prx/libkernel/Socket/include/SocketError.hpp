@@ -115,11 +115,12 @@ constexpr int StreamEndError(int hostError) {
     return hostError == WSAETIMEDOUT ? WSAETIMEDOUT : 0;
 }
 
-inline int StreamPendingError(SOCKET socket, int pending) {
+inline int StreamPendingError(SOCKET socket, int pending, bool receiveShut) {
     if (pending != 0) {
         const int ended = StreamEndError(pending);
         return ended != 0 ? ended : pending;
     }
+    if (receiveShut) return 0;
     WSAPOLLFD entry{};
     entry.fd = socket;
     entry.events = POLLRDNORM;
