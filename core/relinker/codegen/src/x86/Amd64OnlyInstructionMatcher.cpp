@@ -420,6 +420,8 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosettaVex(cons
         if (lead == X64OpcodeConstants::OneByteVex3) {
             if (const auto masked = DecodeMaskedStore(instr.Data, instr.Length))
                 return _trampoline(masked->Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitMaskedStore(body, *masked); }));
+            if (const auto probed = DecodeHalfFloatStore(instr.Data, instr.Length))
+                return _trampoline(probed->Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitProbedStore(body, *probed); }));
         }
     }
     if (lead == X64OpcodeConstants::OneByteVex3) {
@@ -548,6 +550,10 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
     if (const auto masked = _target == Amd64OnlyTarget::Rosetta ? DecodeMaskedStore(instr.Data, instr.Length) : std::nullopt) {
         EmitMaskedStore(body, *masked);
         return masked->Name;
+    }
+    if (const auto probed = _target == Amd64OnlyTarget::Rosetta ? DecodeHalfFloatStore(instr.Data, instr.Length) : std::nullopt) {
+        EmitProbedStore(body, *probed);
+        return probed->Name;
     }
     if (const auto mulx = _lowersBmi() ? DecodeMulx(instr.Data, instr.Length) : std::nullopt) {
         EmitMulx(body, *mulx);
