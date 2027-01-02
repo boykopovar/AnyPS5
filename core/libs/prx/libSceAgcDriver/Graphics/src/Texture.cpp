@@ -4405,10 +4405,10 @@ bool StorageTexture::compareUntracked(std::uint64_t address, std::size_t bytes, 
     } exempt{Refreshing::Get()};
     Refreshing::Set(this);
     Require(address >= descriptor.baseAddress && bytes <= guestBytes && address - descriptor.baseAddress <= guestBytes - bytes, "texture comparison exceeds its snapshot");
-    materializeOriginal();
-    Require(original.size() == guestBytes, "texture comparison has no complete snapshot");
     GuestMemory::FlushGpuWrites(address, bytes);
     if (!originalHolds(address, bytes)) return false;
+    materializeOriginal();
+    Require(original.size() == guestBytes, "texture comparison has no complete snapshot");
     constexpr std::uint64_t blockBytes = 65536;
     const auto end = address + bytes;
     const auto first = address / blockBytes;
