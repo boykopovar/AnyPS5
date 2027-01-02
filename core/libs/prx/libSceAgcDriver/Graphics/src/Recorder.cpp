@@ -1737,6 +1737,7 @@ Recorder::~Recorder() {
     holdKept.clear();
     if (activeRecorder == this) {
         activeRecorder = nullptr;
+        BdaResources::DropRetiredTables(context.device);
         pendingWrites.store(nullptr, std::memory_order_release);
         submittedPendingWrites.store(nullptr, std::memory_order_release);
         openPendingWrites.store(nullptr, std::memory_order_release);
@@ -2124,6 +2125,7 @@ bool Recorder::CanReadWithoutFlush(std::uint64_t address, std::size_t bytes) {
 
 void Recorder::Activate() {
     activeRecorder = this;
+    BdaResources::ServeRetiredTables(context.device);
     {
         std::lock_guard tableLock(labelTableMutex);
         labelTableOwner = this;
