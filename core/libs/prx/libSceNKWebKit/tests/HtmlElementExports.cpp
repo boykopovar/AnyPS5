@@ -1,5 +1,8 @@
 #include "prx/libSceNKWebKit/tests/ElementTestSupport.hpp"
 
+#include "prx/libSceNKWebKit/include/WtfExports.hpp"
+
+#include <algorithm>
 #include <iterator>
 
 namespace {
@@ -23,6 +26,20 @@ void TestTitleAndDirection() {
     for (const std::string_view id : {"b", "c", "f", "g"}) Require(!direction(id)->string.impl);
     Require(!_ZNK7WebCore11HTMLElement3dirEv(CreateWith(*document, ElementName::HTML_div, NodeName::dirAttr, WtfAbi::MakeString(u"\u017ftr")).Get())->string.impl);
     Require(!_ZNK7WebCore11HTMLElement3dirEv(CreateWith(*document, ElementName::HTML_div, NodeName::dirAttr, WtfAbi::MakeString(u"\u0012tl")).Get())->string.impl);
+}
+
+void TestDirectionsOfWideAtoms() {
+    const auto atomOf = [](std::u16string_view text) {
+        void* characters;
+        const String wide(WtfAbi::CreateUninitialized(static_cast<unsigned>(text.size()), false, characters));
+        std::ranges::copy(text, static_cast<char16_t*>(characters));
+        return _ZN3WTF14AtomStringImpl11addSlowCaseERNS_10StringImplE(wide.impl);
+    };
+    const String atoms[] = {atomOf(u"ltr"), atomOf(u"rtl"), atomOf(u"auto")};
+    for (const String& atom : atoms) Require(!WtfAbi::ViewOf(atom.impl).is8Bit);
+    const auto document = Parse(u"<div id=a dir=ltr></div><div id=b dir=RTL></div><div id=c dir=auto></div><div id=d dir=lt></div>");
+    const auto direction = [&](std::string_view id) { return _ZNK7WebCore11HTMLElement3dirEv(ById(*document, id))->string.impl; };
+    Require(direction("a") == atoms[0].impl && direction("b") == atoms[1].impl && direction("c") == atoms[2].impl && !direction("d"));
 }
 
 void TestInheritedStates() {
@@ -131,6 +148,7 @@ void TestStops() {
 }
 
 void Tests() {
+    TestDirectionsOfWideAtoms();
     TestTitleAndDirection();
     TestInheritedStates();
     TestContentEditable();

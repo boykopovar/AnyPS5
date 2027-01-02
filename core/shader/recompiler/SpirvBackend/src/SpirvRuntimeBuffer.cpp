@@ -931,7 +931,7 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
             }
         }
         addresses[component] = addressWithContext(context, instruction, resource, prepared, GetFormatComponentByteOffset(info, component), info.packedBitfield ? 4u : info.componentBits[component] / 8u, true);
-        inBounds = both(state, inBounds, Binary(state, spv::OpLogicalOr, TypeBool(state), Unary(state, spv::OpLogicalNot, TypeBool(state), required[component]), addresses[component].inBounds));
+        inBounds = both(state, inBounds, addresses[component].inBounds);
     }
     if (const auto alignment = std::min(info.byteSize, 4u); alignment > 1u) inBounds = both(state, inBounds, elementAligned(context, instruction, resource, addresses[0].relative, ConstantU32(state, alignment)));
     if (store) {
@@ -1198,7 +1198,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
             const auto u64 = TypeScalarU64(state);
             addresses[component].guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
         }
-        inBounds = Select(state, boolean, required[component], both(state, inBounds, addresses[component].inBounds), inBounds);
+        inBounds = Select(state, boolean, active[component], both(state, inBounds, addresses[component].inBounds), inBounds);
     }
     inBounds = both(state, inBounds, elementAligned(context, instruction, resource, addresses[0].relative, genericAlignment(state, packed, bits)));
     const auto vector = TypeU32Vector(state, 4u);
@@ -1206,7 +1206,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
     const auto bitsVector = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, vector, bitsVector, bits[0], bits[1], bits[2], bits[3]);
     std::array<std::uint32_t, 4> wanted{};
-    for (std::uint32_t component = 0; component < 4u; ++component) wanted[component] = Select(state, u32, Select(state, boolean, required[component], inBounds, ConstantBool(state, false)), constant(1u), constant(0u));
+    for (std::uint32_t component = 0; component < 4u; ++component) wanted[component] = Select(state, u32, required[component], constant(1u), constant(0u));
     const auto wantedVector = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, vector, wantedVector, wanted[0], wanted[1], wanted[2], wanted[3]);
     std::vector<std::pair<SpirvFormatComponentType, std::uint32_t>> conversions;
@@ -1240,7 +1240,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
     state.module.AddFunction(spv::OpVectorExtractDynamic, u32, componentWanted, wantedVector, component);
     auto guest = addresses[0].guest;
     for (std::uint32_t index = 1u; index < 4u; ++index) guest = Select(state, addressType, equal(state, component, constant(index)), addresses[index].guest, guest);
-    const auto value = EmitValueOrZeroIfCondition(state, nonzero(state, componentWanted), [&] {
+    const auto value = EmitValueOrZeroIfCondition(state, both(state, nonzero(state, componentWanted), inBounds), [&] {
         const auto width = Select(state, u32, packed, constant(32u), componentBits);
         const auto dword = equal(state, width, constant(32u));
         const auto raw = memory.gpuDescriptor

@@ -3630,7 +3630,6 @@ struct ItemScene : PolicyScene {
 const std::string kGoneBack = "\nkeep 'H/y' '' 'H/y'\nlist +- now 0/1 forward 'H/x' '' 'H/x'\n. wBack wFwd dFwd dBack";
 const std::string kReturned = "\nkeep 'H/x' '' 'H/x'\nlist +- now 1/0 back 'H/y' '' 'H/y'\n. wBack wFwd dFwd dBack";
 const std::string kAskedForX = "\nv2 'H/x' original 'H/x' same frame";
-constexpr const char* kFetchStop = "NKWebKit page load: the address of a back-forward list item not implemented";
 const std::string kIgnored = "\n. wLoad wAct wProg dProg dAct dLoad";
 
 void TestGoingToItems() {
@@ -3713,21 +3712,6 @@ void TestGoingToItems() {
         const auto keep = events.find("\nkeep 'H/y' 'new' 'H/y'\nlist +- now 0/1 forward 'H/x' '' 'H/x'");
         Require(keep != std::string::npos && events.find("dTitle") < keep);
         Require(events.ends_with("\nlist +- now 1/0 back 'H/y' 'new' 'H/y'\n. wBack wFwd dFwd dBack"));
-    }
-    {
-        ItemScene scene("back and use");
-        WKPageGoBack(scene.page);
-        Require(Stopped([&] { scene.Turn(); }) == kFetchStop);
-
-        const SwappingContext context;
-        const auto view = context.Open();
-        const auto* page = WKViewGetPage(view.Get());
-        for (const char* address : {"https://other.test/x", "https://example.test/y"}) {
-            WKPageLoadAlternateHTMLString(page, Text("").Get(), Address("https://example.test/").Get(), Address(address).Get());
-            RunUntilIdle();
-        }
-        WKPageGoBack(page);
-        Require(Stopped(&RunUntilIdle) == kFetchStop);
     }
     {
         ItemScene scene("alternate page for the item of the question");
@@ -3878,9 +3862,6 @@ void TestGoingToItems() {
         scene.Turn();
         RequireEvents(scene, "\nlist +- now 0/1 forward 'H/x' '' 'H/x'" + kAskedForX);
         Require(PageText(scene.page).starts_with("active 'H/x' prov - comm - pend 'H/x'"));
-        scene.TakeEvents();
-        WKPageGoToBackForwardListItem(scene.page, scene.Item(1));
-        Require(Stopped([&] { scene.Turn(); }) == kFetchStop);
     }
     {
         ItemScene scene("to the current item after the process ended");
@@ -3987,9 +3968,12 @@ void TestGoingToItems() {
     }
     {
         ItemScene scene("about item as the first page of a process", {"about:x", "https://example.test/y"});
+        scene.navigationType = 5;
+        scene.ListenToNavigation();
         WKPageTerminate(scene.page);
         WKPageGoBack(scene.page);
-        Require(Stopped([&] { scene.Turn(); }) == "NKWebKit page load: an item with an about address as the first page of a process not implemented");
+        scene.Turn();
+        Require(ListText(scene.page) == "0/1 forward 'about:x' '' 'about:x'" && PageText(scene.page).starts_with("active 'about:x' prov - comm 'about:x' pend -"));
     }
     {
         ItemScene scene("log of going back");
