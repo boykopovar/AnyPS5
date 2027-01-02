@@ -282,6 +282,12 @@ def load_presentmon_runs(runs, directory, duration):
     return results
 
 
+def dropped_share(metrics):
+    if metrics is None or not metrics["presents"]:
+        return None
+    return metrics["dropped"] / metrics["presents"] * 100
+
+
 def compare_presentmon_pairs(runs):
     pairs = []
     for index in range(0, len(runs), 2):
@@ -291,12 +297,18 @@ def compare_presentmon_pairs(runs):
             name: delta((baseline["metrics"] or {}).get(name), (candidate["metrics"] or {}).get(name))
             for name in METRICS
         }
+        before, after = dropped_share(baseline["metrics"]), dropped_share(candidate["metrics"])
         pairs.append({
             "id": index // 2 + 1,
             "baseline": baseline["id"],
             "candidate": candidate["id"],
             "complete": baseline["metrics"] is not None and candidate["metrics"] is not None,
             "metrics": paired_metrics,
+            "dropped_share_pct": {
+                "baseline": before,
+                "candidate": after,
+                "change_points": after - before if before is not None and after is not None else None,
+            },
         })
     return pairs
 
@@ -311,10 +323,16 @@ def presentmon_aggregate(pairs):
             "min_change_pct": min(values, default=None),
             "max_change_pct": max(values, default=None),
         }
+    shares = [pair["dropped_share_pct"]["change_points"] for pair in pairs
+              if pair["complete"] and pair["dropped_share_pct"]["change_points"] is not None]
     return {
         "complete_pairs": sum(pair["complete"] for pair in pairs),
         "total_pairs": len(pairs),
         "metrics": metrics,
+        "dropped_share_change_points": {
+            "n": len(shares),
+            "mean_points": statistics.mean(shares) if shares else None,
+        },
     }
 
 
@@ -391,5 +409,9 @@ def render_presentmon_comparison(report):
         metrics = aggregate["metrics"][name]
         values = [benchmark_display(metrics[key]) for key in ("mean_change_pct", "min_change_pct", "max_change_pct")]
         lines.append(f"| {label} | {metrics['n']} | {' | '.join(values)} |")
+    shares = aggregate["dropped_share_change_points"]
+    lines.append(f"Dropped share (flagged presents as a percentage of presents): "
+                 f"mean candidate-minus-baseline change {benchmark_display(shares['mean_points'])} points "
+                 f"over {shares['n']} complete pairs; this is not displayed frame loss.")
     lines.extend(["", *(f"- {cell(note)}" for note in [*report["warnings"], *report["notes"]])])
     return "\n".join(lines) + "\n"

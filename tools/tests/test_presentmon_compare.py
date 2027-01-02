@@ -464,5 +464,27 @@ class PresentMonHelperTests(unittest.TestCase):
                 self.stream(rows, header)
 
 
+class DroppedShareTests(unittest.TestCase):
+    @staticmethod
+    def run_result(run_id, arm, presents, dropped):
+        metrics = None if presents is None else {
+            "presents": presents, "dropped": dropped, "intervals": presents - 1, "present_fps": 1.0,
+            "present_ms_p50": 1.0, "present_ms_p99": 1.0,
+        }
+        return {"id": run_id, "arm": arm, "metrics": metrics}
+
+    def test_dropped_share_is_a_percentage_point_difference_over_complete_pairs(self):
+        runs = [self.run_result("A1", "baseline", 100, 0), self.run_result("B1", "candidate", 50, 2),
+                self.run_result("A2", "baseline", 100, 10), self.run_result("B2", "candidate", None, None)]
+        pairs = presentmon_compare.compare_presentmon_pairs(runs)
+        self.assertEqual(pairs[0]["dropped_share_pct"], {"baseline": 0.0, "candidate": 4.0, "change_points": 4.0})
+        self.assertIsNone(pairs[1]["dropped_share_pct"]["change_points"])
+        aggregate = presentmon_compare.presentmon_aggregate(pairs)
+        self.assertEqual(aggregate["dropped_share_change_points"], {"n": 1, "mean_points": 4.0})
+
+    def test_dropped_share_is_null_without_presents(self):
+        self.assertIsNone(presentmon_compare.dropped_share(None))
+
+
 if __name__ == "__main__":
     unittest.main()
