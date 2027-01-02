@@ -210,6 +210,8 @@ test("a failed directory listing names the nested folder in the error and report
   assert.equal(get("error").children[0].textContent, message);
   assert.ok(get("error").children[1].children[1].textContent.includes(message));
   assert.deepEqual(workers[0].messages, []);
+  selectLanguage(get, "en");
+  assert.equal(get("error").children[0].textContent, translate("en", "errorPrefixed", { name: "app/data", message: "Unavailable" }));
 });
 
 async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]) {

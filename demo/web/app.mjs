@@ -488,7 +488,7 @@ async function readEntry(entry, read) {
     return await new Promise(read);
   } catch (error) {
     const name = entry.fullPath.slice(1);
-    throw new Error(translate(locale, "errorPrefixed", { name, message: error.message || error.name }));
+    throw localizedError(() => translate(locale, "errorPrefixed", { name, message: error.message || error.name }));
   }
 }
 
@@ -564,7 +564,7 @@ async function selectInputs(inputs) {
     loadReleaseInfo();
   } catch (error) {
     if (currentWorker && currentWorker !== worker) return;
-    await fail(error.message);
+    await fail(error);
   }
 }
 
