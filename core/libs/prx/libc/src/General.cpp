@@ -399,8 +399,9 @@ struct ModuleLoadScope {
     bool previous = std::exchange(g_moduleLoad, true);
     ~ModuleLoadScope() { g_moduleLoad = previous; }
 };
-std::filesystem::path Contained(const std::filesystem::path& root, std::filesystem::path resolved, const std::vector<std::filesystem::path>& otherRoots, FinalLink final) {
-    if (const auto error = LinkContainment::CheckBelow(root, resolved, otherRoots, final))
+std::filesystem::path Contained(const std::filesystem::path& root, std::filesystem::path resolved, const std::vector<std::filesystem::path>& otherRoots, FinalLink final,
+    const std::optional<std::filesystem::path>& appSandbox = std::nullopt) {
+    if (const auto error = LinkContainment::CheckBelow(root, resolved, otherRoots, final, appSandbox))
         throw std::filesystem::filesystem_error("A link in the guest path leaves the guest folders", resolved, error);
     return resolved;
 }
@@ -408,6 +409,18 @@ std::vector<std::filesystem::path> WalkedRoots(const AliasState& aliases) {
     std::vector<std::filesystem::path> roots;
     if (g_treeWalk) for (const auto& [prefix, host] : aliases.entries) roots.emplace_back(host);
     return roots;
+}
+bool IsAppRootHost(const std::filesystem::path& host, const std::filesystem::path& sandbox) {
+    auto normalized = LinkContainment::StripVerbatimPrefix(host);
+    if (!normalized.is_absolute()) normalized = sandbox / normalized;
+    normalized = std::filesystem::path(normalized.lexically_normal().native());
+    while (!normalized.empty() && normalized.filename().empty() && normalized.has_relative_path()) normalized = normalized.parent_path();
+    if (!SameName(GuestFileName::FromHost(normalized.filename().generic_string()), "app0")) return false;
+    const auto parent = normalized.parent_path();
+    if (LinkContainment::Within(parent, sandbox) && LinkContainment::Within(sandbox, parent)) return true;
+    const auto physicalParent = LinkContainment::PhysicalRoot(parent);
+    const auto physicalSandbox = LinkContainment::PhysicalRoot(sandbox);
+    return LinkContainment::Within(physicalParent, physicalSandbox) && LinkContainment::Within(physicalSandbox, physicalParent);
 }
 std::optional<std::filesystem::path> ResolveAlias(const std::filesystem::path& sandbox, const std::string& guestPath, const AliasState& aliases, ModuleLookup module, FinalLink final) {
     const auto relative = TrimSlashes(guestPath.c_str());
@@ -423,12 +436,13 @@ std::optional<std::filesystem::path> ResolveAlias(const std::filesystem::path& s
         }
         auto otherRoots = WalkedRoots(aliases);
         otherRoots.push_back(sandbox);
+        const auto appSandbox = IsAppRootHost(host, sandbox) ? std::optional<std::filesystem::path>(sandbox) : std::nullopt;
         if (guestPath.back() == '/') {
             auto result = ResolveHostPath(host, SplitNames(std::string_view(relative).substr(prefix.size() + 1))).make_preferred();
             result /= "";
-            return Contained(host, PathOrRelinkedModule(result, module), otherRoots, final);
+            return Contained(host, PathOrRelinkedModule(result, module), otherRoots, final, appSandbox);
         }
-        return Contained(host, ResolveHostPath(host, SplitNames(std::string_view(relative).substr(prefix.size() + 1)), module).make_preferred(), otherRoots, final);
+        return Contained(host, ResolveHostPath(host, SplitNames(std::string_view(relative).substr(prefix.size() + 1)), module).make_preferred(), otherRoots, final, appSandbox);
     }
     return std::nullopt;
 }
@@ -469,7 +483,8 @@ std::optional<std::filesystem::path> ProvidedPath(const WorkingDirectory& state,
     }
     if (provide == nullptr) return std::nullopt;
     const auto raw = ResolveHostPath(state.root, names);
-    const auto supplied = IsAppTree(names) ? raw : Contained(state.root, raw, WalkedRoots(aliases), final);
+    const auto appSandbox = IsAppTree(names) ? std::optional<std::filesystem::path>(state.root) : std::nullopt;
+    const auto supplied = Contained(state.root, raw, WalkedRoots(aliases), final, appSandbox);
     std::error_code error;
     std::filesystem::path target;
     if (final == FinalLink::Keep && LinkContainment::ReadLink(supplied, target) != LinkContainment::LinkKind::None) return supplied;
@@ -494,17 +509,18 @@ std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::s
     if (auto aliased = ResolveAlias(state.root, JoinNames(names), aliases, module, final)) return *aliased;
     if (auto provided = ProvidedPath(state, names, aliases, final)) return *provided;
     const bool runtimeLibrary = g_moduleLoad && names.size() > 1 && names.front() == "libs";
-    if (runtimeLibrary || IsAppTree(names)) {
+    if (runtimeLibrary) {
         if (!FitsHostPath(Child(state.root, JoinNames(names)))) return ResolveHostPath({}, names, module);
         return ResolveHostPath(state.root, names, module).make_preferred();
     }
-    if (!FitsHostPath(Child(state.root, JoinNames(names)))) return Contained({}, ResolveHostPath({}, names, module), WalkedRoots(aliases), final);
-    return Contained(state.root, ResolveHostPath(state.root, names, module).make_preferred(), WalkedRoots(aliases), final);
+    const auto appSandbox = IsAppTree(names) ? std::optional<std::filesystem::path>(state.root) : std::nullopt;
+    if (!FitsHostPath(Child(state.root, JoinNames(names)))) return Contained({}, ResolveHostPath({}, names, module), WalkedRoots(aliases), final, appSandbox);
+    return Contained(state.root, ResolveHostPath(state.root, names, module).make_preferred(), WalkedRoots(aliases), final, appSandbox);
 }
 std::filesystem::path AnchoredHostPath(const WorkingDirectory& state, const std::vector<std::string>& names, ModuleLookup module = ModuleLookup::None, FinalLink final = FinalLink::Follow) {
     auto resolved = ResolveHostPath(state.root, names, module).make_preferred();
-    if (IsAppTree(names)) return resolved;
-    return Contained(state.root, std::move(resolved), {}, final);
+    const auto appSandbox = IsAppTree(names) ? std::optional<std::filesystem::path>(state.root) : std::nullopt;
+    return Contained(state.root, std::move(resolved), {}, final, appSandbox);
 }
 void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names, const AliasState& aliases, bool archived) {
     const auto host = HostPath(state, names, aliases);
@@ -1417,6 +1433,12 @@ static bool IsAppHostPath(const std::filesystem::path& path) {
     return false;
 }
 
+static bool IsAppDestination(const std::filesystem::path& path, const std::filesystem::path& physicalParent) {
+    if (IsAppHostPath(path) || IsAppHostPath(physicalParent)) return true;
+    const auto physicalApp0 = LinkContainment::PhysicalRoot(Directories().root / "app0");
+    return LinkContainment::Within(physicalParent, physicalApp0);
+}
+
 static bool HasParentAfterName(const std::filesystem::path& target) {
     auto normalized = target;
     normalized.make_preferred();
@@ -1460,28 +1482,32 @@ extern "C" void InvalidateLinkCache_nid_no_patch() noexcept {
 
 extern "C" int LinkTargetError_nid_no_patch(const std::filesystem::path& link, const std::filesystem::path& target) {
     const RestoreErrno restore;
-    if (IsAppHostPath(link) && HasParentAfterName(target)) return 13;
     const auto parentPath = link.parent_path();
+    const auto parent = LinkContainment::PhysicalRoot(parentPath);
+    if (IsAppDestination(link, parent) && HasParentAfterName(target)) return 13;
     const auto roots = MutationRoots(parentPath);
     if (roots.empty()) return 0;
-    const auto parent = LinkContainment::PhysicalRoot(parentPath);
     const auto error = LinkContainment::CheckTarget(parent, target, roots);
     return error ? FilesystemError(error) : 0;
 }
 
 extern "C" int ReadLinkTargetError_nid_no_patch(const std::filesystem::path& link, const std::filesystem::path& target) {
     const RestoreErrno restore;
-    if (IsAppHostPath(link)) return 0;
+    const auto& sandbox = Directories().root;
+    if (IsAppRootHost(link, sandbox)) return 0;
+    const auto physicalParent = LinkContainment::PhysicalRoot(link.parent_path());
+    if (IsAppHostPath(physicalParent)) return 0;
+    if (IsAppHostPath(link) && !LinkContainment::Within(physicalParent, LinkContainment::PhysicalRoot(sandbox))) return 0;
     return LinkTargetError_nid_no_patch(link, target);
 }
 
 extern "C" int MovedLinksError_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination) {
     const RestoreErrno restore;
-    const bool intoApp0 = IsAppHostPath(destination);
     const auto parentPath = destination.parent_path();
     const auto roots = MutationRoots(parentPath);
     if (roots.empty()) return 0;
     const auto parent = LinkContainment::PhysicalRoot(parentPath);
+    const bool intoApp0 = IsAppDestination(destination, parent);
     std::filesystem::path target;
     const auto kind = LinkContainment::ReadLink(source, target);
     if (kind != LinkContainment::LinkKind::None && kind != LinkContainment::LinkKind::Link) return 13;

@@ -26,7 +26,8 @@ void InvalidateDirectoryCache() noexcept;
 bool Within(const std::filesystem::path& physical, const std::filesystem::path& root);
 
 std::error_code CheckBelow(const std::filesystem::path& root, const std::filesystem::path& resolved,
-    std::span<const std::filesystem::path> otherRoots, FinalLink final);
+    std::span<const std::filesystem::path> otherRoots, FinalLink final,
+    const std::optional<std::filesystem::path>& appSandbox = std::nullopt);
 
 std::error_code CheckTarget(const std::filesystem::path& physicalParent, const std::filesystem::path& target,
     std::span<const std::filesystem::path> physicalRoots, const std::optional<Moved>& moved = std::nullopt);

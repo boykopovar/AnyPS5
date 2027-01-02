@@ -250,6 +250,27 @@ LinkKind InspectEntry(const Path& path, Path& target, bool& plainDirectory) {
 #endif
 }
 
+bool IsAppName(const Path& part) {
+    const auto text = part.generic_string();
+    return text.size() == 4 &&
+        (text[0] == 'a' || text[0] == 'A') &&
+        (text[1] == 'p' || text[1] == 'P') &&
+        (text[2] == 'p' || text[2] == 'P') &&
+        text[3] == '0';
+}
+
+bool InAppDir(const Path& physical, const Path& sandbox) {
+    if (!Within(physical, sandbox)) return false;
+    auto part = physical.begin();
+    for (const auto& expected : sandbox) {
+        if (expected.empty()) continue;
+        if (part == physical.end()) return false;
+        ++part;
+    }
+    while (part != physical.end() && (part->empty() || *part == ".")) ++part;
+    return part != physical.end() && IsAppName(*part);
+}
+
 bool IsAppMount(LinkKind kind, const Path& path, const Path& root) {
     return kind == LinkKind::VolumeMount && Within(path, root / "app0") && Within(root / "app0", path);
 }
@@ -284,8 +305,9 @@ std::optional<Path> CommonAncestor(std::span<const Path> roots) {
 
 class Walk {
 public:
-    Walk(Path start, std::span<const Path> allowed, const std::optional<Moved>& relocation)
-        : current(std::move(start)), roots(allowed), moved(relocation), common(CommonAncestor(allowed)) {}
+    Walk(Path start, std::span<const Path> allowed, const std::optional<Moved>& relocation, std::optional<Path> appSandbox = std::nullopt)
+        : current(std::move(start)), roots(allowed), moved(relocation), common(CommonAncestor(allowed)),
+          appRoot(std::move(appSandbox)), inUserLinkTree(appRoot && !Within(current, *appRoot)) {}
 
     void Append(const std::vector<Path>& parts) {
         pending.insert(pending.end(), parts.begin(), parts.end());
@@ -305,22 +327,28 @@ public:
             pending.pop_front();
             if (part == "..") {
                 if (current.has_relative_path()) current = current.parent_path();
-                if (!Inside() && (!common || !Within(current, *common) || !AncestorOfRoot())) return Outside();
+                if (!inUserLinkTree && !Inside() && (!common || !Within(current, *common) || !AncestorOfRoot())) return Outside();
                 continue;
             }
             const Path parent = current;
             current /= LongName(parent, part);
-            if (!Inside() && !AncestorOfRoot()) return Outside();
+            if (!inUserLinkTree && !Inside() && !AncestorOfRoot()) return Outside();
             if (pending.empty() && final == FinalLink::Keep) break;
             Path target;
             const auto kind = ReadLink(Existing(), target);
-            if (kind == LinkKind::None || std::any_of(roots.begin(), roots.end(), [&](const Path& root) { return IsAppMount(kind, current, root); })) continue;
-            if (kind != LinkKind::Link || !Inside()) return Outside();
+            if (kind == LinkKind::None) continue;
+            const bool allowLink = appRoot && (InAppDir(current, *appRoot) || (inUserLinkTree && !Within(current, *appRoot)));
+            if (kind == LinkKind::VolumeMount && (allowLink || std::any_of(roots.begin(), roots.end(), [&](const Path& root) { return IsAppMount(kind, current, root); }))) {
+                if (allowLink) inUserLinkTree = true;
+                continue;
+            }
+            if (kind != LinkKind::Link || (!allowLink && !Inside())) return Outside();
             if (++links >= MaxHostLinks) return pending.empty() ? std::error_code{} : std::make_error_code(std::errc::too_many_symbolic_link_levels);
+            inUserLinkTree = allowLink;
             current = parent;
             Enter(target);
         }
-        return Inside() ? std::error_code{} : Outside();
+        return (Inside() || inUserLinkTree) ? std::error_code{} : Outside();
     }
 
 private:
@@ -346,6 +374,8 @@ private:
     std::span<const Path> roots;
     const std::optional<Moved>& moved;
     std::optional<Path> common;
+    std::optional<Path> appRoot;
+    bool inUserLinkTree = false;
     std::deque<Path> pending;
 };
 
@@ -420,7 +450,8 @@ bool Within(const Path& physical, const Path& root) {
     return true;
 }
 
-std::error_code CheckBelow(const Path& rootPath, const Path& resolvedPath, std::span<const Path> otherRoots, FinalLink final) {
+std::error_code CheckBelow(const Path& rootPath, const Path& resolvedPath, std::span<const Path> otherRoots, FinalLink final,
+    const std::optional<Path>& appSandbox) {
     const auto root = PreferredPath(rootPath);
     const auto resolved = PreferredPath(resolvedPath);
     if (!Within(resolved, root)) return std::make_error_code(std::errc::permission_denied);
@@ -445,8 +476,9 @@ std::error_code CheckBelow(const Path& rootPath, const Path& resolvedPath, std::
     if (part == parts.end()) return {};
     std::vector<Path> roots{PhysicalRoot(root)};
     for (const auto& other : otherRoots) roots.push_back(PhysicalRoot(other));
+    const std::optional<Path> physicalAppSandbox = appSandbox ? std::optional<Path>(PhysicalRoot(*appSandbox)) : std::nullopt;
     const std::optional<Moved> unmoved;
-    Walk walk(PhysicalRoot(current), roots, unmoved);
+    Walk walk(PhysicalRoot(current), roots, unmoved, physicalAppSandbox);
     walk.Append({part, parts.end()});
     return walk.Run(final);
 }
