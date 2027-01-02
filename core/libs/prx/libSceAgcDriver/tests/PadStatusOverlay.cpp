@@ -151,6 +151,19 @@ void replacementTests() {
     require(display.Observe(at(20000), snapshot({pad(PadKind::Other, PadPower::Full, "ONE")})) && display.Visible(at(20001)), "a controller of another kind is not an event");
     require(display.Observe(at(30000), snapshot({pad(PadKind::Other, PadPower::Full, "TWO")})) && display.Visible(at(30001)), "a controller of the same kind and another name is not an event");
     require(!display.Observe(at(40000), snapshot({pad(PadKind::Other, PadPower::Full, "TWO")})) && !display.Visible(at(40000)), "the same controller is an event");
+
+    PadStatusDisplay events(PadStatusMode::Events);
+    auto current = snapshot({pad(PadKind::Xbox, PadPower::Full, "Same pad")});
+    current.slots[0].instanceId = 0;
+    const AgcDriver::PadStatusProvider provider{[&] { return current; }};
+    const auto poll = [&](int ms) {
+        require(events.Poll(at(ms), provider), "events mode skipped a poll");
+        return events.Visible(at(ms));
+    };
+    require(poll(0) && !poll(4000), "the first connection did not show for four seconds");
+    current.slots[0].instanceId = 1;
+    require(poll(5000), "a replacement with the same type, name and power did not show the panel");
+    require(poll(8999) && !poll(9000), "polling an unchanged replacement restarted the timer");
     std::printf("pad status: swapping the controller in a slot is an event\n");
 }
 

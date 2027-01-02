@@ -20,6 +20,7 @@ struct PadSlotStatus {
     PadKind kind = PadKind::Unknown;
     std::string name;
     PadPower power = PadPower::Unknown;
+    std::int32_t instanceId = -1;
 
     bool operator==(const PadSlotStatus&) const = default;
 };

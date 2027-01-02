@@ -374,6 +374,7 @@ AgcDriver::PadStatusSnapshot PadInput::statusSnapshot() const {
         if (controller == nullptr) continue;
         auto& status = snapshot.slots[static_cast<std::size_t>(slot)];
         status.connected = true;
+        status.instanceId = slots[slot].instanceId;
         status.kind = slots[slot].kind;
         status.name = slots[slot].name;
         status.power = PadPowerFromSdl(SDL_JoystickCurrentPowerLevel(SDL_GameControllerGetJoystick(controller)));
