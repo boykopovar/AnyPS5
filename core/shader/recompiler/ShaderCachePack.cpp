@@ -89,7 +89,7 @@ void CachePack::Validate(std::size_t indexBudget) {
     if (HashBytes(std::as_bytes(std::span(checked))) != header.indexHash) { error = "index checksum mismatch"; return; }
     std::array<std::uint64_t, 2> previous{};
     for (const auto& record : checked) {
-        if (record.hash < previous || record.offset < sizeof(header) + indexBytes || record.offset > file.size() || record.size > file.size() - record.offset || record.size < 48) { error = "invalid index record"; return; }
+        if (record.hash < previous || record.offset < sizeof(header) + indexBytes || record.offset > file.size() || record.size > file.size() - record.offset || record.size < EntryHeaderBytes) { error = "invalid index record"; return; }
         previous = record.hash;
     }
     records = std::move(checked);

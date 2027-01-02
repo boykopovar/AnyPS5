@@ -245,7 +245,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     };
     static const auto maxBytes = PipelineInputsMaxBytes();
     const auto path = PipelineInputsPath();
-    const auto sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    const auto sourceVersion = ShaderRecompiler::ShaderDiskCache::BuildVersion();
     const CacheFileLock storeLock(PipelineInputsLockPath(path));
     if (!storeLock.Held()) throw std::runtime_error("could not lock the pipeline input store");
     const auto disk = inputStoreStamp(path);
@@ -414,8 +414,8 @@ PipelineInputRequest materializedInput(const ShaderRecompiler::RecompileRequest&
     }
     input.request = ShaderRecompiler::RequestSerializer{}.Serialize(request);
     input.output = identity;
-    input.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion;
-    input.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    input.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::FinalStepVersion ^ ShaderRecompiler::ShaderDiskCache::Generated::FrontVersion;
+    input.sourceVersion = ShaderRecompiler::ShaderDiskCache::BuildVersion();
     input.id = PipelineRequestInputId(input);
     return input;
 }

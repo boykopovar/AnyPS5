@@ -125,7 +125,7 @@ int run(int argc, TChar** argv) {
         input.seekg(0);
         input.read(reinterpret_cast<char*>(&header), sizeof(header));
         if (!input || header.magic != 0x4c4a5041u || header.abi != ShaderRecompiler::RuntimeAbi::Version) throw std::runtime_error("journal header/runtime ABI mismatch");
-        if (header.source != ShaderRecompiler::ShaderDiskCache::SourceVersion()) throw std::runtime_error("journal source version mismatch");
+        if (header.source != ShaderRecompiler::ShaderDiskCache::BuildVersion()) throw std::runtime_error("journal source version mismatch");
         if (!std::filesystem::create_directories(root)) throw std::runtime_error("private cache root already exists");
         discardUnstagedCache = true;
 #ifdef _WIN32

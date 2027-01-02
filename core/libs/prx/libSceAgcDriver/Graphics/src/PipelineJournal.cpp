@@ -705,7 +705,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     if (file.gcount() != sizeof(header)) return false;
     if (header.magic != FileMagic || header.format != PipelineJournalFileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
-        header.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion() || header.device != device) return false;
+        header.sourceVersion != ShaderRecompiler::ShaderDiskCache::BuildVersion() || header.device != device) return false;
     scan.headerValid = true;
     auto cursor = padded(sizeof(FileHeader));
     while (cursor + sizeof(RecordHeader) <= fileSize) {
@@ -1030,7 +1030,7 @@ private:
         if (size >= sizeof(FileHeader)) {
             FileHeader fileHeader;
             if (!file.ReadValue(0, fileHeader)) return false;
-            header = fileHeader.magic == FileMagic && fileHeader.format == PipelineJournalFileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
+            header = fileHeader.magic == FileMagic && fileHeader.format == PipelineJournalFileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == ShaderRecompiler::ShaderDiskCache::BuildVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
             loaded.generation = fileHeader.generation;
         }
         if (header) {
@@ -1371,6 +1371,12 @@ private:
             counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
+        FileHeader onDisk{};
+        const auto ownHeader = [&] {
+            const JournalFile current(path);
+            return current.Open() && current.ReadValue(0, onDisk) && onDisk.magic == FileMagic && onDisk.format == PipelineJournalFileFormat && onDisk.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && onDisk.sourceVersion == ShaderRecompiler::ShaderDiskCache::BuildVersion() && onDisk.device == device.load(std::memory_order_relaxed);
+        };
+        const bool headerOk = ownHeader();
         bool fresh;
         bool stale = false;
         std::uint32_t indexedGeneration;
@@ -1383,8 +1389,7 @@ private:
         }
         if (!fresh) {
             const auto size = std::filesystem::file_size(path, error);
-            FileHeader header{};
-            stale = error || !JournalFile(path).ReadValue(0, header) || header.generation != indexedGeneration;
+            stale = error || size < indexedBytes || !headerOk || onDisk.generation != indexedGeneration;
             if (!stale && size > indexedBytes) {
                 const auto tail = validTail(path, indexedBytes, size);
                 if (tail < size) std::filesystem::resize_file(path, tail, error);
@@ -1434,17 +1439,10 @@ private:
         };
         for (const auto& payload : missingPayloads) appendRecord(ModuleRecord, payload);
         appendRecord(pending.kind, pending.payload);
-        if (!fresh) {
-            const auto size = std::filesystem::file_size(path, error);
-            if (!error && size < indexedBytes) {
-                if (!indexLocked()) throw std::runtime_error("the journal could not be read");
-                return false;
-            }
-        }
         std::vector<std::byte> prefix;
         const auto freshGeneration = fresh ? static_cast<std::uint32_t>(std::random_device{}()) : 0u;
         if (fresh) {
-            const FileHeader header{FileMagic, PipelineJournalFileFormat, ShaderRecompiler::RuntimeAbi::Version, freshGeneration, ShaderRecompiler::ShaderDiskCache::SourceVersion(), device.load(std::memory_order_relaxed)};
+            const FileHeader header{FileMagic, PipelineJournalFileFormat, ShaderRecompiler::RuntimeAbi::Version, freshGeneration, ShaderRecompiler::ShaderDiskCache::BuildVersion(), device.load(std::memory_order_relaxed)};
             Writer writer(prefix);
             writer.Raw(header);
             prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
@@ -2021,7 +2019,7 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
-    Require(header.format == PipelineJournalFileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()), "the pipeline journal was written by another build");
+    Require(header.format == PipelineJournalFileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == ShaderRecompiler::ShaderDiskCache::BuildVersion()), "the pipeline journal was written by another build");
     std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
     auto cursor = padded(sizeof(FileHeader));
