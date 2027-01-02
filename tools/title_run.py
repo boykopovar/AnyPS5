@@ -689,25 +689,37 @@ def distinct(entries, keys):
 
 
 def tally(entries, keys, count):
-    totals = {}
+    totals, invalid = {}, {}
     for entry in entries:
         key = json.dumps([entry.get(name) for name in keys])
         value = entry.get(count)
-        totals[key] = totals.get(key, 0) + (value if isinstance(value, int) and not isinstance(value, bool) else 0)
-    return totals
+        if type(value) is not int or value < 0:
+            row = {name: entry.get(name) for name in keys}
+            row[count] = value
+            invalid.setdefault(key, []).append(row)
+            continue
+        totals[key] = totals.get(key, 0) + value
+    return totals, invalid
 
 
 def diff_entries(before, now, keys, count):
     if before is None or now is None:
         return None
-    left, right = tally(before, keys, count), tally(now, keys, count)
+    left, invalid_before = tally(before, keys, count)
+    right, invalid_now = tally(now, keys, count)
+    invalid_keys = invalid_before.keys() | invalid_now.keys()
+    for key in invalid_keys:
+        left.pop(key, None)
+        right.pop(key, None)
 
     def fields(key, **values):
         return {**dict(zip(keys, json.loads(key))), **values}
 
     return {"onlyBefore": [fields(key, **{count: left[key]}) for key in sorted(left) if key not in right],
             "onlyNow": [fields(key, **{count: right[key]}) for key in sorted(right) if key not in left],
-            "both": [fields(key, before=left[key], now=right[key]) for key in sorted(left) if key in right]}
+            "both": [fields(key, before=left[key], now=right[key]) for key in sorted(left) if key in right],
+            "invalidBefore": [row for key in sorted(invalid_before) for row in invalid_before[key]],
+            "invalidNow": [row for key in sorted(invalid_now) for row in invalid_now[key]]}
 
 
 def missing_functions(run):
@@ -827,6 +839,14 @@ def render_compare(compared):
                 both = ", ".join(f"{names([entry])}: {entry['before']} -> {entry['now']}" for entry in diff["both"]) or "none"
                 details.append(f"{title['name']} ({title_id}), {label.lower()} {unit}: "
                                f"only before: {before}; only now: {now}; in both: {both}")
+            if diff:
+                unit = "calls" if key == "missingFunctions" else "occurrences"
+                for side, invalid_key in (("baseline", "invalidBefore"), ("candidate", "invalidNow")):
+                    invalid_rows = diff[invalid_key]
+                    if invalid_rows:
+                        rows = ", ".join(f"{names([entry])} ({unit}={json.dumps(entry.get('calls' if key == 'missingFunctions' else 'count'), ensure_ascii=False, sort_keys=True)})"
+                                          for entry in invalid_rows)
+                        details.append(f"{title['name']} ({title_id}), {label.lower()} {unit}: invalid count on {side} for {rows}; excluded from numeric diff.")
         for label, values in measures:
             format_value = display_incomplete if label == "Native report incomplete" else display
             row = [title["name"], title_id, label, format_value(values["before"]), format_value(values["now"])]
@@ -1951,6 +1971,7 @@ def write_summary(output, summary):
 
 def saved_smoke_group(runs):
     samples = []
+    rendered = sum(run["outcome"] == "rendering" for run in runs)
     for run in runs:
         fps = run.get("fps")
         if run["outcome"] == "rendering" and type(fps) in (int, float) and 0 <= fps <= sys.float_info.max:
@@ -1961,7 +1982,9 @@ def saved_smoke_group(runs):
     if samples:
         lower, upper = samples[(count - 1) // 2], samples[count // 2]
         fps.update(min=samples[0], median=lower + (upper - lower) / 2, max=samples[-1])
-    return {"outcomes": [run["outcome"] for run in runs], "fps": fps}
+    return {"outcomes": [run["outcome"] for run in runs],
+            "rendering": {"count": rendered, "total": len(runs), "percent": rendered * 100 / len(runs)},
+            "fps": fps}
 
 
 def saved_smoke_title(title):
@@ -1978,21 +2001,24 @@ def saved_smoke_title(title):
 
 def render_saved_smoke_comparison(titles):
     lines = ["FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
-             "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range |",
-             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |"]
+             "Rendering rate counts runs that reached rendering, with the denominator shown.", "",
+             "| Title | ID | Side | Version | Cache | Outcomes | Rendering | FPS samples | Median FPS | FPS range |",
+             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |"]
     for title_id, title in titles.items():
         for side in ("baseline", "candidate"):
             heading = [title["name"], title_id, side.capitalize()]
             entry = title[side]
             if entry is None:
-                row = heading + ["-", "-", "not recorded", "-", "-", "-"]
+                row = heading + ["-", "-", "not recorded", "-", "-", "-", "-"]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
                 continue
             for cache, group in entry["groups"].items():
                 outcomes = ", ".join(f"{name} {count}" for name, count in Counter(group["outcomes"]).items())
                 fps = group["fps"]
                 bounds = f"{display(fps['min'])} to {display(fps['max'])}" if fps["count"] else "-"
+                rendering = group["rendering"]
                 row = heading + [entry["version"] or "-", cache, outcomes,
+                                 f"{rendering['count']}/{rendering['total']} ({rendering['percent']:.1f}%)",
                                  f"{fps['count']}/{len(group['outcomes'])}", display(fps["median"]), bounds]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
     return "\n".join(lines)

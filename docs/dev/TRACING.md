@@ -256,6 +256,8 @@ The hit brings `hit_rate` to 0.5 without adding a second execution interval.
 
 Blank-frame detection uses the min-to-max range of each RGB channel across all decoded pixels. A range of exactly 8 is blank; alpha, BMP row orientation and row padding are ignored.
 
+In title comparisons, diagnostic counts must be nonnegative integers. A malformed count is identified by metric and row and excluded from that identity's numeric diff rather than treated as zero.
+
 Keep `--out` outside extracted packages and inputs, including configured `--content` source files, outside `<out>/work/`; the runner checks for overlapping paths and aliases before clearing work. Title selection does not exclude other discovered packages from these checks. Module directories must be relative paths inside the package (`.` is allowed). On Linux, `/proc/self/fdinfo/` must be readable, and work directories cannot cross mount boundaries.
 
 If a title reads its packaged assets through `/hostapp`, set `"hostapp_from_app0": true` in its `--titles` entry. The runner links `hostapp` to the staged `app0` directory. Both paths see the same file overrides and writes. The extracted package stays unchanged. By default the runner leaves `hostapp` absent. On Windows, creating the directory symlink requires Developer Mode or permission to create symbolic links.

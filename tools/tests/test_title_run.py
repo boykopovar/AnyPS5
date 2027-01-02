@@ -3138,7 +3138,8 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(title["averageFps"], {"before": None, "now": 60.0})
         self.assertEqual(title["shaders"]["compiled"], {"before": None, "now": 1})
         self.assertEqual(title["shaders"]["cacheHits"], {"before": None, "now": None})
-        self.assertEqual(title["missingFunctions"], {"onlyBefore": [{"library": None, "name": "a", "calls": 2}], "onlyNow": [], "both": []})
+        self.assertEqual(title["missingFunctions"], {"onlyBefore": [{"library": None, "name": "a", "calls": 2}],
+                                                       "onlyNow": [], "both": [], "invalidBefore": [], "invalidNow": []})
         self.assertIsNone(title["unsupportedInstructions"])
         self.assertEqual(title["missingFunctionsCount"], {"before": 1, "now": 0})
 
@@ -3246,11 +3247,35 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         title = json.loads(result.stdout)["titles"]["PPSA00001"]
         warm = title["baseline"]["groups"]["warm"]
         self.assertEqual(warm["outcomes"], ["rendering", "stalled", "rendering", "rendering"])
+        self.assertEqual(warm["rendering"], {"count": 3, "total": 4, "percent": 75.0})
         self.assertEqual(warm["fps"], {"count": 2, "min": 10.0, "median": 20.0, "max": 30.0})
         self.assertEqual(title["baseline"]["groups"]["cold"]["fps"]["median"], 8.0)
         self.assertEqual(title["candidate"]["groups"]["cold"]["fps"],
                          {"count": 0, "min": None, "median": None, "max": None})
         self.assertEqual(title["candidate"]["groups"]["unknown"]["fps"]["median"], 21.0)
+
+    def test_rendering_rate_distinguishes_retries_with_the_same_worst_outcome(self):
+        baseline = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            *({"cache": "warm", "outcome": "rendering", "fps": 60.0} for _ in range(9)),
+            {"cache": "warm", "outcome": "stalled", "fps": 0.0},
+        ]}}}
+        candidate = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "warm", "outcome": "rendering", "fps": 60.0},
+            *({"cache": "warm", "outcome": "stalled", "fps": 0.0} for _ in range(9)),
+        ]}}}
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
+        self.assertEqual(title["baseline"]["groups"]["warm"]["rendering"],
+                         {"count": 9, "total": 10, "percent": 90.0})
+        self.assertEqual(title["candidate"]["groups"]["warm"]["rendering"],
+                         {"count": 1, "total": 10, "percent": 10.0})
+        self.assertEqual(title["baseline"]["groups"]["warm"]["outcomes"][-1], "stalled")
+        self.assertEqual(title["candidate"]["groups"]["warm"]["outcomes"].count("stalled"), 9)
+        markdown = self.compare(baseline, candidate)
+        self.assertEqual(markdown.returncode, 0, markdown.stderr)
+        self.assertIn("9/10 (90.0%)", markdown.stdout)
+        self.assertIn("1/10 (10.0%)", markdown.stdout)
 
     def test_markdown_displays_titles_missing_from_one_side(self):
         baseline = {"titles": {"PPSA00001": {"name": "Old | Title", "version": "01.000.000", "runs": [
@@ -3264,7 +3289,7 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         self.assertIn("Old \\| Title | PPSA00001 | Baseline | 01.000.000 | cold", result.stdout)
         self.assertIn("Old \\| Title | PPSA00001 | Candidate | - | - | not recorded", result.stdout)
         self.assertIn("Nouveau cinéma | PPSA00002 | Baseline | - | - | not recorded", result.stdout)
-        self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1", result.stdout)
+        self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1 (0.0%) | 0/1", result.stdout)
 
     def test_performance_capture_is_rejected_as_a_smoke_summary(self):
         result = self.compare({"titles": {}}, {"format": "anyps5-performance-capture/1", "titles": {}}, "--json")
@@ -3688,16 +3713,35 @@ class DiffEntriesTests(unittest.TestCase):
         self.assertIsNone(title_run.diff_entries(None, [], ["a"], "n"))
         self.assertIsNone(title_run.diff_entries([], None, ["a"], "n"))
 
-    def test_non_integer_counts_add_nothing(self):
-        diff = title_run.diff_entries([{"a": 1, "n": "x"}], [{"a": 1, "n": 2.5}], ["a"], "n")
-        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+    def test_malformed_counts_are_reported_and_excluded_from_numeric_diffs(self):
+        for value in ("x", True, -1):
+            with self.subTest(value=value):
+                diff = title_run.diff_entries([{"a": "sceExample", "n": value}],
+                                              [{"a": "sceExample", "n": 2}], ["a"], "n")
+                self.assertEqual(diff["onlyBefore"], [])
+                self.assertEqual(diff["onlyNow"], [])
+                self.assertEqual(diff["both"], [])
+                self.assertEqual(diff["invalidBefore"], [{"a": "sceExample", "n": value}])
+                self.assertEqual(diff["invalidNow"], [])
 
-    def test_boolean_counts_add_nothing(self):
-        diff = title_run.diff_entries([{"a": 1, "n": True}], [{"a": 1, "n": False}], ["a"], "n")
-        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+    def test_valid_duplicate_counts_are_still_added(self):
+        diff = title_run.diff_entries([{"a": "sceExample", "n": 2}, {"a": "sceExample", "n": 3}],
+                                      [{"a": "sceExample", "n": 8}], ["a"], "n")
+        self.assertEqual(diff["both"], [{"a": "sceExample", "before": 5, "now": 8}])
+        self.assertEqual(diff["invalidBefore"], [])
+        self.assertEqual(diff["invalidNow"], [])
+
+    def test_invalid_diagnostic_count_names_metric_and_row_in_markdown(self):
+        before = {"report": {"missing": [{"name": "sceExample", "calls": "many"}]}, "fps": 1.0}
+        now = {"report": {"missing": [{"name": "sceExample", "calls": 2}]}, "fps": 1.0}
+        summary = {"titles": {"PPSA00001": {"name": "Game", "runs": [now]}}}
+        previous = {"titles": {"PPSA00001": {"name": "Game", "runs": [before]}}}
+        text = "\n".join(title_run.render_compare(title_run.compare_runs(summary, previous)))
+        self.assertIn(f"missing functions calls: invalid count on baseline for sceExample (calls={json.dumps('many')}); excluded from numeric diff.", text)
 
     def test_empty_inputs_give_empty_lists(self):
-        self.assertEqual(title_run.diff_entries([], [], ["a"], "n"), {"onlyBefore": [], "onlyNow": [], "both": []})
+        self.assertEqual(title_run.diff_entries([], [], ["a"], "n"),
+                         {"onlyBefore": [], "onlyNow": [], "both": [], "invalidBefore": [], "invalidNow": []})
 
 
 class HostIsIntelTests(unittest.TestCase):
