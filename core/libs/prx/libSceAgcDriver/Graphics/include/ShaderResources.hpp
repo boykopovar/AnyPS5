@@ -1093,6 +1093,11 @@ private:
     std::chrono::steady_clock::time_point phaseStart;
 };
 
+template <typename... Arguments>
+std::shared_ptr<ShaderResources> MakeShaderResources(Arguments&&... arguments) {
+    return std::make_unique<ShaderResources>(std::forward<Arguments>(arguments)...);
+}
+
 // Built ShaderResources by the content the build consumed (see ShaderResources::ContentKey), so a
 // dispatch or recorded draw repeating an earlier one binds the earlier descriptor set instead of
 // building one (import lookups, sampler and descriptor objects, guest buffer uploads). Only reusable
