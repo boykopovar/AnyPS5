@@ -55,6 +55,7 @@ void delayAllocationRetry(BindlessPrepared& item, std::uint64_t frame) {
 }
 
 constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "border-table", "other"};
+constexpr std::array<const char*, static_cast<std::size_t>(BindlessStaleReason::Count)> StaleReasonNames{"changed", "untracked", "layout moved", "committed changed", "not current"};
 
 static_assert(TextureService::MaxRejectionDetails + TextureService::MaxRefusalReasons + RefusalKindNames.size() < Abi::FaultFlag, "a fault record must be able to name every retained rejection");
 
@@ -321,6 +322,7 @@ BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
         auto prepared = resolver->Prepare(key);
         prepared.key = key;
         prepared.mappingSerial = serial;
+        collectCommitted(prepared);
         return prepared;
     } catch (const BindlessKeyRefusal& error) {
         BindlessPrepared refused;
@@ -499,7 +501,44 @@ BindlessResolution TextureService::settle(const BindlessPrepared& prepared) {
         settled.value = *prepared.settled;
         return settled;
     }
-    return resolver->Commit(prepared);
+    auto resolution = resolver->Commit(prepared);
+    resolution.committed = prepared.committed;
+    return resolution;
+}
+
+void TextureService::collectCommitted(BindlessPrepared& prepared) {
+    prepared.committed = {};
+    if (!prepared.refusal.empty() || prepared.settled.has_value() || prepared.bytes == 0 || prepared.generation != 0) return;
+    const auto layout = memory->CommittedLayout();
+    if (!layout) return;
+    prepared.committed.layout = *layout;
+    prepared.committed.generation = memory->CollectCommitted(prepared.address, static_cast<std::size_t>(prepared.bytes), prepared.committed.ranges);
+    if (prepared.committed.ranges.empty()) prepared.committed.generation = 0;
+}
+
+bool TextureService::provenByCommitted(const BindlessResolution& resolution) {
+    return resolution.generation == 0 && resolution.committed.generation != 0;
+}
+
+std::optional<BindlessStaleReason> TextureService::memoryChange(std::uint64_t address, std::uint64_t bytes, std::uint64_t generation, const BindlessCommitted& committed, bool collected) {
+    if (bytes == 0) return std::nullopt;
+    const auto size = static_cast<std::size_t>(bytes);
+    if (generation != 0) {
+        if (!collected) return BindlessStaleReason::Untracked;
+        if (memory->Unchanged(address, size, generation)) return std::nullopt;
+        return BindlessStaleReason::Changed;
+    }
+    if (committed.generation == 0 || committed.ranges.empty()) return BindlessStaleReason::Untracked;
+    if (memory->CommittedLayout() != std::optional(committed.layout)) return BindlessStaleReason::LayoutMoved;
+    if (!collected || !memory->UnchangedCommitted(address, size, committed.ranges, committed.generation)) return BindlessStaleReason::CommittedChanged;
+    return std::nullopt;
+}
+
+std::optional<BindlessStaleReason> TextureService::staleReason(const BindlessResolution& resolution, bool collected) {
+    if (const auto reason = memoryChange(resolution.address, resolution.bytes, resolution.generation, resolution.committed, collected)) return reason;
+    if (!resolver->Current(resolution)) return BindlessStaleReason::NotCurrent;
+    if (resolution.bytes != 0 && resolution.generation == 0 && memory->CommittedLayout() != std::optional(resolution.committed.layout)) return BindlessStaleReason::LayoutMoved;
+    return std::nullopt;
 }
 
 std::uint32_t TextureService::refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent) {
@@ -835,6 +874,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (early != nullptr) {
         prepared = *early;
         reused = resolver->RefreshGeneration(prepared);
+        if (reused) collectCommitted(prepared);
     }
     if (!reused) prepared = prepare(key);
     const auto prepareNanoseconds = Elapsed(started);
@@ -876,6 +916,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (refusal.empty() && fresh.view == found->second.resolution.view && fresh.sampler == found->second.resolution.sampler && fresh.owner == found->second.resolution.owner && fresh.value == found->second.resolution.value) {
         auto& kept = found->second.resolution;
         kept.generation = fresh.generation;
+        kept.committed = std::move(fresh.committed);
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
         kept.keyAddress = fresh.keyAddress;
@@ -1426,8 +1467,10 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
         if (resolution.owner == nullptr || resolution.bytes == 0u) continue;
         ++totals.servedChecked;
         const auto range = std::pair{resolution.address, resolution.address + resolution.bytes};
-        const bool collected = !std::ranges::binary_search(uncollected, range);
-        if (!entry.producerPending && collected && memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution)) continue;
+        const bool collected = resolution.generation == 0 || !std::ranges::binary_search(uncollected, range);
+        const auto reason = entry.producerPending ? std::optional{BindlessStaleReason::NotCurrent} : staleReason(resolution, collected);
+        if (!reason) continue;
+        ++totals.servedStaleReasons[static_cast<std::size_t>(*reason)];
         stale.emplace_back(key, entry.producerPending);
     }
     for (const auto& [key, pending] : stale) {
@@ -2041,6 +2084,7 @@ void TextureService::PrepareRevalidation() {
         std::uint64_t address = 0;
         std::uint64_t bytes = 0;
         std::uint64_t generation = 0;
+        BindlessCommitted committed;
     };
     std::vector<Candidate> candidates;
     const auto mapping = memory->MappingSerial();
@@ -2050,10 +2094,10 @@ void TextureService::PrepareRevalidation() {
         candidates.reserve(entries.size());
         for (const auto& [key, entry] : entries) {
             if (entry.resolution.owner == nullptr || entry.resolution.bytes == 0) continue;
-            candidates.push_back({key, entry.resolution.address, entry.resolution.bytes, entry.resolution.generation});
+            candidates.push_back({key, entry.resolution.address, entry.resolution.bytes, entry.resolution.generation, entry.resolution.committed});
         }
     }
-    std::erase_if(candidates, [&](const Candidate& candidate) { return memory->Unchanged(candidate.address, static_cast<std::size_t>(candidate.bytes), candidate.generation); });
+    std::erase_if(candidates, [&](const Candidate& candidate) { return !memoryChange(candidate.address, candidate.bytes, candidate.generation, candidate.committed, true); });
     std::vector<BindlessPrepared> prepared;
     prepared.reserve(candidates.size());
     for (const auto& candidate : candidates) {
@@ -2082,7 +2126,9 @@ void TextureService::Revalidate(Recorder& recorder) {
     checkMapping(recorder);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto& [key, entry] : entries) {
-        if (entry.resolution.bytes != 0 && (entry.resolution.owner != nullptr || entry.retryProducer)) ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
+        if (entry.resolution.bytes == 0 || (entry.resolution.owner == nullptr && !entry.retryProducer)) continue;
+        if (provenByCommitted(entry.resolution)) ranges.insert(ranges.end(), entry.resolution.committed.ranges.begin(), entry.resolution.committed.ranges.end());
+        else ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
     }
     std::sort(ranges.begin(), ranges.end());
     ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
@@ -2120,11 +2166,13 @@ void TextureService::Revalidate(Recorder& recorder) {
             continue;
         }
         ++totals.revalidated;
-        const auto begin = entry.resolution.address;
-        const auto bytes = entry.resolution.bytes;
-        const bool covered = !std::binary_search(uncollected.begin(), uncollected.end(), std::pair{begin, begin + bytes});
-        const bool unchanged = bytes == 0u || (covered && memory->Unchanged(begin, static_cast<std::size_t>(bytes), entry.resolution.generation));
-        if (!entry.producerPending && unchanged && resolver->Current(entry.resolution)) continue;
+        const auto& resolution = entry.resolution;
+        if (resolution.bytes == 0 || resolution.generation != 0 || resolution.committed.generation != 0) ++totals.provable;
+        const auto missed = [&](const std::pair<std::uint64_t, std::uint64_t>& range) { return std::ranges::binary_search(uncollected, range); };
+        const bool collected = provenByCommitted(resolution) ? std::ranges::none_of(resolution.committed.ranges, missed) : !missed({resolution.address, resolution.address + resolution.bytes});
+        const auto reason = entry.producerPending ? std::optional{BindlessStaleReason::NotCurrent} : staleReason(resolution, collected);
+        if (!reason) continue;
+        ++totals.staleReasons[static_cast<std::size_t>(*reason)];
         stale.emplace_back(key, entry.producerPending);
     }
     totals.revalidateCheckNanoseconds += Elapsed(checkStarted);
@@ -2281,8 +2329,21 @@ std::string TextureService::TakeFrameLine(std::uint64_t oldPathNanoseconds) {
     char text[2048];
     std::snprintf(text, sizeof(text), "[bindless] frame %llu: misses %llu (%llu dropped), created %llu, refused %llu, primed %llu tables (%llu records, %llu new keys, primer %.1f ms), re-decoded %llu pages (%llu records changed), served-checked %llu (%llu stale), queue %llu, revalidated %llu (%llu stale, %llu per-use, %llu dcc, %llu dcc kept), retired %llu (%llu unmapped, %llu evicted, %llu full), serve %.1f ms over %llu calls, present wait %.1f ms, entries %llu, slots %llu+%llu, pinned %.1f MiB of a %llu MiB budget, old-path resolve %.1f ms, refusals (%s), kept refusals %llu, host: tables %llu (%.1f MiB), entries %.1f MiB, rejections %llu (%.1f MiB), miss ring: %llu records, %llu set clears; revalidate %.1f ms under the GPU lock (collect %.1f, check %.1f, prepare %.1f, commit %.1f), publish %.1f ms, early prepare %.1f ms off the lock (%llu prepared, %llu used, %llu dropped), kept recent %llu (APS5_BINDLESS_KEEP_RECENT %s, %llu presents)",
         static_cast<unsigned long long>(frame), delta(now.misses, reported.misses), static_cast<unsigned long long>(dropped), delta(now.created, reported.created), delta(now.refused, reported.refused), delta(now.primed, reported.primed), delta(now.primedRecords, reported.primedRecords), delta(now.primedKeys, reported.primedKeys), Milliseconds(now.primerNanoseconds - reported.primerNanoseconds), delta(now.pagesChanged, reported.pagesChanged), delta(now.recordsChanged, reported.recordsChanged), delta(now.servedChecked, reported.servedChecked), delta(now.servedStale, reported.servedStale), static_cast<unsigned long long>(now.queued), delta(now.revalidated, reported.revalidated), delta(now.stale, reported.stale), delta(now.refreshed, reported.refreshed), delta(now.dccRefreshed, reported.dccRefreshed), delta(now.dccKept, reported.dccKept), delta(now.retired, reported.retired), delta(now.unmapped, reported.unmapped), delta(now.evicted, reported.evicted), delta(now.fullEvictions, reported.fullEvictions), Milliseconds(now.serveNanoseconds - reported.serveNanoseconds), delta(now.serves, reported.serves), Milliseconds(now.presentWaitNanoseconds - reported.presentWaitNanoseconds), static_cast<unsigned long long>(now.entries), static_cast<unsigned long long>(now.imageSlots), static_cast<unsigned long long>(now.samplerSlots), static_cast<double>(now.pinnedBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.budgetBytes >> 20u), Milliseconds(oldPath), refusals.c_str(), delta(now.keptRefusals, reported.keptRefusals), static_cast<unsigned long long>(now.tables), static_cast<double>(now.tableHostBytes) / static_cast<double>(1u << 20u), static_cast<double>(now.entryHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(now.rejections), static_cast<double>(now.rejectionHostBytes) / static_cast<double>(1u << 20u), static_cast<unsigned long long>(records), static_cast<unsigned long long>(clears), Milliseconds(now.revalidateNanoseconds - reported.revalidateNanoseconds), Milliseconds(now.revalidateCollectNanoseconds - reported.revalidateCollectNanoseconds), Milliseconds(now.revalidateCheckNanoseconds - reported.revalidateCheckNanoseconds), Milliseconds(now.replacePrepareNanoseconds - reported.replacePrepareNanoseconds), Milliseconds(now.replaceCommitNanoseconds - reported.replaceCommitNanoseconds), Milliseconds(now.publishNanoseconds - reported.publishNanoseconds), Milliseconds(now.earlyNanoseconds - reported.earlyNanoseconds), delta(now.earlyPrepared, reported.earlyPrepared), delta(now.earlyUsed, reported.earlyUsed), delta(now.earlyDropped, reported.earlyDropped), delta(now.keptRecent, reported.keptRecent), RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent) ? "set" : "unset", static_cast<unsigned long long>(options.keepPresents));
-    reported = now;
-    return text;
+    const auto previous = std::exchange(reported, now);
+    std::string line = text;
+    const auto addReasons = [&](const char* name, const auto& current, const auto& last) {
+        line += name;
+        for (std::size_t reason = 0; reason < StaleReasonNames.size(); ++reason) {
+            line += reason == 0u ? " " : ", ";
+            line += StaleReasonNames[reason];
+            line += ' ';
+            line += std::to_string(current[reason] - last[reason]);
+        }
+    };
+    addReasons("; stale by reason:", now.staleReasons, previous.staleReasons);
+    addReasons("; served stale by reason:", now.servedStaleReasons, previous.servedStaleReasons);
+    line += "; provable coverage " + std::to_string(now.provable - previous.provable) + " of " + std::to_string(now.revalidated - previous.revalidated) + " revalidated";
+    return line;
 }
 
 }

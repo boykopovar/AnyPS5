@@ -12,6 +12,14 @@ endif()
 if(BUILD_TESTING)
     set_target_properties(agc_driver_texture_service_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_driver_texture_service COMMAND agc_driver_texture_service_tests)
+    add_test(NAME agc_driver_texture_service_committed COMMAND agc_driver_texture_service_tests --committed)
+    set_tests_properties(agc_driver_texture_service_committed PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1"
+        ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:"
+        SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_property(TEST agc_driver_texture_service_committed APPEND PROPERTY ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_texture_service_driver COMMAND agc_driver_texture_service_tests --driver)
     add_test(NAME agc_driver_texture_service_flag_off COMMAND agc_driver_texture_service_tests --flag-off)
     add_test(NAME agc_driver_texture_service_flag_on COMMAND agc_driver_texture_service_tests --flag-on)
