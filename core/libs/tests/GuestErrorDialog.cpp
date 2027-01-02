@@ -169,7 +169,8 @@ int main() {
     Require(sceErrorDialogGetStatus() == 1);
     Require(sceErrorDialogUpdateStatus() == 1);
 
-    Require(sceErrorDialogClose() == kErrInvalidState);
+    Require(sceErrorDialogClose() == 0);
+    Require(sceErrorDialogGetStatus() == 1);
 
     Require(sceErrorDialogOpen(nullptr) == kErrParam);
     errno = 71;
@@ -181,6 +182,10 @@ int main() {
     Require(sceErrorDialogOpen(&badZero) == kErrParam);
     ErrorDialogParam badLarge{32, 0, 0, 0};
     Require(sceErrorDialogOpen(&badLarge) == kErrParam);
+    Require(sceErrorDialogGetStatus() == 1);
+    Require(sceErrorDialogClose() == 0);
+    Require(sceErrorDialogGetStatus() == 1);
+    Require(sceErrorDialogUpdateStatus() == 1);
 
     errno = 71;
     Require(sceErrorDialogOpen(&param) == 0);

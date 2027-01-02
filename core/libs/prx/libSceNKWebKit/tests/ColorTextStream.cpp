@@ -40,7 +40,6 @@ WebCore::Color Inline(std::uint8_t red, std::uint8_t green, std::uint8_t blue, s
 TextStream NewStream(bool multiLine = false, int indent = 0) {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     TextStream stream{builder};
     stream.formattingFlags = 0;
     stream.multiLineMode = multiLine;

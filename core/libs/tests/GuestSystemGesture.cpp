@@ -33,6 +33,17 @@ static bool Throws(TCall call) {
     return false;
 }
 
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static void TestTouchRecognizerInformation(std::int32_t handle, int invalidArgument, int invalidHandle) {
     constexpr std::int32_t gestureType = 2;
     const SystemGestureRectangle area{10.0f, 20.0f, 300.0f, 400.0f, {}};
@@ -258,7 +269,9 @@ static void TestInputGuestMemory(std::int32_t handle, int invalidArgument, int i
     }
     Require(sceSystemGestureGetPrimitiveTouchEventsCount(handle) == 1);
     errno = EDOM;
-    Require(sceSystemGestureSetTouchAreaInformation(handle, memory + page) == invalidArgument && errno == EDOM);
+    Require(Faults([&] { sceSystemGestureSetTouchAreaInformation(handle, memory + page); }, "sceSystemGestureSetTouchAreaInformation") && errno == EDOM);
+    errno = EDOM;
+    Require(Faults([&] { sceSystemGestureSetTouchAreaInformation(handle, memory + page - 16); }, "sceSystemGestureSetTouchAreaInformation") && errno == EDOM);
     auto* exactArea = memory + page - 32;
     std::memset(exactArea, 0x5a, 32);
     errno = EDOM;
@@ -406,6 +419,115 @@ static void TestPrimitiveTouchEvents(std::int32_t handle, int invalidArgument, i
     Require(sceSystemGestureGetPrimitiveTouchEventsCount(handle) == static_cast<int>(0x80890003));
     Require(sceSystemGestureInitializePrimitiveTouchRecognizer() == 0);
     Require(sceSystemGestureGetPrimitiveTouchEventsCount(handle) == 1);
+}
+
+static void TestPrimitiveTouchEventOutputs(std::int32_t handle, int invalidArgument) {
+    constexpr std::size_t eventSize = sizeof(SystemGesturePrimitiveTouchEvent);
+#ifdef _WIN32
+    SYSTEM_INFO hostInfo{};
+    GetSystemInfo(&hostInfo);
+    const std::size_t page = hostInfo.dwPageSize;
+    auto* rwMemory = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(rwMemory != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(rwMemory + page, page, PAGE_NOACCESS, &previous) != 0);
+    auto* roMemory = static_cast<unsigned char*>(VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(roMemory != nullptr);
+    std::memset(roMemory, 0x5a, page);
+    Require(VirtualProtect(roMemory, page, PAGE_READONLY, &previous) != 0);
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0);
+    const auto page = static_cast<std::size_t>(pageSize);
+    auto* rwMemory = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(rwMemory != MAP_FAILED);
+    Require(mprotect(rwMemory + page, page, PROT_NONE) == 0);
+    auto* roMemory = static_cast<unsigned char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roMemory != MAP_FAILED);
+    std::memset(roMemory, 0x5a, page);
+    Require(mprotect(roMemory, page, PROT_READ) == 0);
+#endif
+    const auto allByte = [](const unsigned char* data, std::size_t size, unsigned char value) {
+        return std::all_of(data, data + size, [value](unsigned char byte) { return byte == value; });
+    };
+
+    Require(sceSystemGestureInitializePrimitiveTouchRecognizer() == 0);
+    Require(sceSystemGestureResetPrimitiveTouchRecognizer(handle) == 0);
+    const PadData pair = TouchReport(12000, {{11, 100, 200}, {12, 300, 400}});
+    Require(UpdateWithReports(handle, &pair, 1) == 0);
+    Require(sceSystemGestureGetPrimitiveTouchEventsCount(handle) == 2);
+
+    std::array<SystemGesturePrimitiveTouchEvent, 2> events{};
+    std::memset(events.data(), 0x5a, sizeof(events));
+    const auto untouchedEvents = events;
+    errno = EDOM;
+    Require(sceSystemGestureGetPrimitiveTouchEvents(handle, events.data(), 2, reinterpret_cast<std::uint32_t*>(roMemory)) == invalidArgument && errno == EDOM);
+    Require(std::memcmp(events.data(), untouchedEvents.data(), sizeof(events)) == 0);
+    Require(allByte(roMemory, sizeof(std::uint32_t), 0x5a));
+
+    auto* straddleCount = reinterpret_cast<std::uint32_t*>(rwMemory + page - 2);
+    std::memset(rwMemory + page - 2, 0x5a, 2);
+    std::memset(events.data(), 0x5a, sizeof(events));
+    errno = EDOM;
+    Require(sceSystemGestureGetPrimitiveTouchEvents(handle, events.data(), 2, straddleCount) == invalidArgument && errno == EDOM);
+    Require(std::memcmp(events.data(), untouchedEvents.data(), sizeof(events)) == 0);
+    Require(allByte(rwMemory + page - 2, 2, 0x5a));
+
+    std::uint32_t count = 7;
+    errno = EDOM;
+    Require(sceSystemGestureGetPrimitiveTouchEvents(handle, reinterpret_cast<SystemGesturePrimitiveTouchEvent*>(roMemory), 2, &count) == invalidArgument && errno == EDOM);
+    Require(count == 7);
+    Require(allByte(roMemory, eventSize * 2, 0x5a));
+
+    for (const std::size_t prefix : {std::size_t{16}, eventSize + 16}) {
+        auto* straddleEvents = reinterpret_cast<SystemGesturePrimitiveTouchEvent*>(rwMemory + page - prefix);
+        std::memset(rwMemory + page - prefix, 0x5a, prefix);
+        count = 7;
+        errno = EDOM;
+        Require(sceSystemGestureGetPrimitiveTouchEvents(handle, straddleEvents, 2, &count) == invalidArgument && errno == EDOM);
+        Require(count == 7);
+        Require(allByte(rwMemory + page - prefix, prefix, 0x5a));
+    }
+
+    auto* exactOneEvent = reinterpret_cast<SystemGesturePrimitiveTouchEvent*>(rwMemory + page - eventSize);
+    std::memset(exactOneEvent, 0x5a, eventSize);
+    count = 7;
+    errno = EDOM;
+    Require(sceSystemGestureGetPrimitiveTouchEvents(handle, exactOneEvent, 1, &count) == 0 && errno == EDOM);
+    Require(count == 1 && exactOneEvent[0].primitive_id == 11);
+
+    auto* exactTwoEvents = reinterpret_cast<SystemGesturePrimitiveTouchEvent*>(rwMemory + page - eventSize * 2);
+    std::memset(exactTwoEvents, 0x5a, eventSize * 2);
+    count = 7;
+    errno = EDOM;
+    Require(sceSystemGestureGetPrimitiveTouchEvents(handle, exactTwoEvents, 2, &count) == 0 && errno == EDOM);
+    Require(count == 2 && exactTwoEvents[0].primitive_id == 11 && exactTwoEvents[1].primitive_id == 12);
+
+    auto* exactCount = reinterpret_cast<std::uint32_t*>(rwMemory + page - sizeof(std::uint32_t));
+    *exactCount = 7;
+    std::memset(events.data(), 0x5a, sizeof(events));
+    errno = EDOM;
+    Require(sceSystemGestureGetPrimitiveTouchEvents(handle, events.data(), 2, exactCount) == 0 && errno == EDOM);
+    Require(*exactCount == 2 && events[0].primitive_id == 11 && events[1].primitive_id == 12);
+
+    Require(sceSystemGestureResetPrimitiveTouchRecognizer(handle) == 0);
+    count = 7;
+    errno = EDOM;
+    Require(sceSystemGestureGetPrimitiveTouchEvents(handle, reinterpret_cast<SystemGesturePrimitiveTouchEvent*>(0x10), 2, &count) == 0 && errno == EDOM);
+    Require(count == 0);
+
+    std::memset(events.data(), 0x5a, sizeof(events));
+    errno = EDOM;
+    Require(sceSystemGestureGetPrimitiveTouchEvents(handle, events.data(), 2, reinterpret_cast<std::uint32_t*>(roMemory)) == invalidArgument && errno == EDOM);
+    Require(std::memcmp(events.data(), untouchedEvents.data(), sizeof(events)) == 0);
+
+#ifdef _WIN32
+    Require(VirtualFree(rwMemory, 0, MEM_RELEASE) != 0);
+    Require(VirtualFree(roMemory, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(rwMemory, page * 2) == 0);
+    Require(munmap(roMemory, page) == 0);
+#endif
 }
 
 static void TestCreateTouchRecognizer(std::int32_t handle, int invalidArgument, int invalidHandle) {
@@ -564,6 +686,7 @@ int main() {
     Require(sceSystemGestureSetTouchAreaInformation(replacement, touchArea.data()) == invalidHandle);
     for (std::size_t index = 1; index < otherHandles.size(); ++index) Require(sceSystemGestureClose(otherHandles[index]) == 0);
     TestNotInitialized(handle);
+    TestPrimitiveTouchEventOutputs(handle, invalidArgument);
     Require(sceSystemGestureClose(handle) == 0);
     Require(sceSystemGestureFinalizePrimitiveTouchRecognizer() == 0);
     Require(sceSystemGestureSetTouchAreaInformation(handle, touchArea.data()) == static_cast<int>(0x80890003));

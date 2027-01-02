@@ -282,6 +282,7 @@ int OpenDialog(const Param* param, const ExtendedParam* extended, bool withSubIn
         if (unit == u'\0') break;
         initialText.push_back(unit);
     }
+    if (initialText.size() == localParam.max_text_length && IsHighSurrogate(initialText.back())) initialText.pop_back();
     g_dialog = Dialog{};
     g_dialog.buffer = localParam.input_text_buffer;
     g_dialog.maxLength = localParam.max_text_length;

@@ -1,10 +1,11 @@
 #pragma once
 
-#include "HttpHeaderNames.hpp"
+#include "ProgramHeaderName.hpp"
 #include "WtfStringAbi.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 namespace NKWebKit::HttpAbi {
@@ -12,7 +13,7 @@ namespace NKWebKit::HttpAbi {
 using WtfAbi::String;
 
 struct CommonHeader {
-    HTTPHeaderName key;
+    ProgramHeaderName key;
     String value;
 };
 
@@ -36,7 +37,8 @@ struct HTTPHeaderMap {
     UncommonHeadersVector uncommon;
 };
 
-void UpdateCommonHeader_nid_no_patch(HTTPHeaderMap& map, HTTPHeaderName name, const String& value, bool add);
+std::optional<ProgramHeaderName> FindHeaderName_nid_no_patch(const String& name);
+void UpdateCommonHeader_nid_no_patch(HTTPHeaderMap& map, ProgramHeaderName name, const String& value, bool add);
 
 struct ASCIILiteral {
     const char* characters;

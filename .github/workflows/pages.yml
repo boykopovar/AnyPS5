@@ -49,6 +49,8 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+      - run: git commit-graph write --reachable
+        continue-on-error: true
       - name: Download matching release converter and libraries
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -75,7 +77,18 @@ jobs:
           install -d build-wasm/web/input-mapper
           install -m 0644 -t build-wasm/web/input-mapper \
             tools/input-mapper/{index.html,styles.css,app.js,mapping.js,keys.js,capture.js,validation.js,i18n.js,dropdown.js}
-      - run: python3 tools/progress_history.py build-wasm/web
+      - uses: actions/cache/restore@v6
+        with:
+          path: progress-history-cache.json
+          key: progress-history-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: progress-history-
+      - run: python3 tools/progress_history.py --cache progress-history-cache.json build-wasm/web
+      - if: ${{ hashFiles('progress-history-cache.json') != '' }}
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: progress-history-cache.json
+          key: progress-history-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-pages-artifact@v5
         with:
           path: build-wasm/web

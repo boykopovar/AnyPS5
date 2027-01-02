@@ -165,8 +165,15 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
     if (spirvVersion < 0x00010000u || spirvVersion > maxSpirvVersion || (spirvVersion & 0xffu) != 0) {
         throw std::runtime_error("SPIRV-Tools: unsupported Vulkan/SPIR-V target");
     }
-    if (spirv.size() >= 5 && spirv[1] > spirvVersion) {
-        throw std::runtime_error("SPIRV-Tools: module version exceeds requested SPIR-V target");
+    if (spirv.size() >= 5) {
+        const auto swappedWord = [](std::uint32_t word) {
+            return (word >> 24u) | ((word >> 8u) & 0x0000ff00u) | ((word << 8u) & 0x00ff0000u) | (word << 24u);
+        };
+        const bool swapped = spirv[0] == swappedWord(spv::MagicNumber);
+        const std::uint32_t version = swapped ? swappedWord(spirv[1]) : spirv[1];
+        if (version > spirvVersion) {
+            throw std::runtime_error("SPIRV-Tools: module version exceeds requested SPIR-V target");
+        }
     }
     std::string diagnostics;
     const auto consumer = [&diagnostics](spv_message_level_t level, const char* source, const spv_position_t& position, const char* message) {

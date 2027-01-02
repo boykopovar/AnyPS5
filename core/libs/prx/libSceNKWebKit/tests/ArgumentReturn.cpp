@@ -91,6 +91,7 @@ int main() {
     Require(_ZN7WebCore16TrackPrivateBasenwEm10NotNullTagPv(&first, &second, &third) == &third);
     Require(_ZN7WebCore17PageConsoleClientnwEm10NotNullTagPv(&first, &second, &third) == &third);
     Require(_ZN7WebCore18TextureMapperLayernwEm10NotNullTagPv(&first, &second, &third) == &third);
+    Require(_ZN7WebCore6ISOBoxnwEm10NotNullTagPv(&first, &second, &third) == &third);
     Require(_ZN7WebCore6Path2DnwEm10NotNullTagPv(&first, &second, &third) == &third);
     Require(_ZN9Inspector14InspectorAgentnwEm10NotNullTagPv(&first, &second, &third) == &third);
     Require(_ZN9Inspector18InspectorHeapAgentnwEm10NotNullTagPv(&first, &second, &third) == &third);

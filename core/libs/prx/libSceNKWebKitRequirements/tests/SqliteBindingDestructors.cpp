@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKitRequirements/include/Sqlite.hpp"
 
+#include "tests/AppArchiveFixture.hpp"
 #include <sqlite3.h>
 
 #include <array>
@@ -8,8 +9,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -203,6 +208,59 @@ void Check(std::string_view mode) {
     Require(false, "guest result and destructor trace matches bundled SQLite");
 }
 
+std::vector<char> ReadDatabase(const char* path) {
+    std::ifstream input(path, std::ios::binary);
+    std::vector<char> bytes(std::istreambuf_iterator<char>{input}, {});
+    Require(bytes.size() > 16384, "read source");
+    return bytes;
+}
+
+void Archive() {
+    const auto previous = std::filesystem::current_path();
+    const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-sqlite-archive");
+    sqlite3* db = nullptr;
+    Require(sqlite3_open("source.db", &db) == SQLITE_OK, "create native database");
+    Require(sqlite3_exec(db, "CREATE TABLE t(v); INSERT INTO t VALUES(zeroblob(16384))", nullptr, nullptr, nullptr) == SQLITE_OK,
+        "write multiple pages");
+    Require(sqlite3_close(db) == SQLITE_OK, "close source");
+    const auto bytes = ReadDatabase("source.db");
+    Require(sqlite3_open("source.db", &db) == SQLITE_OK, "reopen source");
+    Require(sqlite3_exec(db, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr) == SQLITE_OK, "select write-ahead logging");
+    Require(sqlite3_close(db) == SQLITE_OK, "close logged source");
+    const auto logged = ReadDatabase("source.db");
+    Require(logged[18] == 2 && logged[19] == 2, "source uses write-ahead logging");
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {{"data.db", bytes}, {"logged.db", logged}, {"shadow.db", bytes},
+        {"pending.db", logged}, {"pending.db-wal", {'w'}}, {"rolled.db", bytes}, {"rolled.db-journal", {'j'}}, {"beside.db", logged}, {"empty.db", logged}, {"empty.db-wal", {}}});
+    { std::ofstream log("app0/beside.db-wal", std::ios::binary); log << "w"; }
+    std::filesystem::rename("source.db", "app0/shadow.db");
+    for (const auto& [path, flags] : {std::pair{"/app0/data.db", SQLITE_OPEN_READONLY},
+             std::pair{"/app0/data.db", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE}, std::pair{"/app0/logged.db", SQLITE_OPEN_READONLY}}) {
+        Require(sqlite3_open_v2_nid_postfix(path, &db, flags, nullptr) == SQLITE_OK, "open archived database");
+        Require(sqlite3_db_readonly(db, "main") == 1, "archive is read-only");
+        sqlite3_stmt* statement = nullptr;
+        Require(sqlite3_prepare_v2(db, "SELECT hex(substr(v,16383,2)) FROM t", -1, &statement, nullptr) == SQLITE_OK, "prepare query");
+        Require(sqlite3_step(statement) == SQLITE_ROW && std::strcmp(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0)), "0000") == 0,
+            "read overflow page");
+        Require(sqlite3_finalize(statement) == SQLITE_OK, "finalize query");
+        Require(sqlite3_exec(db, "DELETE FROM t", nullptr, nullptr, nullptr) == SQLITE_READONLY, "reject archived write");
+        Require(sqlite3_close(db) == SQLITE_OK, "close archive");
+        Require(!std::filesystem::exists("app0/data.db"), "no loose copy");
+        Require(!std::filesystem::exists("app0/logged.db") && !std::filesystem::exists("app0/logged.db-wal"), "no loose log");
+    }
+    for (const char* path : {"/app0/pending.db", "/app0/rolled.db", "/app0/beside.db"}) {
+        Require(sqlite3_open_v2_nid_postfix(path, &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_CANTOPEN, "refuse a database with pending changes beside it");
+        Require(sqlite3_close(db) == SQLITE_OK, "close refused database");
+    }
+    Require(sqlite3_open_v2_nid_postfix("/app0/empty.db", &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK, "open a database with an empty log");
+    Require(sqlite3_close(db) == SQLITE_OK, "close the database with an empty log");
+    Require(sqlite3_open_v2_nid_postfix("/app0/shadow.db", &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "open loose override");
+    Require(sqlite3_exec(db, "DELETE FROM t", nullptr, nullptr, nullptr) == SQLITE_OK, "loose override remains writable");
+    Require(sqlite3_close(db) == SQLITE_OK, "close override");
+    std::filesystem::current_path(previous);
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+}
+
 void Registration() {
     Require(sqlite3_initialize() == SQLITE_OK, "initialize");
     constexpr int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
@@ -240,8 +298,10 @@ void Registration() {
 int main(int argc, char** argv) {
     const std::string_view mode = argc == 2 ? argv[1] : "lifetime";
     Require(mode == "lifetime" || mode == "errors" || mode == "conversion" || mode == "threads" ||
-        mode == "registration", "mode");
-    if (mode == "threads") {
+        mode == "registration" || mode == "archive", "mode");
+    if (mode == "archive") {
+        Archive();
+    } else if (mode == "threads") {
         std::array<std::thread, 8> threads;
         for (auto& thread : threads) thread = std::thread([] { Check("lifetime"); Check("errors"); });
         for (auto& thread : threads) thread.join();

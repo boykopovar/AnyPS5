@@ -28,7 +28,8 @@
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
-#include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFormExport.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <cmath>
@@ -41,6 +42,32 @@ namespace WebCore {
 
 namespace {
 std::optional<int> g_presentingApplicationPID;
+
+template<typename TRect>
+TRect APS5_VABI LargestRectWithAspectRatioInsideRect(float aspectRatio, const TRect& srcRect) {
+    TRect destRect = srcRect;
+    if (aspectRatio > srcRect.size().aspectRatio()) {
+        float dy = destRect.width() / aspectRatio - destRect.height();
+        destRect.inflateY(dy / 2.0f);
+    } else {
+        float dx = destRect.height() * aspectRatio - destRect.width();
+        destRect.inflateX(dx / 2.0f);
+    }
+    return destRect;
+}
+
+template<typename TRect>
+TRect APS5_VABI SmallestRectWithAspectRatioAroundRect(float aspectRatio, const TRect& srcRect) {
+    TRect destRect = srcRect;
+    if (aspectRatio < srcRect.size().aspectRatio()) {
+        float dy = destRect.width() / aspectRatio - destRect.height();
+        destRect.inflateY(dy / 2.0f);
+    } else {
+        float dx = destRect.height() * aspectRatio - destRect.width();
+        destRect.inflateX(dx / 2.0f);
+    }
+    return destRect;
+}
 }  // namespace
 
 extern "C" {
@@ -105,33 +132,24 @@ int APS5_VABI _ZN7WebCore24presentingApplicationPIDEv() {
     return g_presentingApplicationPID ? *g_presentingApplicationPID : getpid_nid_postfix();
 }
 
-WebCore::FloatRect APS5_VABI _ZN7WebCore36largestRectWithAspectRatioInsideRectEfRKNS_9FloatRectE(
-    float aspectRatio, const WebCore::FloatRect& srcRect) {
-    WebCore::FloatRect destRect = srcRect;
-    if (aspectRatio > srcRect.size().aspectRatio()) {
-        float dy = destRect.width() / aspectRatio - destRect.height();
-        destRect.inflateY(dy / 2.0f);
-    } else {
-        float dx = destRect.height() * aspectRatio - destRect.width();
-        destRect.inflateX(dx / 2.0f);
-    }
-    return destRect;
+[[gnu::used]] const void* APS5_VABI LargestRectWithAspectRatioInsideRect_nid_no_patch() {
+    return NKWebKit::ProgramForm(LargestRectWithAspectRatioInsideRect<WebCore::FloatRect>, LargestRectWithAspectRatioInsideRect<WebCore::FloatRect613>);
 }
 
-WebCore::FloatRect APS5_VABI _ZN7WebCore37smallestRectWithAspectRatioAroundRectEfRKNS_9FloatRectE(
-    float aspectRatio, const WebCore::FloatRect& srcRect) {
-    WebCore::FloatRect destRect = srcRect;
-    if (aspectRatio < srcRect.size().aspectRatio()) {
-        float dy = destRect.width() / aspectRatio - destRect.height();
-        destRect.inflateY(dy / 2.0f);
-    } else {
-        float dx = destRect.height() * aspectRatio - destRect.width();
-        destRect.inflateX(dx / 2.0f);
-    }
-    return destRect;
+[[gnu::used]] const void* APS5_VABI SmallestRectWithAspectRatioAroundRect_nid_no_patch() {
+    return NKWebKit::ProgramForm(SmallestRectWithAspectRatioAroundRect<WebCore::FloatRect>, SmallestRectWithAspectRatioAroundRect<WebCore::FloatRect613>);
 }
 
-WebCore::IntRect APS5_VABI _ZN7WebCore14roundedIntRectERKNS_9FloatRectE(const WebCore::FloatRect& rect) {
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZN7WebCore36largestRectWithAspectRatioInsideRectEfRKNS_9FloatRectE")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("LargestRectWithAspectRatioInsideRect_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZN7WebCore36largestRectWithAspectRatioInsideRectEfRKNS_9FloatRectE"));
+
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZN7WebCore37smallestRectWithAspectRatioAroundRectEfRKNS_9FloatRectE")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("SmallestRectWithAspectRatioAroundRect_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZN7WebCore37smallestRectWithAspectRatioAroundRectEfRKNS_9FloatRectE"));
+
+WebCore::IntRect APS5_VABI _ZN7WebCore14roundedIntRectERKNS_9FloatRectE(const WebCore::FloatRect& guestRect) {
+    const auto rect = WebCore::ReadProgramFloats(guestRect);
     return WebCore::IntRect{
         WebCore::IntPoint{
             WebCore::ClampToInteger(std::round(rect.x())),

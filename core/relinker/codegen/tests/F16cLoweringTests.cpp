@@ -212,6 +212,59 @@ std::uint16_t sdmSingleToHalf(const std::uint32_t u, const unsigned rc) {
     return static_cast<std::uint16_t>(hSign | (roundUp(0, false, true) ? 1u : 0u));
 }
 
+std::uint8_t sdmHalfToSingleFlags(const std::uint16_t h) {
+    const std::uint32_t exp = (h >> 10) & 0x1Fu;
+    const std::uint32_t mant = h & 0x3FFu;
+    return (exp == 31u && mant != 0u && (mant & 0x200u) == 0u) ? 0x01u : 0u;
+}
+
+std::uint8_t sdmSingleToHalfFlags(const std::uint32_t u, const unsigned rc, const bool daz) {
+    const std::uint32_t absU = u & 0x7FFFFFFFu;
+    if (absU == 0) return 0;
+    if (absU > 0x7F800000u) return (absU & 0x00400000u) == 0 ? 0x01u : 0u;
+    if (absU == 0x7F800000u) return 0;
+    const std::uint32_t exp = absU >> 23;
+    const std::uint32_t mant = absU & 0x7FFFFFu;
+    std::uint8_t flags = 0;
+    if (exp == 0) {
+        if (daz) return 0;
+        flags |= 0x02u;
+    }
+    if (exp > 142u) return static_cast<std::uint8_t>(flags | 0x28u);
+    const auto roundUp = [&](const std::uint32_t q, const bool r, const bool s) {
+        if (rc == 0) return r && (s || (q & 1u) != 0);
+        if (rc == 1) return (u >> 31) != 0 && (r || s);
+        if (rc == 2) return (u >> 31) == 0 && (r || s);
+        return false;
+    };
+    if (exp >= 113u) {
+        const std::uint32_t q = ((exp - 112u) << 10) | (mant >> 13);
+        const bool r = ((mant >> 12) & 1u) != 0;
+        const bool s = (mant & 0xFFFu) != 0;
+        if (r || s) {
+            flags |= 0x20u;
+            if (q + (roundUp(q, r, s) ? 1u : 0u) >= 0x7C00u) flags |= 0x08u;
+        }
+        return flags;
+    }
+    if (exp >= 102u) {
+        const std::uint32_t sig = 0x00800000u | mant;
+        const unsigned shift = 126u - exp;
+        const bool r = ((sig >> (shift - 1u)) & 1u) != 0;
+        const bool s = (sig & ((1u << (shift - 1u)) - 1u)) != 0;
+        const bool belowRoundBit = ((sig >> (shift - 2u)) & 1u) != 0;
+        if (r || s) {
+            const std::uint32_t q = sig >> shift;
+            flags |= 0x20u;
+            const bool roundedToNormal = q + (roundUp(q, r, s) ? 1u : 0u) >= 0x400u;
+            const bool suppressUnderflow = roundedToNormal && (rc == 0 ? belowRoundBit : (r && s));
+            if (!suppressUnderflow) flags |= 0x10u;
+        }
+        return flags;
+    }
+    return static_cast<std::uint8_t>(flags | 0x30u);
+}
+
 Vector vectorFromFloats(const std::array<std::uint32_t, 8>& lanes) {
     Vector out{};
     std::memcpy(out.data(), lanes.data(), sizeof(out));
@@ -277,14 +330,18 @@ void executionPh2Ps(const bool hostF16c) {
             input[i] = static_cast<std::uint16_t>(base + i);
             expected[i] = sdmHalfToSingle(input[i]);
         }
+        std::uint8_t expectedFlags = 0;
+        for (const auto lane : input) expectedFlags |= sdmHalfToSingleFlags(lane);
         machine.Ymm[12] = vectorFromHalves(input, true);
         const auto start = machine;
         runner256.Run(machine);
         verifyMachine(start, machine, 3, vectorFromFloats(expected), std::nullopt, "VCVTPH2PS exhaustive base=" + std::to_string(base));
+        require((machine.Mxcsr & 0x3Fu) == expectedFlags, "VCVTPH2PS exhaustive MXCSR flags at base=" + std::to_string(base));
         if (hw256) {
             auto hwMachine = start;
             hw256->Run(hwMachine);
             require(hwMachine.Ymm[3] == machine.Ymm[3], "VCVTPH2PS differs from hardware at base=" + std::to_string(base));
+            require((hwMachine.Mxcsr & 0x3Fu) == (machine.Mxcsr & 0x3Fu), "VCVTPH2PS MXCSR flags differ from hardware at base=" + std::to_string(base));
         }
     }
 
@@ -375,19 +432,23 @@ void executionPs2Ph(const bool hostF16c) {
         for (std::size_t offset = 0; offset < inputs.size(); offset += 8) {
             std::array<std::uint32_t, 8> chunk{};
             std::array<std::uint16_t, 8> expected{};
+            std::uint8_t expectedFlags = 0;
             for (std::size_t i = 0; i < 8; ++i) {
                 chunk[i] = inputs[offset + i];
                 expected[i] = sdmSingleToHalf(chunk[i], rc);
+                expectedFlags |= sdmSingleToHalfFlags(chunk[i], rc, false);
             }
             auto machine = VectorExecution::Initial();
             machine.Ymm[11] = vectorFromFloats(chunk);
             const auto start = machine;
             runner256.Run(machine);
             verifyMachine(start, machine, 4, vectorFromHalves(expected, true), std::nullopt, "VCVTPS2PH imm=" + std::to_string(imm) + " offset=" + std::to_string(offset));
+            require((machine.Mxcsr & 0x3Fu) == expectedFlags, "VCVTPS2PH MXCSR flags at imm=" + std::to_string(imm) + " offset=" + std::to_string(offset));
             if (hw256) {
                 auto hwMachine = start;
                 hw256->Run(hwMachine);
                 require(hwMachine.Ymm[4] == machine.Ymm[4], "VCVTPS2PH differs from hardware at imm=" + std::to_string(imm) + " offset=" + std::to_string(offset));
+                require((hwMachine.Mxcsr & 0x3Fu) == (machine.Mxcsr & 0x3Fu), "VCVTPS2PH MXCSR flags differ from hardware at imm=" + std::to_string(imm) + " offset=" + std::to_string(offset));
             }
         }
     }
@@ -483,6 +544,172 @@ void executionDazFtz(const bool hostF16c) {
             }
         }
     }
+}
+
+std::uint8_t runPs2PhFlags(const Runner& runner, const std::array<std::uint32_t, 8>& lanes, const std::uint32_t mxcsr) {
+    auto machine = VectorExecution::Initial();
+    machine.Ymm[11] = vectorFromFloats(lanes);
+    machine.Mxcsr = mxcsr;
+    runner.Run(machine);
+    require((machine.Mxcsr & ~0x3Fu) == (mxcsr & ~0x3Fu), "VCVTPS2PH changed non-status MXCSR bits");
+    return static_cast<std::uint8_t>(machine.Mxcsr & 0x3Fu);
+}
+
+void checkPs2PhFlag(const std::uint32_t input, const std::uint32_t mxcsr, const std::uint8_t imm, const std::uint8_t expected, const bool hostF16c) {
+    const auto instr = ps2phReg(true, 4, 11, imm);
+    const std::array<std::uint32_t, 8> lanes{input, input, input, input, input, input, input, input};
+    const auto flags = runPs2PhFlags(Runner(lowered(instr)), lanes, mxcsr);
+    require(flags == expected, "VCVTPS2PH MXCSR flags " + std::to_string(flags) + " expected " + std::to_string(expected) + " for input " + std::to_string(input) + " mxcsr " + std::to_string(mxcsr) + " imm " + std::to_string(imm));
+    if (hostF16c) {
+        const auto hwFlags = runPs2PhFlags(Runner(instr), lanes, mxcsr);
+        require(hwFlags == flags, "VCVTPS2PH MXCSR flags differ from hardware for input " + std::to_string(input) + " mxcsr " + std::to_string(mxcsr) + " imm " + std::to_string(imm) + ": lowered " + std::to_string(flags) + " hardware " + std::to_string(hwFlags));
+    }
+}
+
+void checkPh2PsFlag(const std::uint16_t input, const std::uint32_t mxcsr, const std::uint8_t expected, const bool hostF16c) {
+    const auto instr = ph2psReg(true, 2, 10);
+    const std::array<std::uint16_t, 8> lanes{input, input, input, input, input, input, input, input};
+    const auto run = [&](const Runner& runner) {
+        auto machine = VectorExecution::Initial();
+        machine.Ymm[10] = vectorFromHalves(lanes, true);
+        machine.Mxcsr = mxcsr;
+        runner.Run(machine);
+        require((machine.Mxcsr & ~0x3Fu) == (mxcsr & ~0x3Fu), "VCVTPH2PS changed non-status MXCSR bits");
+        return static_cast<std::uint8_t>(machine.Mxcsr & 0x3Fu);
+    };
+    const auto flags = run(Runner(lowered(instr)));
+    require(flags == expected, "VCVTPH2PS MXCSR flags " + std::to_string(flags) + " expected " + std::to_string(expected) + " for input " + std::to_string(input) + " mxcsr " + std::to_string(mxcsr));
+    if (hostF16c) {
+        const auto hwFlags = run(Runner(instr));
+        require(hwFlags == flags, "VCVTPH2PS MXCSR flags differ from hardware for input " + std::to_string(input) + " mxcsr " + std::to_string(mxcsr));
+    }
+}
+
+void executionMxcsrStatus(const bool hostF16c) {
+    constexpr std::uint32_t rne = 0x1F80u;
+    constexpr std::uint32_t daz = 0x0040u;
+    constexpr std::uint32_t ftz = 0x8000u;
+    struct PhCase {
+        std::uint16_t Input;
+        std::uint32_t Mxcsr;
+        std::uint8_t Flags;
+    };
+    const std::array<PhCase, 18> phCases{{
+        {0x0000, rne, 0x00},
+        {0x8000, rne, 0x00},
+        {0x3C00, rne, 0x00},
+        {0x7BFF, rne, 0x00},
+        {0x0001, rne, 0x00},
+        {0x03FF, rne, 0x00},
+        {0x8001, rne, 0x00},
+        {0x7C00, rne, 0x00},
+        {0xFC00, rne, 0x00},
+        {0x7E00, rne, 0x00},
+        {0xFE00, rne, 0x00},
+        {0x7D55, rne, 0x01},
+        {0x7C01, rne, 0x01},
+        {0xFC01, rne, 0x01},
+        {0x0001, rne | daz, 0x00},
+        {0x0001, rne | ftz, 0x00},
+        {0x0001, rne | daz | ftz, 0x00},
+        {0x7D55, rne | daz | ftz, 0x01},
+    }};
+    for (const auto& item : phCases)
+        checkPh2PsFlag(item.Input, item.Mxcsr, item.Flags, hostF16c);
+
+    struct PsCase {
+        std::uint32_t Input;
+        std::uint32_t Mxcsr;
+        std::uint8_t Immediate;
+        std::uint8_t Flags;
+    };
+    const std::array<PsCase, 58> psCases{{
+        {0x00000000u, rne, 0, 0x00},
+        {0x80000000u, rne, 0, 0x00},
+        {0x3F800000u, rne, 0, 0x00},
+        {0xBF800000u, rne, 0, 0x00},
+        {0x7F800000u, rne, 0, 0x00},
+        {0xFF800000u, rne, 0, 0x00},
+        {0x7FC00000u, rne, 0, 0x00},
+        {0x7F800001u, rne, 0, 0x01},
+        {0xFF95A5A5u, rne, 0, 0x01},
+        {0x00000001u, rne, 0, 0x32},
+        {0x80000001u, rne, 0, 0x32},
+        {0x007FFFFFu, rne, 0, 0x32},
+        {0x00800000u, rne, 0, 0x30},
+        {0x33800000u, rne, 0, 0x00},
+        {0x33800001u, rne, 0, 0x30},
+        {0x33000001u, rne, 0, 0x30},
+        {0x387FC000u, rne, 0, 0x00},
+        {0x387FE000u, rne, 0, 0x30},
+        {0x3F800001u, rne, 0, 0x20},
+        {0x477FE000u, rne, 0, 0x00},
+        {0x477FE001u, rne, 0, 0x20},
+        {0x477FF000u, rne, 0, 0x28},
+        {0xC77FF000u, rne, 0, 0x28},
+        {0x47800000u, rne, 0, 0x28},
+        {0x7F7FFFFFu, rne, 0, 0x28},
+        {0x477FE001u, rne | ftz, 0, 0x20},
+        {0x33800001u, rne | ftz, 0, 0x30},
+        {0x387FE000u, rne | ftz, 0, 0x30},
+        {0x00000001u, rne | daz, 0, 0x00},
+        {0x00000001u, rne | daz | ftz, 0, 0x00},
+        {0x00000001u, rne | ftz, 0, 0x32},
+        {0x477FF000u, rne, 1, 0x20},
+        {0xC77FF000u, rne, 1, 0x28},
+        {0x477FF000u, rne, 2, 0x28},
+        {0xC77FF000u, rne, 2, 0x20},
+        {0x477FF000u, rne, 3, 0x20},
+        {0xC77FF000u, rne, 3, 0x20},
+        {0x47800000u, rne, 3, 0x28},
+        {0x477FF000u, rne | (1u << 13), 4, 0x20},
+        {0x477FF000u, rne | (2u << 13), 4, 0x28},
+        {0xC77FF000u, rne | (2u << 13), 4, 0x20},
+        {0x387FE000u, rne | (1u << 13), 4, 0x30},
+        {0x00000001u, rne | (2u << 13), 4, 0x32},
+        {0x387FF000u, rne, 0, 0x20},
+        {0x387FFFFFu, rne, 0, 0x20},
+        {0x387FE001u, rne | (2u << 13), 4, 0x20},
+        {0x387FFFFFu, rne | (2u << 13), 4, 0x20},
+        {0xB87FFFFFu, rne | (1u << 13), 4, 0x20},
+        {0x387FE001u, rne, 0, 0x30},
+        {0x387FEFFFu, rne, 0, 0x30},
+        {0xB87FE001u, rne, 0, 0x30},
+        {0xB87FEFFFu, rne, 0, 0x30},
+        {0x387FE001u, rne | (1u << 13), 4, 0x30},
+        {0x387FE001u, rne | (2u << 13), 4, 0x20},
+        {0xB87FE001u, rne | (1u << 13), 4, 0x20},
+        {0xB87FE001u, rne | (2u << 13), 4, 0x30},
+        {0x387FE001u, rne, 2, 0x20},
+        {0xB87FE001u, rne, 1, 0x20},
+    }};
+    for (const auto& item : psCases)
+        checkPs2PhFlag(item.Input, item.Mxcsr, item.Immediate, item.Flags, hostF16c);
+
+    const std::array<std::uint32_t, 8> combined{0x7F800001u, 0x00000001u, 0x477FF000u, 0x3F800000u, 0x33800001u, 0x7F800000u, 0x3F800001u, 0x00000000u};
+    const auto combinedInstr = ps2phReg(true, 4, 11, 0);
+    const auto combinedFlags = runPs2PhFlags(Runner(lowered(combinedInstr)), combined, rne);
+    require(combinedFlags == 0x3B, "VCVTPS2PH combined MXCSR flags were " + std::to_string(combinedFlags));
+    if (hostF16c)
+        require(runPs2PhFlags(Runner(combinedInstr), combined, rne) == combinedFlags, "VCVTPS2PH combined MXCSR flags differ from hardware");
+
+    const auto memInstr = ps2phMemRax(true, 6, 0);
+    const auto runMem = [&](const Runner& runner) {
+        auto machine = VectorExecution::Initial();
+        machine.Ymm[6] = vectorFromFloats(combined);
+        machine.Mxcsr = rne;
+        runner.Run(machine);
+        return static_cast<std::uint8_t>(machine.Mxcsr & 0x3Fu);
+    };
+    const auto memFlags = runMem(Runner(lowered(memInstr)));
+    require(memFlags == 0x3B, "VCVTPS2PH memory form MXCSR flags were " + std::to_string(memFlags));
+    if (hostF16c)
+        require(runMem(Runner(memInstr)) == memFlags, "VCVTPS2PH memory form MXCSR flags differ from hardware");
+
+    checkPs2PhFlag(0x3F800000u, rne | 0x02u, 0, 0x02, hostF16c);
+    checkPs2PhFlag(0x477FF000u, rne | 0x02u, 0, 0x2A, hostF16c);
+    checkPh2PsFlag(0x3C00, rne | 0x01u, 0x01, hostF16c);
+    checkPh2PsFlag(0x7D55, rne | 0x02u, 0x03, hostF16c);
 }
 
 void gprFlagsRipAndStack() {
@@ -599,6 +826,7 @@ void execution() {
     executionPh2Ps(hostF16c);
     executionPs2Ph(hostF16c);
     executionDazFtz(hostF16c);
+    executionMxcsrStatus(hostF16c);
     gprFlagsRipAndStack();
     pageEndMemory();
     std::cout << (hostF16c ? "f16c execution verified against SDM and hardware\n" : "f16c execution verified against SDM\n");

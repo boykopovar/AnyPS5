@@ -7,6 +7,9 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#ifdef _WIN32
+#include <thread>
+#endif
 
 namespace {
 
@@ -21,6 +24,47 @@ void WriteTestFile(const std::filesystem::path& path, const char* content) {
     output << content;
     Require(static_cast<bool>(output), "test file could not be written");
 }
+
+#ifdef _WIN32
+void VerifyBrieflyHeldEntries(const std::filesystem::path& root) {
+    const auto tree = root / "held";
+    const auto sub = tree / "sub";
+    const auto leaf = sub / "leaf.txt";
+    for (const auto& held : {leaf, sub}) {
+        Require(std::filesystem::create_directories(sub), "held directories could not be created");
+        WriteTestFile(leaf, "leaf");
+        const HANDLE handle = CreateFileW(held.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        Require(handle != INVALID_HANDLE_VALUE, "failed to hold an entry");
+        std::thread release([handle] {
+            Sleep(20);
+            CloseHandle(handle);
+        });
+        std::error_code error;
+        RemoveTree(tree, error);
+        release.join();
+        Require(!error && !std::filesystem::exists(tree), "RemoveTree failed on an entry that was held for a moment");
+    }
+}
+
+void VerifyVanishingFiles(const std::filesystem::path& root) {
+    const auto tree = root / "shared";
+    constexpr int files = 40;
+    for (int round = 0; round < 50; ++round) {
+        Require(std::filesystem::create_directories(tree), "shared directory could not be created");
+        for (int index = 0; index < files; ++index) WriteTestFile(tree / std::to_string(index), "leaf");
+        std::thread other([&] {
+            std::error_code ignored;
+            for (int index = 0; index < files; ++index) std::filesystem::remove(tree / std::to_string(index), ignored);
+        });
+        std::error_code error;
+        RemoveTree(tree, error);
+        other.join();
+        if (error) std::fprintf(stderr, "RemoveTree: round %d error %d\n", round, error.value());
+        Require(!error && !std::filesystem::exists(tree), "RemoveTree failed on files that another thread removed");
+    }
+}
+#endif
 
 void VerifyRemoveTree(const std::filesystem::path& base) {
     const auto root = base / ("removetree-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -40,6 +84,9 @@ void VerifyRemoveTree(const std::filesystem::path& base) {
     Require(!std::filesystem::exists(nested), "RemoveTree did not remove nested directory");
 
 #ifdef _WIN32
+    VerifyVanishingFiles(root);
+    VerifyBrieflyHeldEntries(root);
+
     const auto roHiddenFile = root / "ro_hidden.bin";
     WriteTestFile(roHiddenFile, "ro_hidden");
     Require(SetFileAttributesW(roHiddenFile.c_str(), FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN) != 0, "failed to set readonly+hidden attributes");

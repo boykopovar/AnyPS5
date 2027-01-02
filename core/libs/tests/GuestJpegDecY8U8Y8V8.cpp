@@ -3,7 +3,12 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "Decoder/Jpeg.hpp"
 #include "turbojpeg.h"
+#include <cstdio>
+extern "C" {
+#include "jpeglib.h"
+}
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -308,8 +313,175 @@ void CheckEncoderRoundTrip() {
 
 }  // namespace
 
+namespace {
+
+struct Factors {
+    int horizontal[3];
+    int vertical[3];
+};
+
+std::vector<std::uint8_t> SampledJpeg(std::uint32_t width, std::uint32_t height, const Factors& factors, bool flat) {
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 3);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            std::uint8_t* pixel = pixels.data() + (static_cast<std::size_t>(y) * width + x) * 3;
+            pixel[0] = flat ? 90 : LumaAt(x, y);
+            for (std::uint32_t component = 1; component < 3; ++component) {
+                const auto blockWidth = static_cast<std::uint32_t>(factors.horizontal[0] / factors.horizontal[component]);
+                const auto blockHeight = static_cast<std::uint32_t>(factors.vertical[0] / factors.vertical[component]);
+                pixel[component] = flat ? static_cast<std::uint8_t>(component == 1 ? 60 : 200) : ChromaAt(component, x / blockWidth, y / blockHeight);
+            }
+        }
+    }
+    jpeg_compress_struct encoder{};
+    jpeg_error_mgr errors{};
+    encoder.err = jpeg_std_error(&errors);
+    jpeg_create_compress(&encoder);
+    unsigned char* encoded = nullptr;
+    unsigned long size = 0;
+    jpeg_mem_dest(&encoder, &encoded, &size);
+    encoder.image_width = width;
+    encoder.image_height = height;
+    encoder.input_components = 3;
+    encoder.in_color_space = JCS_YCbCr;
+    jpeg_set_defaults(&encoder);
+    jpeg_set_quality(&encoder, 100, TRUE);
+    for (int component = 0; component < 3; ++component) {
+        encoder.comp_info[component].h_samp_factor = factors.horizontal[component];
+        encoder.comp_info[component].v_samp_factor = factors.vertical[component];
+    }
+    jpeg_start_compress(&encoder, TRUE);
+    while (encoder.next_scanline < encoder.image_height) {
+        JSAMPROW row = pixels.data() + static_cast<std::size_t>(encoder.next_scanline) * width * 3;
+        jpeg_write_scanlines(&encoder, &row, 1);
+    }
+    jpeg_finish_compress(&encoder);
+    jpeg_destroy_compress(&encoder);
+    std::vector<std::uint8_t> jpeg(encoded, encoded + size);
+    std::free(encoded);
+    return jpeg;
+}
+
+std::int32_t DecodePacked(const std::vector<std::uint8_t>& jpeg, std::uint32_t downScale, std::uint32_t maxWidth, std::vector<std::uint8_t>& packed) {
+    DecoderHandle decoder(maxWidth);
+    JpegDecDecodeParam param{};
+    param.jpeg_mem_addr = jpeg.data();
+    param.jpeg_mem_size = static_cast<std::uint32_t>(jpeg.size());
+    param.image_mem_addr = packed.data();
+    param.image_mem_size = static_cast<std::uint32_t>(packed.size());
+    param.down_scale = downScale;
+    param.pixel_format = FormatY8U8Y8V8;
+    return sceJpegDecDecode(decoder.handle, &param, nullptr);
+}
+
+void CheckMixedChromaEdge() {
+    for (const std::uint32_t width : {19u, 20u}) {
+        DecoderHandle decoder(width);
+        const auto check = [&](const Factors& factors, std::uint32_t component) {
+            const auto jpeg = SampledJpeg(width, 1, factors, false);
+            std::vector<std::uint8_t> rgba(width * 4);
+            JpegDecDecodeParam param{};
+            param.jpeg_mem_addr = jpeg.data();
+            param.jpeg_mem_size = static_cast<std::uint32_t>(jpeg.size());
+            param.image_mem_addr = rgba.data();
+            param.image_mem_size = static_cast<std::uint32_t>(rgba.size());
+            param.down_scale = 1;
+            Require(sceJpegDecDecode(decoder.handle, &param, nullptr) == static_cast<std::int32_t>(width << 16 | 1), "mixed chroma decode");
+
+            const auto last = (width - 1) / 2;
+            const auto x = 2 * last;
+            const auto chroma = (3 * ChromaAt(component, last, 0) + ChromaAt(component, last - 1, 0)) / 4.0;
+            const bool blue = component == 1;
+            const auto expected = LumaAt(x, 0) + (chroma - 128) * (blue ? 1.772 : 1.402);
+            Require(std::abs(rgba[x * 4 + (blue ? 2 : 0)] - expected) <= 3, blue ? "Cb right edge" : "Cr right edge");
+        };
+        check({{2, 1, 2}, {1, 1, 1}}, 1);
+        check({{2, 2, 1}, {1, 1, 1}}, 2);
+        check({{4, 2, 1}, {1, 1, 1}}, 1);
+        check({{2, 1, 1}, {2, 1, 2}}, 2);
+    }
+}
+
+void CheckScaledMixedChroma() {
+    constexpr std::uint32_t width = 19;
+    constexpr std::uint32_t height = 23;
+    const auto check = [&](const Factors& factors, std::uint32_t component) {
+        const auto jpeg = SampledJpeg(width, height, factors, false);
+        for (const std::uint32_t scale : {2u, 4u, 8u}) {
+            const auto columns = (width + scale - 1) / scale;
+            const auto rows = (height + scale - 1) / scale;
+            const auto pitch = (columns + 1) / 2 * 4;
+            std::vector<std::uint8_t> packed(pitch * rows);
+            Require(DecodePacked(jpeg, scale, width, packed) == static_cast<std::int32_t>(columns << 16 | rows), "scaled mixed chroma decode");
+            for (std::uint32_t y = 0; y < rows; y += 2) {
+                for (std::uint32_t x = 0; x < columns; x += 2) {
+                    std::uint32_t sum = 0;
+                    for (std::uint32_t dy = 0; dy < scale; ++dy) {
+                        for (std::uint32_t dx = 0; dx < scale; ++dx) {
+                            const auto sourceX = std::min(x / 2 * scale + dx, (width - 1) / 2);
+                            const auto sourceY = std::min(y / 2 * scale + dy, (height - 1) / 2);
+                            sum += ChromaAt(component, sourceX, sourceY);
+                        }
+                    }
+                    const auto at = y * pitch + x * 2 + (component == 1 ? 1 : 3);
+                    Require(Difference(packed[at], (sum + scale * scale / 2) / (scale * scale)) <= 1, "scaled chroma sample");
+                    if (y + 1 < rows) Require(packed[at] == packed[at + pitch], "scaled chroma repeated across two rows");
+                }
+            }
+        }
+    };
+    check({{2, 1, 2}, {2, 1, 2}}, 1);
+    check({{2, 2, 1}, {2, 1, 1}}, 2);
+}
+
+void CheckUnusualSampling() {
+    constexpr std::uint32_t Width = 24;
+    constexpr std::uint32_t Height = 24;
+    for (const Factors& factors : {Factors{{3, 1, 1}, {1, 1, 1}}, Factors{{1, 1, 1}, {3, 1, 1}}, Factors{{3, 1, 1}, {2, 1, 1}}, Factors{{2, 2, 1}, {2, 1, 1}}, Factors{{4, 2, 1}, {1, 1, 1}}}) {
+        const auto jpeg = SampledJpeg(Width, Height, factors, false);
+        std::vector<std::uint8_t> packed(Width * 2 * Height, Sentinel);
+        Require(DecodePacked(jpeg, 1, Width, packed) == static_cast<std::int32_t>(Width << 16 | Height), "decode of an unusual sampling");
+        for (std::uint32_t y = 0; y < Height; ++y) {
+            for (std::uint32_t pair = 0; pair < Width / 2; ++pair) {
+                const std::uint8_t* pixel = packed.data() + (static_cast<std::size_t>(y) * (Width / 2) + pair) * 4;
+                Require(Difference(pixel[0], LumaAt(pair * 2, y)) <= 3 && Difference(pixel[2], LumaAt(pair * 2 + 1, y)) <= 3, "luma of an unusual sampling");
+                for (std::uint32_t component = 1; component < 3; ++component) {
+                    const auto blockWidth = static_cast<std::uint32_t>(factors.horizontal[0] / factors.horizontal[component]);
+                    const auto blockHeight = static_cast<std::uint32_t>(factors.vertical[0] / factors.vertical[component]);
+                    const int expected = (ChromaAt(component, pair * 2 / blockWidth, y / blockHeight) + ChromaAt(component, (pair * 2 + 1) / blockWidth, y / blockHeight)) / 2;
+                    Require(Difference(pixel[component == 1 ? 1 : 3], expected) <= 4, "chroma of an unusual sampling");
+                }
+            }
+        }
+        const auto flat = SampledJpeg(96, 96, factors, true);
+        for (const std::uint32_t downScale : {2u, 4u, 8u}) {
+            const std::uint32_t side = 96 / downScale;
+            std::vector<std::uint8_t> scaled(static_cast<std::size_t>(side) * 2 * side, Sentinel);
+            Require(DecodePacked(flat, downScale, 96, scaled) == static_cast<std::int32_t>(side << 16 | side), "scaled decode of an unusual sampling");
+            for (std::size_t at = 0; at < scaled.size(); at += 4) {
+                Require(Difference(scaled[at], 90) <= 2 && Difference(scaled[at + 1], 60) <= 2 && Difference(scaled[at + 2], 90) <= 2 && Difference(scaled[at + 3], 200) <= 2, "scaled pixels of an unusual sampling");
+            }
+        }
+        auto truncated = jpeg;
+        truncated.resize(truncated.size() - truncated.size() / 4);
+        Require(DecodePacked(truncated, 1, Width, packed) == static_cast<std::int32_t>(0x80650012), "a truncated image of an unusual sampling is a decode error");
+    }
+    std::vector<std::uint8_t> packed(Width * 2 * Height);
+    auto fractional = SampledJpeg(Width, Height, Factors{{3, 1, 1}, {1, 1, 1}}, true);
+    const std::uint8_t frame[] = {0xFF, 0xC0, 0x00, 0x11, 0x08};
+    const auto found = std::search(fractional.begin(), fractional.end(), std::begin(frame), std::end(frame));
+    Require(found != fractional.end() && found[14] == 0x11, "the frame header of the sampled image");
+    found[14] = 0x21;
+    Require(ThrowsRuntimeError([&] { DecodePacked(fractional, 1, Width, packed); }), "a fractional sampling is not implemented");
+}
+
+}
+
 int main() {
     try {
+        CheckMixedChromaEdge();
+        CheckScaledMixedChroma();
+        CheckUnusualSampling();
         const Sampling samplings[] = {{TJSAMP_422, 2, 1}, {TJSAMP_444, 1, 1}, {TJSAMP_420, 2, 2}, {TJSAMP_440, 1, 2}, {TJSAMP_411, 4, 1}, {TJSAMP_441, 1, 4}};
         for (const auto& sampling : samplings) {
             for (const std::uint32_t width : {17u, 16u}) CheckImage(PlanarJpeg(width, 13, sampling), width, 13, &sampling);

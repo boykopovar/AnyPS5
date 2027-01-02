@@ -35,6 +35,14 @@ test("estimates all ZIP outputs against one shared memory limit", () => {
   assert.equal(MEMORY_LIMIT, 256 * 1024 * 1024);
 });
 
+test("charges retained ZIP directories alongside summaries with only a file count", () => {
+  const summary = { totalBytes: 128, selectedBytes: 32, windowsSelectedBytes: 64, files: 2 };
+  for (const target of ["linux", "windows"]) {
+    const pair = batchMemoryEstimate([summary, summary], target, 0);
+    assert.equal(batchMemoryEstimate([summary, { ...summary, entryCount: 5 }], target, 0), pair + 3 * 1024);
+  }
+});
+
 test("creates safe and distinct ZIP folder names for duplicate app filenames", () => {
   assert.equal(batchOutputDirectory("First App.zip", 0), "01-First-App");
   assert.equal(batchOutputDirectory("First App.zip", 1), "02-First-App");

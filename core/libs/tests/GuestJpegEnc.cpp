@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -462,10 +463,30 @@ int main() {
         Require(std::equal(aviHeader.begin(), aviHeader.end(), motion.begin()));
         Require(HuffmanTableBytes(motion.data(), frame.size) == 0);
         Require(std::all_of(motion.begin() + frame.size, motion.end(), [](auto value) { return value == 0xA5; }));
-        const auto frameImage = Decoder::Jpeg::DecodeScaled({motion.data(), frame.size}, 1);
+        const std::span<const std::uint8_t> encoded(motion.data(), frame.size);
+        const auto frameImage = Decoder::Jpeg::DecodeScaled(encoded, 1);
         Require(frameImage.has_value());
         Require(frameImage->height == stillImage->height && frameImage->width == stillImage->width);
         Require(frameImage->channels == stillImage->channels && frameImage->pixels == stillImage->pixels);
+
+        const auto full = Decoder::Jpeg::Decode(encoded);
+        Require(full && full->width == stillImage->width && full->height == stillImage->height);
+        Require(full->channels == stillImage->channels && full->pixels == stillImage->pixels);
+        const auto format = stillImage->channels == 1 ? Decoder::Jpeg::PixelFormat::Gray : Decoder::Jpeg::PixelFormat::Rgb;
+        std::vector<std::uint8_t> packed(stillImage->pixels.size());
+        std::uint32_t width = 0, height = 0, channels = 0;
+        Require(Decoder::Jpeg::DecodeInto(encoded, 1, format, packed, 0, width, height, channels));
+        Require(width == stillImage->width && height == stillImage->height && channels == stillImage->channels);
+        Require(packed == stillImage->pixels);
+
+        const auto original = Decoder::Jpeg::Decode({jpeg, still.size});
+        Require(original.has_value());
+        std::vector<std::uint8_t> complete(jpeg, jpeg + still.size);
+        std::copy(aviHeader.begin(), aviHeader.end(), complete.begin());
+        const auto withTables = Decoder::Jpeg::Decode(complete);
+        Require(withTables && withTables->pixels == original->pixels);
+        Require(Decoder::Jpeg::DecodeInto(complete, 1, format, packed, 0, width, height, channels));
+        Require(packed == original->pixels);
 
         --p.jpeg_size;
         frame = {123, 456};

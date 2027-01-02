@@ -220,7 +220,7 @@ bool SocketShouldRetry(std::int64_t result, int error) {
 }
 
 int APS5_VABI SocketWrite(Bio* bio, const char* data, int size) {
-    if (bio->number < 0 || size < 0 || (size && !data)) return -1;
+    if (size < 0 || (size && !data)) return -1;
     int* error = sceNetErrnoLoc();
     *error = 0;
     const auto result = sceNetSend(bio->number, data, static_cast<std::size_t>(size), 0);
@@ -230,7 +230,7 @@ int APS5_VABI SocketWrite(Bio* bio, const char* data, int size) {
 }
 
 int APS5_VABI SocketRead(Bio* bio, char* data, int size) {
-    if (bio->number < 0 || size < 0 || (size && !data)) return -1;
+    if (size < 0 || (size && !data)) return -1;
     int* error = sceNetErrnoLoc();
     *error = 0;
     const auto result = sceNetRecv(bio->number, data, static_cast<std::size_t>(size), 0);

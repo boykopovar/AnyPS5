@@ -14,8 +14,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace VorbisDec;
 
@@ -720,12 +731,77 @@ void TestBitrateHalfTies() {
     Require(tested[0] && tested[1]);
 }
 
+class GuardedPage {
+public:
+    unsigned char* data = nullptr;
+    std::size_t size = 0;
+
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        data = static_cast<unsigned char*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(data + size, size, PAGE_NOACCESS, &previous) != 0);
+#else
+        const auto pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0);
+        size = static_cast<std::size_t>(pageSize);
+        auto* mapping = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+        data = static_cast<unsigned char*>(mapping);
+        Require(mprotect(data + size, size, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPage() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, size * 2);
+#endif
+    }
+
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+};
+
 void TestGuestPointers(const std::vector<unsigned char>& stream) {
     {
         GuestFile guest;
         Source source{&stream};
         errno = 71;
         Require(sceVorbisDecOpenCallbacks(&source, guest.Get(), reinterpret_cast<const char*>(0x10), 64, SeekableCallbacks) == OV_EFAULT);
+        Require(errno == 71);
+    }
+
+    {
+        GuestFile guest;
+        Source source{&stream};
+        bool threw = false;
+        int result = 0;
+        errno = 71;
+        try {
+            result = sceVorbisDecOpenCallbacks(&source, guest.Get(), reinterpret_cast<const char*>(0x10), std::int64_t{1} << 48, SeekableCallbacks);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        Require(!threw && result == OV_EFAULT);
+        Require(errno == 71);
+    }
+
+    {
+        GuestFile guest;
+        GuardedPage page;
+        const auto prefix = std::min(stream.size(), page.size);
+        Source source{&stream, prefix};
+        std::memcpy(page.data, stream.data(), prefix);
+        Require(sceVorbisDecOpenCallbacks(&source, guest.Get(), reinterpret_cast<const char*>(page.data), static_cast<std::int64_t>(prefix), StreamingCallbacks) == 0);
+        Require(sceVorbisDecStreams(guest.Get()) == 1 && sceVorbisDecClear(guest.Get()) == 0);
+        errno = 71;
+        Require(sceVorbisDecOpenCallbacks(&source, guest.Get(), reinterpret_cast<const char*>(page.data + page.size - 8), 16, SeekableCallbacks) == OV_EFAULT);
         Require(errno == 71);
     }
 

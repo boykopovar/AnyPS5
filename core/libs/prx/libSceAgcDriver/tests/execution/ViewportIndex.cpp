@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -212,6 +213,7 @@ void DecodeTests() {
     auto vertexWithoutLayer = state;
     AgcDriver::Graphics::ApplyViewportIndex(noLayer, vertexWithoutLayer);
     Require(vertexWithoutLayer.viewportExports == 0u && vertexWithoutLayer.extraViewports.empty() && Same(vertexWithoutLayer.scissor, baseline.scissor), "a vertex draw without VK_EXT_shader_viewport_index_layer kept the extra viewports");
+    Require(AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::ViewportIndexIgnored) == 2u, "two draws that ignored the viewport index were not counted as warnings");
     AgcDriver::Graphics::Context supported{};
     supported.multiViewport = true;
     supported.viewportIndexLayer = true;
@@ -456,8 +458,8 @@ int main() {
             DrawVertexPath(*device, color);
             Check(memory.Data(), color, viewport, "vertex path, every vertex in viewport " + std::to_string(viewport));
         }
-        if (!target.mesh.has_value() || device->DeviceName().starts_with("llvmpipe")) {
-            std::puts("viewport index vertex tests passed; mesh draws skipped, the device has no VK_EXT_mesh_shader compiler for these programs");
+        if (!target.mesh.has_value()) {
+            std::puts("viewport index vertex tests passed; mesh draws skipped, the device has no VK_EXT_mesh_shader");
             return 0;
         }
         for (const std::uint32_t viewport : DrawnViewports) {

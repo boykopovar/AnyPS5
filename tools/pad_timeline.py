@@ -42,14 +42,24 @@ def compile_timeline(document, sequence, repeat=1, gap_ms=200):
         raise ValueError("timeline must contain 1 to 4096 events after repetition")
     events = []
     previous_end = 0
+    previous_event = None
     for index, event in enumerate(source):
         prefix = f"events[{index}]"
         if not isinstance(event, dict) or not {"at_ms", "hold_ms", "buttons"} <= set(event) <= {"at_ms", "hold_ms", "buttons", "left_stick", "right_stick"}:
             raise ValueError(f"{prefix} must contain at_ms, hold_ms and buttons, and may contain left_stick and right_stick")
         start = integer(event["at_ms"], f"{prefix}.at_ms", 0, 3600000)
         duration = integer(event["hold_ms"], f"{prefix}.hold_ms", 1, 5000)
-        if start < previous_end or start + duration > 3600000:
-            raise ValueError(f"{prefix} overlaps an earlier event or exceeds one hour")
+        end = start + duration
+        if start < previous_end:
+            previous_index, previous_start, previous_event_end = previous_event
+            if end <= previous_start:
+                raise ValueError(f"{prefix} [{start}, {end}) ms starts before events[{previous_index}] "
+                                 f"[{previous_start}, {previous_event_end}) ms")
+            conflict = min(end, previous_event_end) - max(start, previous_start)
+            raise ValueError(f"{prefix} [{start}, {end}) ms overlaps events[{previous_index}] "
+                             f"[{previous_start}, {previous_event_end}) ms by {conflict} ms")
+        if end > 3600000:
+            raise ValueError(f"one-hour limit is 3600000 ms; {prefix} ends at {end} ms")
         names = event["buttons"]
         if not isinstance(names, list) or not all(isinstance(name, str) and name in BUTTONS for name in names):
             raise ValueError(f"{prefix}.buttons must be a list of known button names")
@@ -68,7 +78,8 @@ def compile_timeline(document, sequence, repeat=1, gap_ms=200):
                     raise ValueError(f"{prefix}.{stick} must be [x, y]")
                 axes += "".join(f" {integer(axis, f'{prefix}.{stick}', 0, 255)}" for axis in position)
         events.append((start, duration, buttons, axes))
-        previous_end = start + duration
+        previous_end = end
+        previous_event = (index, start, end)
     period = previous_end + gap_ms
     if (repeat - 1) * period + previous_end > 3600000:
         raise ValueError("repeated timeline exceeds one hour")

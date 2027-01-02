@@ -173,25 +173,62 @@ int NumericObjectText(char* buffer, int space, const LibreSslAsn1Object* object)
 
 int ObjectText(char* buffer, int space, const LibreSslAsn1Object* object, const char* function) {
     if (space > 0 && !buffer) throw std::invalid_argument(std::string(function) + ": invalid buffer");
-    if (space > 0) buffer[0] = '\0';
-    if (!object || !object->data) return 0;
-    if (space < 0) throw std::invalid_argument(std::string(function) + ": invalid buffer");
-    const int nid = LibreSslObjectNid_nid_no_patch(object);
-    if (nid != 0) {
-        const char* name = LibreSslObjectLongName_nid_no_patch(nid);
-        if (!name) name = LibreSslObjectShortName_nid_no_patch(nid);
-        if (name) {
-            const std::size_t length = std::strlen(name);
-            if (space > 0) {
-                const std::size_t copied = std::min(length, static_cast<std::size_t>(space - 1));
-                std::memcpy(buffer, name, copied);
-                buffer[copied] = '\0';
-            }
-            return static_cast<int>(length);
-        }
+    if (space > 0) {
+        const char zero = '\0';
+        if (!GuestCopyOut_nid_no_patch(buffer, &zero, sizeof(zero))) GuestFault_nid_no_patch(function);
     }
+    if (!object) return 0;
+    LibreSslAsn1Object localObject{};
+    if (!GuestCopyIn_nid_no_patch(&localObject, object, sizeof(localObject))) GuestFault_nid_no_patch(function);
+    if (!localObject.data) return 0;
+    if (space < 0) throw std::invalid_argument(std::string(function) + ": invalid buffer");
     try {
-        return NumericObjectText(buffer, space, object);
+        unsigned char stackEncoded[64]{};
+        std::vector<unsigned char> heapEncoded;
+        bool encodedLoaded = false;
+        const auto loadEncoded = [&] {
+            if (encodedLoaded || localObject.length <= 0) return;
+            const auto length = static_cast<std::size_t>(localObject.length);
+            unsigned char* target = stackEncoded;
+            if (length > sizeof(stackEncoded)) {
+                heapEncoded.resize(length);
+                target = heapEncoded.data();
+            }
+            if (!GuestCopyIn_nid_no_patch(target, localObject.data, length)) GuestFault_nid_no_patch(function);
+            localObject.data = target;
+            encodedLoaded = true;
+        };
+        if (localObject.nid == 0) loadEncoded();
+        const int nid = LibreSslObjectNid_nid_no_patch(&localObject);
+        if (nid != 0) {
+            const char* name = LibreSslObjectLongName_nid_no_patch(nid);
+            if (!name) name = LibreSslObjectShortName_nid_no_patch(nid);
+            if (name) {
+                const std::size_t length = std::strlen(name);
+                if (space > 0) {
+                    const std::size_t copied = std::min(length, static_cast<std::size_t>(space - 1));
+                    if (copied && !GuestCopyOut_nid_no_patch(buffer, name, copied)) GuestFault_nid_no_patch(function);
+                    const char zero = '\0';
+                    if (!GuestCopyOut_nid_no_patch(buffer + copied, &zero, sizeof(zero))) GuestFault_nid_no_patch(function);
+                }
+                return static_cast<int>(length);
+            }
+        }
+        loadEncoded();
+        if (space <= 0) return NumericObjectText(nullptr, space, &localObject);
+        const std::size_t encodedLength = localObject.length > 0 ? static_cast<std::size_t>(localObject.length) : 0;
+        const std::size_t cap = std::min<std::size_t>(static_cast<std::size_t>(space), 4 * encodedLength + 16);
+        char stackOutput[256]{};
+        std::vector<char> heapOutput;
+        char* output = stackOutput;
+        if (cap > sizeof(stackOutput)) {
+            heapOutput.assign(cap, '\0');
+            output = heapOutput.data();
+        }
+        const int result = NumericObjectText(output, static_cast<int>(cap), &localObject);
+        const std::size_t written = std::min(cap, std::strlen(output) + 1);
+        if (!GuestCopyOut_nid_no_patch(buffer, output, written)) GuestFault_nid_no_patch(function);
+        return result;
     } catch (const std::bad_alloc&) {
         LibreSslPutError_nid_no_patch(BigNumberLibrary, AnyFunction, AllocationFailure);
         return 0;
@@ -220,14 +257,33 @@ extern "C" {
 
 int LibreSslObjectNid_nid_no_patch(const LibreSslAsn1Object* object) {
     if (!object) return 0;
-    if (object->nid != 0) return object->nid;
-    if (const int added = LibreSslAddedObjectNid_nid_no_patch(object)) return added;
+    LibreSslAsn1Object localObject{};
+    if (!GuestCopyIn_nid_no_patch(&localObject, object, sizeof(localObject))) GuestFault_nid_no_patch(__func__);
+    if (localObject.nid != 0) return localObject.nid;
+    unsigned char stackEncoded[64]{};
+    std::vector<unsigned char> heapEncoded;
+    if (localObject.length > 0 && localObject.data) {
+        const auto length = static_cast<std::size_t>(localObject.length);
+        unsigned char* target = stackEncoded;
+        if (length > sizeof(stackEncoded)) {
+            try {
+                heapEncoded.resize(length);
+            } catch (const std::bad_alloc&) {
+                LibreSslPutError_nid_no_patch(BigNumberLibrary, AnyFunction, AllocationFailure);
+                return 0;
+            }
+            target = heapEncoded.data();
+        }
+        if (!GuestCopyIn_nid_no_patch(target, localObject.data, length)) GuestFault_nid_no_patch(__func__);
+        localObject.data = target;
+    }
+    if (const int added = LibreSslAddedObjectNid_nid_no_patch(&localObject)) return added;
     int low = 0;
     int high = LibreSslObjectOrderCount;
     while (low < high) {
         const int middle = (low + high) / 2;
         const auto& entry = LibreSslObjects_nid_no_patch[LibreSslObjectOrder_nid_no_patch[middle]];
-        const int comparison = CompareObject(object, &entry);
+        const int comparison = CompareObject(&localObject, &entry);
         if (comparison < 0) high = middle;
         else if (comparison > 0) low = middle + 1;
         else return entry.nid;

@@ -521,20 +521,33 @@ std::int32_t parseStream(const Context* context, const JpegDecInputControlParam*
     const StreamUse use(created);
     {
         std::lock_guard lock(streamMutex);
-        streams[context] = std::move(created);
+        streams[context] = created;
     }
+    struct ParseCleanup {
+        const Context* context;
+        std::shared_ptr<InputStream> stream;
+        bool active = true;
+        ~ParseCleanup() {
+            if (!active) return;
+            std::lock_guard lock(streamMutex);
+            const auto found = streams.find(context);
+            if (found != streams.end() && found->second == stream) streams.erase(found);
+        }
+    } cleanup{context, std::move(created)};
     InputStream& stream = *use;
     stream.input = param->input;
     stream.argument = param->input_argument;
     while (stream.firstScan != FirstScan::Complete && stream.status == 0 && mayBecomeHeader(stream)) pull(stream, INPUT_BLOCK_SIZE, ReadUntil::Scan);
     if (stream.status < 0) return stream.status;
     if (stream.firstScan == FirstScan::Pending || stream.firstScan == FirstScan::Rejected) return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
-    stream.header = Decoder::Jpeg::ParseHeader(stream.data);
-    if (!stream.header) return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
-    stream.downScale = param->down_scale;
+    std::optional<Decoder::Jpeg::Header> header = Decoder::Jpeg::ParseHeader(stream.data);
+    if (!header) return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
     JpegDecImageInfo localInfo{};
-    if (!fillImageInfo(*stream.header, stream.downScale, &localInfo)) return SCE_JPEG_DEC_ERROR_COEFFICIENT_MEMORY;
+    if (!fillImageInfo(*header, param->down_scale, &localInfo)) return SCE_JPEG_DEC_ERROR_COEFFICIENT_MEMORY;
     if (!GuestCopyOut_nid_no_patch(imageInfo, &localInfo, sizeof(localInfo))) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+    stream.header = std::move(header);
+    stream.downScale = param->down_scale;
+    cleanup.active = false;
     return 0;
 }
 
@@ -586,27 +599,39 @@ int32_t APS5_VABI sceJpegDecCreate(const JpegDecCreateParam* param, void* memory
     const auto address = reinterpret_cast<std::uintptr_t>(memoryAddress);
     if (address > UINTPTR_MAX - (HANDLE_ALIGNMENT - 1)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     const std::uintptr_t aligned = (address + HANDLE_ALIGNMENT - 1) & ~(HANDLE_ALIGNMENT - 1);
+    auto* context = reinterpret_cast<Context*>(aligned);
     {
         const int savedErrno = errno;
         const GuestArena::HostWrite handleGuard(handle, sizeof(void*));
-        const bool handleWritable = handleGuard.Open() && GuestWritable_nid_no_patch(handle, sizeof(void*));
+        const bool writable = handleGuard.Open() &&
+            GuestWritable_nid_no_patch(handle, sizeof(void*)) &&
+            GuestWritable_nid_no_patch(context, sizeof(Context));
         errno = savedErrno;
-        if (!handleWritable) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+        if (!writable) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     }
-    auto* context = reinterpret_cast<Context*>(aligned);
     Context prevContext{};
-    const bool hadPrevContext = GuestCopyIn_nid_no_patch(&prevContext, reinterpret_cast<const void*>(aligned), sizeof(prevContext));
+    const bool hadPrevContext = GuestCopyIn_nid_no_patch(&prevContext, context, sizeof(prevContext));
     Context localContext{};
     localContext.self = context;
     localContext.attribute = localParam.attribute;
     localContext.maxImageWidth = (localParam.max_image_width + 31) & ~std::uint32_t{31};
     localContext.rowBufferCapacity = (localContext.maxImageWidth + 16) * (localParam.attribute == ATTRIBUTE_CSC_ORDINARY ? 24 : 80);
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &localContext, sizeof(localContext))) {
+    const auto rollbackContext = [context, hadPrevContext, &prevContext] {
+        const Context& restore = hadPrevContext ? prevContext : Context{};
+        if (GuestCopyOut_nid_no_patch(context, &restore, sizeof(restore)) && hadPrevContext) return;
+        Context current{};
+        if (hadPrevContext && GuestCopyIn_nid_no_patch(&current, context, sizeof(current)) &&
+            std::memcmp(&current, &prevContext, sizeof(current)) == 0) {
+            return;
+        }
+        forgetStream(context);
+    };
+    if (!GuestCopyOut_nid_no_patch(context, &localContext, sizeof(localContext))) {
+        rollbackContext();
         return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     }
     if (!GuestCopyOut_nid_no_patch(handle, &context, sizeof(context))) {
-        const Context& restore = hadPrevContext ? prevContext : Context{};
-        GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &restore, sizeof(restore));
+        rollbackContext();
         return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     }
     forgetStream(context);

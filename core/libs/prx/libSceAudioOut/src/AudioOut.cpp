@@ -27,6 +27,7 @@
 #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
 #include "prx/libSceAudioOut/include/HostGain.hpp"
 #include "prx/libScePad/include/HostVolumeControl.hpp"
+#include "prx/libSceAudioOut/include/HostPause.hpp"
 #include "AudioOutShutdown.hpp"
 #include "AudioOut2PadMix.hpp"
 #include "prx/libScePad/include/PadState.hpp"
@@ -222,23 +223,29 @@ static SDL_AudioDeviceID openOutputDevice(const DeviceSettings& settings, SDL_Au
 static SDL_AudioDeviceID openVibrationDevice(const DeviceSettings& settings, SDL_AudioSpec& obtained, AudioOut2PadLayout& padLayout) {
     const int count = SDL_GetNumAudioDevices(0);
     if (count < 0) throw std::runtime_error(std::string("AudioOut: could not enumerate controller sound cards: ") + SDL_GetError());
+    std::string lastOpenError;
     for (int index = 0; index < count; ++index) {
         const char* name = SDL_GetAudioDeviceName(index, 0);
         if (!AudioOut2IsPadAudioDevice(name)) continue;
         const std::string controllerName(name);
         SDL_AudioSpec native{};
         if (SDL_GetAudioDeviceSpec(index, 0, &native) == 0 && native.channels != 0 && native.channels != AUDIO_OUT2_PAD_CHANNELS) continue;
-        padLayout = AudioOut2PadLayoutForDriver(SDL_GetCurrentAudioDriver());
+        const auto candidateLayout = AudioOut2PadLayoutForDriver(SDL_GetCurrentAudioDriver());
         SDL_AudioSpec desired{};
         desired.freq = static_cast<int>(settings.freq);
         desired.format = AUDIO_F32SYS;
-        desired.channels = static_cast<Uint8>(padLayout.channels);
+        desired.channels = static_cast<Uint8>(candidateLayout.channels);
         desired.samples = static_cast<Uint16>(settings.samplesNum);
         const auto device = SDL_OpenAudioDevice(controllerName.c_str(), 0, &desired, &obtained, 0);
-        if (device == 0) throw std::runtime_error(std::string("AudioOut: could not open the controller sound card: ") + SDL_GetError());
+        if (device == 0) {
+            lastOpenError = "AudioOut: could not open the controller sound card '" + controllerName + "': " + SDL_GetError();
+            continue;
+        }
+        padLayout = candidateLayout;
         SDL_PauseAudioDevice(device, 0);
         return device;
     }
+    if (!lastOpenError.empty()) throw std::runtime_error(lastOpenError);
     return 0;
 }
 
@@ -249,12 +256,14 @@ static void closeHostDevice(SDL_AudioDeviceID device) {
     }
 }
 
-static bool defaultOutputChanged(Port& port) {
+static bool defaultOutputChanged(Port& port, std::unique_lock<std::mutex>& lock) {
     if (port.defaultOutput.empty()) return false;
     const auto now = sceKernelGetProcessTime();
     if (now < port.nextDefaultOutputCheck) return false;
     port.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK_US;
+    lock.unlock();
     const auto current = SdlDefaultOutputDeviceName();
+    lock.lock();
     return !current.empty() && current != port.defaultOutput;
 }
 
@@ -302,7 +311,7 @@ static void reopenStoppedDevice(Port& port, std::unique_lock<std::mutex>& lock, 
     if (port.device == 0) {
         if (port.nextDeviceRetry == 0 || sceKernelGetProcessTime() < port.nextDeviceRetry) return;
     } else {
-        if (SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED && !defaultOutputChanged(port)) return;
+        if (SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED && !defaultOutputChanged(port, lock)) return;
         stopped = port.device;
         port.device = 0;
         port.spec = {};
@@ -481,13 +490,19 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
         port.hasVirtualHaptics = false;
     }
     if (data == nullptr) {
-        const std::uint64_t waitStart = sceKernelGetProcessTime();
-        while (SDL_GetQueuedAudioSize(port.device) > 0) {
-            if (sceKernelGetProcessTime() - waitStart > DRAIN_TIMEOUT_US) {
+        auto lastProgress = sceKernelGetProcessTime();
+        auto leastQueued = SDL_GetQueuedAudioSize(port.device);
+        while (leastQueued > 0) {
+            sleepUs(lock, DRAIN_SLEEP_US);
+            const auto queued = SDL_GetQueuedAudioSize(port.device);
+            const auto now = sceKernelGetProcessTime();
+            if (queued < leastQueued) {
+                leastQueued = queued;
+                lastProgress = now;
+            } else if (now - lastProgress > DRAIN_TIMEOUT_US) {
                 clearStalledQueue(port);
                 break;
             }
-            sleepUs(lock, DRAIN_SLEEP_US);
         }
         return;
     }
@@ -526,6 +541,8 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
         sleepUs(lock, DRAIN_SLEEP_US);
     }
 
+    std::vector<std::uint8_t> silence;
+    if (port.type != PORT_TYPE_VIBRATION) queueData = AudioOutSilenceWhilePaused(queueData, queueSize, silence);
     if (SDL_QueueAudio(port.device, queueData, queueSize) < 0) {
         throw std::runtime_error(std::string("SDL_QueueAudio: ") + SDL_GetError());
     }
@@ -612,8 +629,12 @@ static void openPortDevice(int index, std::unique_lock<std::mutex>& lock) {
     SDL_AudioDeviceID device = 0;
     try {
         if (vibration) {
-            if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
-            device = openVibrationDevice(deviceSettings(request), request.spec, request.padLayout);
+            try {
+                if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
+                device = openVibrationDevice(deviceSettings(request), request.spec, request.padLayout);
+            } catch (const std::runtime_error& error) {
+                std::fprintf(stderr, "[audioout] port %d: %s; vibration uses virtual output until the retry in %llu ms\n", index + 1, error.what(), static_cast<unsigned long long>(DEVICE_RETRY_US / 1000));
+            }
         } else {
             device = openOutputDevice(deviceSettings(request), request.spec, request.defaultOutput);
         }
@@ -701,7 +722,7 @@ int APS5_VABI sceAudioOutInit() {
     return 0;
 }
 
-int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, std::uint32_t param, std::uint64_t* generation) {
+int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, std::uint32_t param, std::uint64_t* generation, bool rejectHighFormat) {
     if (!portTypeValid(type)) {
         return -2144993270;
     }
@@ -710,6 +731,9 @@ int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, s
     }
     if (freq == 0) {
         return -2144993272;
+    }
+    if (rejectHighFormat && type == PORT_TYPE_MAIN && (param & ~0x700F0000u) > 7u) {
+        return SCE_AUDIO_OUT_ERROR_INVALID_FORMAT;
     }
 
     Format format = Format::Unknown;
@@ -731,7 +755,7 @@ int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, s
 }
 
 int APS5_VABI sceAudioOutOpen(int, int type, int, std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
-    return AudioOutOpen_nid_no_patch(type, len, freq, param, nullptr);
+    return AudioOutOpen_nid_no_patch(type, len, freq, param, nullptr, true);
 }
 
 int AudioOutClose_nid_no_patch(int handle, std::uint64_t generation) {
