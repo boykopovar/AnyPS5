@@ -697,7 +697,12 @@ std::size_t ShaderMemory::pageAtOrAfter(std::uint64_t base) const {
     return static_cast<std::size_t>(std::partition_point(pages.begin(), pages.end(), [base](const std::pair<std::uint64_t, Page*>& entry) { return entry.first < base; }) - pages.begin());
 }
 
+void ShaderMemory::LimitPages(std::function<bool(std::size_t bytes)> reserve) {
+    reservePage = std::move(reserve);
+}
+
 ShaderMemory::Page& ShaderMemory::addPage(std::size_t position, std::uint64_t base) {
+    if (reservePage && !reservePage(sizeof(Page))) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Budget);
     auto& pool = pagePool<Page>();
     if (pool.empty() && sharedPagePools()) {
         auto& shared = sharedPagePool<Page>();
@@ -1363,12 +1368,13 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.snapshotCurrent = &snapshotCurrent;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     try {
-        capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
+        capture = invocation != nullptr ? invocation->Capture(runtime, GuestMemory::RefusingWaits()) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
     } catch (...) {
         if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
         throw;
     }
     if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
+    if (capture == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     if (profile) {
         totals.captureNanoseconds += NanosecondsSince(started);
         totals.resolveNanoseconds += capture->sourceNanoseconds;
