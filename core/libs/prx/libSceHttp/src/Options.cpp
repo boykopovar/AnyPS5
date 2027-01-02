@@ -42,7 +42,13 @@ void AddHttpContext(int contextId) {
 void RemoveHttpContext(int contextId) {
     std::unique_lock lock(g_optionsMutex);
     g_contextAcceptEncodingGzip.erase(contextId);
-    if (g_contextAcceptEncodingGzip.empty()) g_objectOptions.clear();
+    if (g_contextAcceptEncodingGzip.empty()) {
+        g_objectOptions.clear();
+    } else {
+        std::erase_if(g_objectOptions, [contextId](const auto& entry) {
+            return entry.second.contextId == contextId;
+        });
+    }
     lock.unlock();
     RemoveHttpCookieJar(contextId);
 }
@@ -60,7 +66,10 @@ bool IsHttpContext(int contextId) {
 void AddHttpTemplate(int templateId, int contextId, std::string userAgent) {
     std::lock_guard lock(g_optionsMutex);
     HttpOptions options;
-    if (const auto context = g_contextAcceptEncodingGzip.find(contextId); context != g_contextAcceptEncodingGzip.end()) options.acceptEncodingGzip = context->second;
+    if (const auto context = g_contextAcceptEncodingGzip.find(contextId); context != g_contextAcceptEncodingGzip.end()) {
+        options.contextId = contextId;
+        options.acceptEncodingGzip = context->second;
+    }
     options.headers.emplace_back("User-Agent", std::move(userAgent));
     g_objectOptions[templateId] = std::move(options);
 }

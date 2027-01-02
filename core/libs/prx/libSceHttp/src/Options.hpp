@@ -19,6 +19,7 @@ struct HttpOptions {
     bool acceptEncodingGzip = false;
     bool delayBuildRequest = false;
     int epollId = -1;
+    int contextId = -1;
     HttpEpollHandle epoll = nullptr;
     void* epollArgument = nullptr;
     int proxyHttpConf = 0;
