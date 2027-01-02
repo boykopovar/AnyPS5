@@ -5,6 +5,7 @@
 
 namespace Icu {
 struct Converter;
+struct UnicodeString;
 struct LocaleByteSink;
 union Element {
     void* pointer;
@@ -96,7 +97,7 @@ int APS5_VABI _ZN6icu_6816LocaleKeyFactoryD0Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6824ICUResourceBundleFactoryD2Ev_nid_postfix();
 int APS5_VABI ucurr_getPluralName_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_26aHn8ffkHU_nid_no_patch();
-int APS5_VABI _ZNK6icu_6813UnicodeStringeqERKS0__nid_postfix();
+bool APS5_VABI _ZNK6icu_6813UnicodeStringeqERKS0__nid_postfix(const Icu::UnicodeString* self, const Icu::UnicodeString* other);
 int APS5_VABI sceIcuLegacyUnknown_2FzdaDz8zYg_nid_no_patch();
 int APS5_VABI _ZN6icu_6823UnicodeStringAppendableD2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EPKc_nid_postfix();
@@ -1208,7 +1209,7 @@ int APS5_VABI _ZN6icu_6823UnicodeStringAppendable15getAppendBufferEiiPDsiPi_nid_
 void APS5_VABI ucnv_getAliases_nid_postfix(const char* alias, const char** aliases, std::int32_t* error);
 int APS5_VABI _ZN6icu_6810UnicodeSet20ensureBufferCapacityEi_nid_postfix();
 int APS5_VABI _ZN6icu_6816ICULocaleService16registerInstanceEPNS_7UObjectERKNS_6LocaleEiiR10UErrorCode_nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeStringneERKS0__nid_postfix();
+bool APS5_VABI _ZNK6icu_6813UnicodeStringneERKS0__nid_postfix(const Icu::UnicodeString* self, const Icu::UnicodeString* other);
 APS5_VABI UVoidFunction* uprv_dlsym_func_nid_postfix(void* libHandle, const char* symbolName, std::int32_t* status);
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EED2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_689ErrorCodeD1Ev_nid_postfix();
