@@ -220,7 +220,7 @@ bool LayoutVisual(FontStringData& data, bool arabic) {
         if (arabic) {
             const int base = order[i];
             if (u_charDirection(static_cast<UChar32>(data.characters[base].characterCode)) != U_RIGHT_TO_LEFT ||
-                !std::equal(text.begin() + base, text.begin() + order[first] + 1, shaped.begin() + base)) continue;
+                !std::equal(shapeInput.begin() + base, shapeInput.begin() + order[first] + 1, shaped.begin() + base)) continue;
         }
         std::reverse(order.begin() + first, order.begin() + i + 1);
     }
