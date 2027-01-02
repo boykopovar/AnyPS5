@@ -508,7 +508,7 @@ void collectLaneValues(IrValue* source, std::uint32_t lane, std::uint32_t waveSi
             pending.push_back({value->Argument(1), throughPhi});
         } else if (value->IsPhi()) {
             for (std::size_t index = value->ArgumentCount(); index-- > 0;) pending.push_back({value->Argument(index), true});
-        } else if (!throughPhi) {
+        } else if (!throughPhi || value->Opcode() == IrOpcode::LoadSplitState) {
             out.failed = true;
         }
     }
