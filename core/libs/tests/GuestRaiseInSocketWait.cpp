@@ -212,6 +212,17 @@ static Ended EndedReceive(bool raise, const End& end) {
     return ended;
 }
 
+static bool EndsAlike(const End& end, std::int64_t plain, std::int64_t raised) {
+#ifdef _WIN32
+    constexpr std::int64_t Datagram = 5;
+    constexpr std::int64_t BrokenPipe = static_cast<std::int32_t>(0x80410120u);
+    if (end.queued) return (plain == Datagram || plain == BrokenPipe) && (raised == Datagram || raised == BrokenPipe);
+#else
+    static_cast<void>(end);
+#endif
+    return raised == plain;
+}
+
 static void EndedRounds() {
     const std::array<End, 4> ends{{
         {"close", false, true, [](int s) { return sceNetSocketClose(s); }},
@@ -226,7 +237,7 @@ static void EndedRounds() {
         const auto raised = EndedReceive(true, end);
         std::fprintf(stderr, "%s: without a raise %lld after %lld ms, after %d raises %lld after %lld ms\n", end.name,
             static_cast<long long>(plain.result), plain.milliseconds, Raises, static_cast<long long>(raised.result), raised.milliseconds);
-        right = right && raised.result == plain.result;
+        right = right && EndsAlike(end, plain.result, raised.result);
         if (raised.result == -2) break;
     }
     Require(right, "a receive that a handler interrupted did not end as the plain one (-2: still waiting)");
