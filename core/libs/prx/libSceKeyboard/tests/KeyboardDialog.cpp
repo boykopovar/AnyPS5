@@ -76,6 +76,42 @@ void IdleCapture(KeyboardInput& input, KeyboardData* data, bool ime) {
     Require(Read(data) == 0, "key releases reached the title twice");
 }
 
+void CaptureLocks(KeyboardInput& input, KeyboardData* data, bool ime, bool toggleBack) {
+    if (ime) ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    else OpenDialog();
+    input.UpdateCapture();
+    Require(Read(data) == 1, "capture did not release the keyboard");
+
+    auto send = [&](Uint32 type, SDL_Scancode key, Uint16 mods) {
+        auto event = Key(type, key);
+        event.key.keysym.mod = mods;
+        input.HandleEvent(event, Window);
+    };
+    send(SDL_KEYDOWN, SDL_SCANCODE_CAPSLOCK, KMOD_CAPS);
+    send(SDL_KEYUP, SDL_SCANCODE_CAPSLOCK, KMOD_CAPS);
+    if (toggleBack) {
+        send(SDL_KEYDOWN, SDL_SCANCODE_CAPSLOCK, 0);
+        send(SDL_KEYUP, SDL_SCANCODE_CAPSLOCK, 0);
+    }
+    const Uint16 mods = toggleBack ? 0 : KMOD_CAPS;
+    send(SDL_KEYDOWN, SDL_SCANCODE_LSHIFT, mods | KMOD_LSHIFT);
+    send(SDL_KEYDOWN, SDL_SCANCODE_A, mods | KMOD_LSHIFT);
+    Require(Read(data) == 0, "captured input reached the title");
+
+    if (ime) ImeSetHostTextSink_nid_no_patch(nullptr);
+    else ModalDialogReset_nid_postfix();
+    input.UpdateCapture();
+    KeyboardData state{};
+    Require(sceKeyboardReadState(KEYBOARD_HANDLE, &state) == KEYBOARD_OK && state.led == (toggleBack ? 0 : KEYBOARD_LED_CAPS_LOCK), "the title resumed with stale lock LEDs");
+    Require(state.connected && state.modifier_key == 0 && state.key_code[0] == 0, "captured keys survived dismissal");
+    Require(Read(data) == (toggleBack ? 0 : 1), "unexpected lock change count after dismissal");
+    if (!toggleBack) Require(data[0].led == state.led && data[0].modifier_key == 0 && data[0].key_code[0] == 0, "the lock change replayed a captured key");
+    input.UpdateCapture();
+    send(SDL_KEYUP, SDL_SCANCODE_A, mods | KMOD_LSHIFT);
+    send(SDL_KEYUP, SDL_SCANCODE_LSHIFT, mods);
+    Require(Read(data) == 0, "key releases repeated the lock change");
+}
+
 void IgnoredHostInput(KeyboardInput& input, KeyboardData* data) {
     ImeSetHostTextSink_nid_no_patch(&IgnoreText);
     input.UpdateCapture();
@@ -108,6 +144,13 @@ int main(int argc, char**) {
     ModalDialogSetPresenter_nid_postfix(true);
     IdleCapture(input, data, false);
     IdleCapture(input, data, true);
+    for (bool ime : {false, true}) {
+        CaptureLocks(input, data, ime, true);
+        CaptureLocks(input, data, ime, false);
+        input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_CAPSLOCK), Window);
+        input.HandleEvent(Key(SDL_KEYUP, SDL_SCANCODE_CAPSLOCK), Window);
+        Require(Read(data) == 2 && data[1].led == 0, "normal lock key input did not resume");
+    }
 
     input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_B), Window);
     Require(Read(data) == 1 && data[0].key_code[0] == 0x05, "a key press did not reach the title without a dialog");

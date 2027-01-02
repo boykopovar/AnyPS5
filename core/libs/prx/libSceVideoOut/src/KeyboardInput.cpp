@@ -13,6 +13,12 @@ void KeyboardInput::UpdateCapture() {
         KeyboardInputEvent input{};
         input.resetKeys = true;
         KeyboardPublishInput_nid_postfix(input);
+    } else if (!captured && capturedLeds) {
+        KeyboardInputEvent input{};
+        input.ledOnly = true;
+        input.led = *capturedLeds;
+        capturedLeds.reset();
+        KeyboardPublishInput_nid_postfix(input);
     }
     suspended = captured;
 }
@@ -25,13 +31,17 @@ void KeyboardInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
         case SDL_KEYUP:
             if (event.key.windowID != windowId || !focused) return;
             UpdateCapture();
-            if (suspended || event.key.repeat != 0) return;
+            if (event.key.repeat != 0) return;
             if (event.key.keysym.scancode <= SDL_SCANCODE_UNKNOWN || event.key.keysym.scancode > SDL_SCANCODE_RGUI) return;
             input.keyCode = static_cast<std::uint16_t>(event.key.keysym.scancode);
             input.pressed = event.type == SDL_KEYDOWN;
             if ((event.key.keysym.mod & KMOD_NUM) != 0) input.led |= KEYBOARD_LED_NUM_LOCK;
             if ((event.key.keysym.mod & KMOD_CAPS) != 0) input.led |= KEYBOARD_LED_CAPS_LOCK;
             if ((event.key.keysym.mod & KMOD_SCROLL) != 0) input.led |= KEYBOARD_LED_SCROLL_LOCK;
+            if (suspended) {
+                capturedLeds = input.led;
+                return;
+            }
             break;
         case SDL_WINDOWEVENT:
             if (event.window.windowID != windowId) return;
@@ -45,6 +55,7 @@ void KeyboardInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
             } else if (event.window.event == SDL_WINDOWEVENT_CLOSE) {
                 focused = false;
                 input.connectionChange = true;
+                capturedLeds.reset();
                 input.connected = false;
             } else {
                 return;

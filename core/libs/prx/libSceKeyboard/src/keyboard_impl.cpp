@@ -281,7 +281,8 @@ void Publish(const KeyboardInputEvent& event) {
     } else if (!connected) {
         return;
     }
-    const bool ledChanged = event.keyCode != 0 && led != event.led;
+    const bool ledChanged = (event.keyCode != 0 || event.ledOnly) && led != event.led;
+    if (event.ledOnly && !ledChanged) return;
     if (ledChanged) led = event.led;
     if (!opened) return;
     if (event.resetKeys) clearKeys();
