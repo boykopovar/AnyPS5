@@ -18,10 +18,8 @@ void PublishPreedit(const char* text, std::size_t size, std::int32_t start, std:
     length = 0;
     for (const char32_t point : ImeHostText::DecodeUtf8Lenient(text, size, true)) {
         if (unit >= endUnit) break;
-        if (!ImeHostText::IsControl(point)) {
-            if (unit < firstUnit) ++start;
-            else ++length;
-        }
+        if (unit < firstUnit) ++start;
+        else ++length;
         unit += point >= 0x10000 ? 2 : 1;
     }
 #endif
