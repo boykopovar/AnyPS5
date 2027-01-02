@@ -463,6 +463,25 @@ void* heapAllocation(std::size_t bytes, TAllocate allocate) {
 
 extern "C" {
 
+static bool MaterializeArchivedDescriptor(int descriptor) {
+    AppArchiveNode node{};
+    std::uint64_t position = 0;
+    if (!AppArchiveDescriptor_nid_no_patch(descriptor, &node, &position)) return true;
+    const int source = AppArchiveMaterialize_nid_no_patch(node, 0, node.Size);
+#ifdef _WIN32
+    const bool moved = ::_lseeki64(source, static_cast<std::int64_t>(position), SEEK_SET) >= 0 && ::_dup2(source, descriptor) == 0;
+    const int error = errno;
+    ::_close(source);
+#else
+    const bool moved = ::lseek(source, static_cast<off_t>(position), SEEK_SET) >= 0 && ::dup2(source, descriptor) >= 0;
+    const int error = errno;
+    ::close(source);
+#endif
+    if (!moved) { errno = GuestErrnoFromHost_nid_no_patch(error); return false; }
+    AppArchiveAttachMaterialized_nid_no_patch(descriptor, node);
+    return true;
+}
+
 FileStream* APS5_VABI fdopen_nid_postfix(int descriptor, const char* mode) {
     if (!mode) { errno = 22; return nullptr; }
     std::string modeText;
@@ -470,7 +489,7 @@ FileStream* APS5_VABI fdopen_nid_postfix(int descriptor, const char* mode) {
     const auto parsed = ParseFileMode(modeText);
     if (!parsed) { errno = 22; return nullptr; }
     if (descriptor < 0) return nullptr;
-    AppArchiveRefuseDescriptor_nid_no_patch(descriptor, "fdopen");
+    if (!MaterializeArchivedDescriptor(descriptor)) return nullptr;
     try {
         auto nativeMode = parsed->native;
         std::erase(nativeMode, 'x');

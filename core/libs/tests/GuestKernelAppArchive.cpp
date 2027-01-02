@@ -626,7 +626,6 @@ void Refusals() {
     Directories();
     const int fd = sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
     Check(fd >= 0);
-    Check(NotImplemented([fd] { (void)fdopen_nid_postfix(fd, "r"); }));
     Check(flock_nid_postfix(fd, 1) == 0 && flock_nid_postfix(fd, 8) == 0);
     Check(_fstatfs_nid_postfix(fd, nullptr) == -1 && *__error_nid_postfix() == 14);
     Check(ftruncate_nid_postfix(fd, 0) == -1 && *__error_nid_postfix() == 22);
