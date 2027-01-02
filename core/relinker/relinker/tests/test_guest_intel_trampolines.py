@@ -16,6 +16,8 @@ EXTRQ_SITE = bytes.fromhex("66 0f 78 c0 07 03")
 SHORT_EXTRQ = bytes.fromhex("66 0f 79 c1")
 ISLAND_ENTRY = bytes.fromhex("74 02 eb 04")
 ISLAND_SITE = ISLAND_ENTRY + SHORT_EXTRQ + bytes.fromhex("48 83 c0 01") * 4
+SHORT_TLS_LOAD = bytes.fromhex("64 48 8b 00")
+CLZERO = bytes.fromhex("0f 01 fc")
 CASES = (("plain", PLAIN_SITE), ("stub", SITE), ("rip", RIP_SITE), ("symbolic", SITE), ("extrq", EXTRQ_SITE), ("island", ISLAND_SITE))
 
 
@@ -142,6 +144,75 @@ def check_island(read, site_address):
     assert jump + len(SHORT_EXTRQ) in continuations, body.hex()
 
 
+def short_tls_fixture(amd_only, skipped, guest):
+    code = SHORT_TLS_LOAD + amd_only
+    if skipped:
+        code = bytes((0x85, 0xFF, 0x74, len(code))) + code
+    code += bytes.fromhex("48 83 c0 01") * 4 + b"\xc3"
+    if guest:
+        image = guest_fixture(PLAIN_SITE)
+        struct.pack_into("<H", image, 56, 4)
+        header, offset = 232, 0x400
+        tls = (0x900, 0x2300)
+    else:
+        image = main_fixture()
+        header, offset = 176, 0x4000
+        tls = (0x4700, 0x4700)
+    image[offset:offset + 0x100] = code.ljust(0x100, b"\x90")
+    struct.pack_into("<IIQQQQQQ", image, header, 7, 4, tls[0], tls[1], tls[1], 0x10, 0x10, 0x10)
+    return image
+
+
+def jump_targets(read, address, size):
+    body = read(address, size)
+    return [address + at + 5 + struct.unpack_from("<i", body, at + 1)[0]
+            for at in range(size - 4) if body[at] == 0xE9]
+
+
+def check_short_tls(data, amd_only, skipped):
+    sections = pe_sections(data)
+    read = lambda address, size: pe_bytes_at(data, sections, address, size)
+    bounds = {name: (rva, rva + size) for name, rva, size, _, _ in sections}
+    inside = lambda name, address: bounds[name][0] <= address < bounds[name][1]
+    code = next(rva for name, rva, _, _, flags in sections if name.startswith(b".elf") and flags & 0x20000000)
+    access = code + (4 if skipped else 0)
+    instruction = access + len(SHORT_TLS_LOAD)
+    patched = read(access, 5)
+    assert patched[0] == 0xE9, patched.hex()
+    tls_stub = access + 5 + struct.unpack_from("<i", patched, 1)[0]
+    assert inside(b".gtcode", tls_stub), hex(tls_stub)
+    targets = jump_targets(read, tls_stub, bounds[b".gtcode"][1] - tls_stub)
+    stubs = [target for target in targets if inside(b".amdstub", target)]
+    for target in targets:
+        if code < target < code + 0x40 and read(target, 1) == b"\xe9":
+            stubs += [stub for stub in jump_targets(read, target, 5) if inside(b".amdstub", stub)]
+    assert len(stubs) == 1, ([hex(target) for target in targets], read(code, 0x20).hex())
+    returns = jump_targets(read, stubs[0], min(160, bounds[b".amdstub"][1] - stubs[0]))
+    assert any(instruction + len(amd_only) <= target <= code + 0x20 for target in returns), [hex(target) for target in returns]
+
+
+def check_short_tls_before_trampolines(relinker, work):
+    for guest in (False, True):
+        for name, amd_only in (("clzero", CLZERO), ("extrq register", SHORT_EXTRQ), ("extrq", EXTRQ_SITE), ("insertq", SITE)):
+            for skipped in (False, True):
+                case = work / "short-tls" / f"{guest}-{name}-{skipped}"
+                case.mkdir(parents=True)
+                source = case / "input.elf"
+                output = case / "output.exe"
+                arguments = [str(relinker), "--to-intel", "--windows"]
+                if guest:
+                    (case / "sce_module").mkdir()
+                    (case / "sce_module" / "sample.prx").write_bytes(short_tls_fixture(amd_only, skipped, True))
+                    source.write_bytes(main_fixture())
+                else:
+                    arguments.append("--skip-sce-module")
+                    source.write_bytes(short_tls_fixture(amd_only, skipped, False))
+                result = subprocess.run(arguments + [str(source), str(output)], capture_output=True, text=True, timeout=30)
+                assert result.returncode == 0, f"a short TLS access before {name} was not converted: guest module {guest}, skipped {skipped}: {result.stderr}"
+                module = case / "app0" / "sce_module" / "sample.prx.guest.prx" if guest else output
+                check_short_tls(module.read_bytes(), amd_only, skipped)
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-guest-intel-") as directory:
@@ -192,6 +263,7 @@ def main():
                 else:
                     for site_address in site_addresses:
                         assert read(site_address, len(SITE)) == PLAIN_SITE
+        check_short_tls_before_trampolines(relinker, work)
     print("Guest Intel trampoline integration tests passed")
 
 

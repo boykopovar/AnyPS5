@@ -25,6 +25,7 @@ constexpr std::size_t First = 0x20;
 constexpr std::size_t TargetOffset = 6;
 
 const Bytes FsLoad{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+const Bytes ShortFsLoad{0x64, 0x48, 0x8b, 0x00};
 const Bytes AddRax{0x48, 0x83, 0xc0, 0x01};
 const Bytes Clzero{0x0f, 0x01, 0xfc};
 const Bytes ExtrqRegister{0x66, 0x0f, 0x79, 0xc1};
@@ -41,6 +42,15 @@ Bytes functionWithShortTarget(const Bytes& instruction) {
     Bytes code{0x85, 0xff, 0x74, 0x02, 0x31, 0xc0};
     append(code, instruction);
     append(code, FsLoad);
+    for (int index = 0; index < 4; ++index) append(code, AddRax);
+    code.push_back(0xc3);
+    return code;
+}
+
+Bytes functionWithShortAccess(const Bytes& instruction) {
+    Bytes code{0x85, 0xff, 0x74, static_cast<std::uint8_t>(ShortFsLoad.size() + instruction.size())};
+    append(code, ShortFsLoad);
+    append(code, instruction);
     for (int index = 0; index < 4; ++index) append(code, AddRax);
     code.push_back(0xc3);
     return code;
@@ -79,10 +89,10 @@ struct Converted {
     std::uint32_t CodeRva = 0;
     std::uint32_t GtCodeRva = 0;
     std::size_t GtCodeSize = 0;
+    Bytes GtCode;
 };
 
-Converted convert(const Bytes& instruction, const bool withUnwind, const bool toIntel) {
-    const auto function = functionWithShortTarget(instruction);
+Converted convert(const Bytes& function, const bool withUnwind, const bool toIntel) {
     auto bytes = elf(function, withUnwind);
     std::vector<Domain::ProgramHeader> headers{
         {1, 5, FileAt, CodeAt, CodeAt, CodeSize, CodeSize, 0x1000},
@@ -100,8 +110,8 @@ Converted convert(const Bytes& instruction, const bool withUnwind, const bool to
     auto sections = Elfpatcher::Windows::WindowsLoadImage(image).TakeSections();
     auto nextRva = image.GetEndRva();
     std::vector<std::uint32_t> relocations;
-    (void)Elfpatcher::Windows::WindowsTlsBuilder().Build(bytes, headers, image, sections, relocations, nextRva);
     Elfpatcher::Windows::WindowsTrampolineBuilder().Build(sites, image, sections, nextRva);
+    (void)Elfpatcher::Windows::WindowsTlsBuilder().Build(bytes, headers, image, sections, relocations, nextRva);
 
     Converted result;
     result.CodeRva = image.GetRva(CodeAt, CodeSize);
@@ -115,13 +125,15 @@ Converted convert(const Bytes& instruction, const bool withUnwind, const bool to
     if (gtcode != sections.end()) {
         result.GtCodeRva = gtcode->Rva;
         result.GtCodeSize = gtcode->Data.size();
+        result.GtCode = gtcode->Data;
     }
     return result;
 }
 
 void verifyCase(const std::string& label, const Bytes& instruction, const bool withUnwind) {
-    const auto plain = convert(instruction, withUnwind, false);
-    const auto intel = convert(instruction, withUnwind, true);
+    const auto function = functionWithShortTarget(instruction);
+    const auto plain = convert(function, withUnwind, false);
+    const auto intel = convert(function, withUnwind, true);
     const auto siteAt = First + TargetOffset;
     const auto accessAt = siteAt + instruction.size();
     const auto islandAt = accessAt + FsLoad.size() + 2 * AddRax.size();
@@ -138,11 +150,37 @@ void verifyCase(const std::string& label, const Bytes& instruction, const bool w
     require(accessBytes != FsLoad && accessBytes[0] == 0xe9 && intel.GtCodeSize != 0, label + ": the fs: access behind the short instruction was not rewritten");
     for (std::size_t pad = 5; pad < FsLoad.size(); ++pad)
         require(accessBytes[pad] == 0x90, label + ": the rewritten fs: access tail is not NOP-padded");
-    const auto disp = static_cast<std::int32_t>(Io::ReadU32(intel.Code, accessAt + 1));
-    const auto target = static_cast<std::int64_t>(intel.CodeRva + accessAt + 5) + disp;
-    require(target >= static_cast<std::int64_t>(intel.GtCodeRva) && target < static_cast<std::int64_t>(intel.GtCodeRva + intel.GtCodeSize),
+    const auto stubOffset = [&](const Converted& converted) {
+        const auto disp = static_cast<std::int32_t>(Io::ReadU32(converted.Code, accessAt + 1));
+        return static_cast<std::int64_t>(converted.CodeRva + accessAt + 5) + disp - static_cast<std::int64_t>(converted.GtCodeRva);
+    };
+    require(stubOffset(intel) >= 0 && stubOffset(intel) < static_cast<std::int64_t>(intel.GtCodeSize),
             label + ": the rewritten fs: access does not jump into .gtcode");
-    require(accessBytes == plainAccessBytes, label + ": the rewritten fs: access differs from the run without --to-intel");
+    require(stubOffset(intel) == stubOffset(plain), label + ": the rewritten fs: access jumps to another stub than without --to-intel");
+}
+
+void verifyShortAccess(const std::string& label, const Bytes& instruction, const bool withUnwind) {
+    const auto intel = convert(functionWithShortAccess(instruction), withUnwind, true);
+    const auto accessAt = First + 4;
+    const auto islandAt = accessAt + ShortFsLoad.size() + instruction.size() + 2 * AddRax.size();
+    require(intel.Code[accessAt] == 0xe9 && intel.GtCodeSize != 0, label + ": the short fs: access in front of it was not rewritten");
+    require(intel.Code[islandAt] == 0xe9, label + ": it got no island behind a short fs: access");
+    const auto stubAt = static_cast<std::int64_t>(intel.CodeRva + accessAt + 5) + static_cast<std::int32_t>(Io::ReadU32(intel.Code, accessAt + 1)) - static_cast<std::int64_t>(intel.GtCodeRva);
+    require(stubAt >= 0 && stubAt < static_cast<std::int64_t>(intel.GtCodeSize), label + ": the short fs: access does not jump into .gtcode");
+    bool reachesIsland = false;
+    for (auto at = static_cast<std::size_t>(stubAt); at + 5 <= intel.GtCode.size(); ++at)
+        reachesIsland |= intel.GtCode[at] == 0xe9 && static_cast<std::int64_t>(intel.GtCodeRva + at + 5) + static_cast<std::int32_t>(Io::ReadU32(intel.GtCode, at + 1)) == static_cast<std::int64_t>(intel.CodeRva + islandAt);
+    require(reachesIsland, label + ": the stub of the short fs: access does not lead to the island");
+}
+
+void movesShortJumpBehindShortFsAccessWithoutUnwind() {
+    verifyShortAccess("3-byte CLZERO without unwind data", Clzero, false);
+    verifyShortAccess("4-byte EXTRQ without unwind data", ExtrqRegister, false);
+}
+
+void movesShortJumpBehindShortFsAccessWithUnwind() {
+    verifyShortAccess("3-byte CLZERO with unwind data", Clzero, true);
+    verifyShortAccess("4-byte EXTRQ with unwind data", ExtrqRegister, true);
 }
 
 void rewritesFsAccessBehindThreeByteIslandWithoutUnwind() {
@@ -166,6 +204,8 @@ void rewritesFsAccessBehindFourByteIslandWithUnwindControl() {
 int main() {
     int failed = 0;
     const std::pair<const char*, void (*)()> tests[]{
+        {"movesShortJumpBehindShortFsAccessWithoutUnwind", movesShortJumpBehindShortFsAccessWithoutUnwind},
+        {"movesShortJumpBehindShortFsAccessWithUnwind", movesShortJumpBehindShortFsAccessWithUnwind},
         {"rewritesFsAccessBehindThreeByteIslandWithoutUnwind", rewritesFsAccessBehindThreeByteIslandWithoutUnwind},
         {"rewritesFsAccessBehindFourByteIslandWithoutUnwind", rewritesFsAccessBehindFourByteIslandWithoutUnwind},
         {"rewritesFsAccessBehindThreeByteIslandWithUnwindControl", rewritesFsAccessBehindThreeByteIslandWithUnwindControl},
