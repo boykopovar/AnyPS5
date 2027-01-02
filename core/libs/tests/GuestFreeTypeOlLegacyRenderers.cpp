@@ -151,6 +151,8 @@ struct GuardMemory {
     static_assert(sizeof(Header) <= Prefix);
 
     long broken = 0;
+    std::size_t liveAllocs = 0;
+    std::size_t allocCount = 0;
     long failSize = 0;
     bool failOnce = false;
     void (*reenter)(void*) = nullptr;
@@ -202,6 +204,8 @@ struct GuardMemory {
         std::memcpy(block, &header, sizeof(header));
         std::memset(block + sizeof(header), 0xAB, Prefix - sizeof(header));
         std::memset(block + Prefix + bytes, 0xCD, Suffix);
+        ++state->liveAllocs;
+        ++state->allocCount;
         return block + Prefix;
     }
 
@@ -209,6 +213,8 @@ struct GuardMemory {
         if (!pointer) return;
         auto* state = static_cast<GuardMemory*>(memory->user);
         Check(*state, pointer, "free");
+        REQUIRE(state->liveAllocs > 0);
+        --state->liveAllocs;
         std::free(static_cast<unsigned char*>(pointer) - Prefix);
     }
 
@@ -241,6 +247,7 @@ struct GuardedLibraries {
     ~GuardedLibraries() {
         REQUIRE(FT_Done_Library(guest.host) == 0);
         REQUIRE(memory.broken == 0);
+        REQUIRE(memory.liveAllocs == 0);
     }
 };
 
@@ -1524,12 +1531,211 @@ static void TestGuestSelection() {
     }
 }
 
+static void TestRaster5OriginAndErrorCleanup() {
+    auto allocOwnedBitmap = [](FT_Library library, FT_GlyphSlotRec& slot, long bytes) {
+        FT_Memory memory = library->memory;
+        slot.bitmap.buffer = static_cast<unsigned char*>(memory->alloc(memory, bytes));
+        REQUIRE(slot.bitmap.buffer != nullptr);
+        slot.internal->flags |= FT_GLYPH_OWN_BITMAP;
+        return slot.bitmap.buffer;
+    };
+    {
+        GuardedLibraries libraries;
+        libraries.memory.failSize = 16384;
+        sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+        FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+        OutlineData data = Square();
+        const OutlineData original = data;
+        FT_Vector origin{64, -128};
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, data, internal);
+        unsigned char* existing = allocOwnedBitmap(libraries.guest.host, slot, 4);
+        const std::size_t liveBefore = libraries.memory.liveAllocs;
+        REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, &origin) == FT_Err_Out_Of_Memory);
+        libraries.memory.failSize = 0;
+        REQUIRE(slot.format == FT_GLYPH_FORMAT_OUTLINE);
+        REQUIRE(slot.bitmap.buffer == existing);
+        REQUIRE((slot.internal->flags & FT_GLYPH_OWN_BITMAP) != 0);
+        REQUIRE(libraries.memory.liveAllocs == liveBefore);
+        for (int index = 0; index < original.pointCount; ++index) {
+            REQUIRE(data.points[index].x == original.points[index].x);
+            REQUIRE(data.points[index].y == original.points[index].y);
+        }
+        REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+    }
+    GuardedLibraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+    OutlineData data = Square();
+    const OutlineData original = data;
+    FT_Vector origin{64, -128};
+    int firstLeft = 0;
+    int firstTop = 0;
+    std::uint64_t firstHash = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, data, internal);
+        REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, &origin) == 0);
+        REQUIRE(slot.format == FT_GLYPH_FORMAT_BITMAP);
+        REQUIRE(slot.bitmap_left == 2);
+        REQUIRE(slot.bitmap_top == 5);
+        for (int index = 0; index < original.pointCount; ++index) {
+            REQUIRE(data.points[index].x == original.points[index].x);
+            REQUIRE(data.points[index].y == original.points[index].y);
+        }
+        if (attempt == 0) {
+            firstLeft = slot.bitmap_left;
+            firstTop = slot.bitmap_top;
+            firstHash = BitmapHash(slot.bitmap);
+        } else {
+            REQUIRE(slot.bitmap_left == firstLeft);
+            REQUIRE(slot.bitmap_top == firstTop);
+            REQUIRE(BitmapHash(slot.bitmap) == firstHash);
+        }
+        REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+    }
+    {
+        OutlineData refData = Square();
+        FT_Vector refOrigin = original.points[0];
+        FT_GlyphSlot_InternalRec refInternal{};
+        FT_GlyphSlotRec refSlot = MakeSlot(libraries.guest.host, refData, refInternal);
+        REQUIRE(renderer->clazz->render_glyph(renderer, &refSlot, FT_RENDER_MODE_NORMAL, &refOrigin) == 0);
+        const unsigned refWidth = refSlot.bitmap.width;
+        const unsigned refRows = refSlot.bitmap.rows;
+        const unsigned refPitch = refSlot.bitmap.pitch;
+        const int refLeft = refSlot.bitmap_left;
+        const int refTop = refSlot.bitmap_top;
+        const std::uint64_t refHash = BitmapHash(refSlot.bitmap);
+        REQUIRE(FT_Bitmap_Done(libraries.guest.host, &refSlot.bitmap) == 0);
+
+        FT_Vector* aliasedOrigin = &data.points[0];
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, data, internal);
+        REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, aliasedOrigin) == 0);
+        REQUIRE(slot.format == FT_GLYPH_FORMAT_BITMAP);
+        REQUIRE(slot.bitmap.width == refWidth);
+        REQUIRE(slot.bitmap.rows == refRows);
+        REQUIRE(slot.bitmap.pitch == refPitch);
+        REQUIRE(slot.bitmap_left == refLeft);
+        REQUIRE(slot.bitmap_top == refTop);
+        REQUIRE(BitmapHash(slot.bitmap) == refHash);
+        for (int index = 0; index < original.pointCount; ++index) {
+            REQUIRE(data.points[index].x == original.points[index].x);
+            REQUIRE(data.points[index].y == original.points[index].y);
+        }
+        REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+    }
+    {
+        OutlineData minData = Square();
+        const OutlineData minOriginal = minData;
+        const FT_Pos posMin = std::numeric_limits<FT_Pos>::min();
+        FT_Vector minOrigin{posMin, posMin};
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, minData, internal);
+        const FT_Error error = renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, &minOrigin);
+        REQUIRE(error == 0 || error == FT_Err_Raster_Overflow);
+        for (int index = 0; index < minOriginal.pointCount; ++index) {
+            REQUIRE(minData.points[index].x == minOriginal.points[index].x);
+            REQUIRE(minData.points[index].y == minOriginal.points[index].y);
+        }
+        if (error == 0) {
+            REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+        } else {
+            REQUIRE(slot.bitmap.buffer == nullptr);
+            REQUIRE((slot.internal->flags & FT_GLYPH_OWN_BITMAP) == 0);
+        }
+    }
+    {
+        OutlineData oversized{};
+        oversized.points[0] = {0, 0};
+        oversized.points[1] = {16384 * 64, 0};
+        oversized.points[2] = {0, 2 * 64};
+        oversized.pointCount = 3;
+        oversized.contours[0] = 2;
+        oversized.contourCount = 1;
+        for (int index = 0; index < 3; ++index) oversized.tags[index] = FT_CURVE_TAG_ON;
+        const OutlineData oversizedOriginal = oversized;
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, oversized, internal);
+        unsigned char* existing = allocOwnedBitmap(libraries.guest.host, slot, 4);
+        const std::size_t liveBefore = libraries.memory.liveAllocs;
+        REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, &origin) == FT_Err_Raster_Overflow);
+        REQUIRE(slot.format == FT_GLYPH_FORMAT_OUTLINE);
+        REQUIRE(slot.bitmap.buffer == existing);
+        REQUIRE((slot.internal->flags & FT_GLYPH_OWN_BITMAP) != 0);
+        REQUIRE(libraries.memory.liveAllocs == liveBefore);
+        for (int index = 0; index < oversizedOriginal.pointCount; ++index) {
+            REQUIRE(oversized.points[index].x == oversizedOriginal.points[index].x);
+            REQUIRE(oversized.points[index].y == oversizedOriginal.points[index].y);
+        }
+        REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+    }
+    {
+        OutlineData failing = Square();
+        const OutlineData failingOriginal = failing;
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, failing, internal);
+        const std::size_t liveBefore = libraries.memory.liveAllocs;
+        allocOwnedBitmap(libraries.guest.host, slot, 4);
+        libraries.memory.failSize = 48;
+        libraries.memory.failOnce = true;
+        REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, &origin) == FT_Err_Out_Of_Memory);
+        REQUIRE(slot.format == FT_GLYPH_FORMAT_OUTLINE);
+        REQUIRE(slot.bitmap.buffer == nullptr);
+        REQUIRE((slot.internal->flags & FT_GLYPH_OWN_BITMAP) == 0);
+        REQUIRE(libraries.memory.liveAllocs == liveBefore);
+        for (int index = 0; index < failingOriginal.pointCount; ++index) {
+            REQUIRE(failing.points[index].x == failingOriginal.points[index].x);
+            REQUIRE(failing.points[index].y == failingOriginal.points[index].y);
+        }
+    }
+    {
+        std::vector<FT_Vector> points;
+        std::vector<unsigned char> tags;
+        std::vector<unsigned short> contours;
+        for (unsigned index = 0; index < 2048; ++index) {
+            points.push_back({0, 0});
+            points.push_back({64, 0});
+            points.push_back({64, 64});
+            points.push_back({0, 64});
+            tags.insert(tags.end(), 4, FT_CURVE_TAG_ON);
+            contours.push_back(static_cast<unsigned short>(points.size() - 1));
+        }
+        const std::vector<FT_Vector> originalPoints = points;
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot{};
+        slot.internal = &internal;
+        slot.library = libraries.guest.host;
+        slot.format = FT_GLYPH_FORMAT_OUTLINE;
+        slot.outline.n_points = static_cast<short>(points.size());
+        slot.outline.n_contours = static_cast<short>(contours.size());
+        slot.outline.points = points.data();
+        slot.outline.tags = tags.data();
+        slot.outline.contours = contours.data();
+        const std::size_t liveBefore = libraries.memory.liveAllocs;
+        allocOwnedBitmap(libraries.guest.host, slot, 4);
+        const std::size_t allocsBefore = libraries.memory.allocCount;
+        REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, &origin) == FT_Err_Invalid_Outline);
+        REQUIRE(slot.format == FT_GLYPH_FORMAT_OUTLINE);
+        REQUIRE(slot.bitmap.buffer == nullptr);
+        REQUIRE((slot.internal->flags & FT_GLYPH_OWN_BITMAP) == 0);
+        REQUIRE(libraries.memory.allocCount > allocsBefore);
+        REQUIRE(libraries.memory.liveAllocs == liveBefore);
+        for (std::size_t index = 0; index < originalPoints.size(); ++index) {
+            REQUIRE(points[index].x == originalPoints[index].x);
+            REQUIRE(points[index].y == originalPoints[index].y);
+        }
+    }
+    REQUIRE(libraries.memory.broken == 0);
+}
+
 int main() {
     TestRecords();
     TestNullArguments();
     TestGuestSelection();
     TestRendering();
     TestRaster5Guard();
+    TestRaster5OriginAndErrorCleanup();
     TestRaster5Limits();
     TestRaster5SpanEdges();
     TestSpanArithmetic();

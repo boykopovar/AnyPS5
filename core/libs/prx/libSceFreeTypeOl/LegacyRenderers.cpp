@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <mutex>
 #include <new>
+#include <type_traits>
 #include <unordered_map>
 
 extern "C" {
@@ -664,6 +665,9 @@ static FT_Error
     FT_Memory    memory;
 
     FT_Raster_Params  params;
+    FT_Vector         saved_origin = { 0, 0 };
+    FT_Bool           have_translated_origin = FALSE;
+    FT_Bool           have_buffer = FALSE;
 
 
     if ( slot->format != render->glyph_format )
@@ -680,7 +684,11 @@ static FT_Error
 
 
     if ( origin )
-      FT_Outline_Translate( outline, origin->x, origin->y );
+    {
+      saved_origin = *origin;
+      FT_Outline_Translate( outline, saved_origin.x, saved_origin.y );
+      have_translated_origin = TRUE;
+    }
 
 
     FT_Outline_Get_CBox( outline, &cbox );
@@ -772,6 +780,7 @@ static FT_Error
     if ( FT_ALLOC_MULT( bitmap->buffer, pitch, height ) )
       goto Exit;
 
+    have_buffer = TRUE;
     slot->internal->flags |= FT_GLYPH_OWN_BITMAP;
 
 
@@ -796,8 +805,23 @@ static FT_Error
     slot->format      = FT_GLYPH_FORMAT_BITMAP;
     slot->bitmap_left = (FT_Int)( cbox.xMin >> 6 );
     slot->bitmap_top  = (FT_Int)( cbox.yMax >> 6 );
+    have_buffer       = FALSE;
 
   Exit:
+    if ( have_translated_origin )
+    {
+      const FT_Pos undo_x = static_cast<FT_Pos>(
+          -static_cast<std::make_unsigned_t<FT_Pos>>( saved_origin.x ) );
+      const FT_Pos undo_y = static_cast<FT_Pos>(
+          -static_cast<std::make_unsigned_t<FT_Pos>>( saved_origin.y ) );
+      FT_Outline_Translate( outline, undo_x, undo_y );
+    }
+    if ( have_buffer )
+    {
+      FT_FREE( bitmap->buffer );
+      slot->internal->flags &= ~FT_GLYPH_OWN_BITMAP;
+    }
+
     return error;
   }
 
