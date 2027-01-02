@@ -15,6 +15,9 @@
 #include FT_PARAMETER_TAGS_H
 #include <freetype/ftgxval.h>
 #include <freetype/ftotval.h>
+#ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
+#include <freetype/internal/ftobjs.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -29,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 using namespace FreeType;
@@ -36,6 +40,15 @@ using namespace FreeType;
 static_assert(sizeof(FT_Bool) == 1 && sizeof(FT_Int) == 4 && sizeof(FT_UInt) == 4);
 
 namespace {
+
+bool OwnsModule([[maybe_unused]] FT_Library library, [[maybe_unused]] FT_Module module) {
+#ifdef ANYPS5_FREETYPE_SYSTEM_DEPS
+    return false;
+#else
+    const auto end = library->modules + library->num_modules;
+    return std::find(library->modules, end, module) != end;
+#endif
+}
 
 unsigned long StreamRead(FT_Stream stream, unsigned long offset, unsigned char* buffer, unsigned long count) {
     auto* bridge = static_cast<GuestStreamBridge*>(stream->descriptor.pointer);
@@ -481,9 +494,6 @@ int APS5_VABI FreeTypeOpenFace_nid_no_patch(GuestLibrary* library, const GuestOp
     if (!CopyGuestIn(&guestArgs, args, sizeof(guestArgs))) GuestFault_nid_no_patch("FT_Open_Face");
     args = &guestArgs;
     if ((args->flags & FT_OPEN_MEMORY) && (args->flags & FT_OPEN_PATHNAME)) return FT_Err_Invalid_Argument;
-    if (args->flags & FT_OPEN_DRIVER) {
-        NotImplemented_nid_no_patch("FT_Open_Face_nid_postfix");
-    }
     std::vector<FT_Parameter> parameters;
     if (args->flags & FT_OPEN_PARAMS) {
         const auto address = reinterpret_cast<std::uintptr_t>(args->params);
@@ -494,10 +504,8 @@ int APS5_VABI FreeTypeOpenFace_nid_no_patch(GuestLibrary* library, const GuestOp
             GuestParameter parameter{};
             const auto* entry = reinterpret_cast<const void*>(address + i * sizeof(GuestParameter));
             if (!CopyGuestIn(&parameter, entry, sizeof(parameter))) return FT_Err_Invalid_Argument;
-            if (parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_FAMILY && parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_SUBFAMILY) {
-                NotImplemented_nid_no_patch("FT_Open_Face_nid_postfix");
-            }
-            parameters.push_back({static_cast<FT_ULong>(parameter.tag), nullptr});
+            if (parameter.tag == FT_PARAM_TAG_INCREMENTAL && parameter.data) NotImplemented_nid_no_patch("FT_Open_Face with an incremental interface");
+            if (std::in_range<FT_ULong>(parameter.tag)) parameters.push_back({static_cast<FT_ULong>(parameter.tag), nullptr});
         }
     }
     auto face = std::make_unique<GuestFace>();
@@ -535,11 +543,17 @@ int APS5_VABI FreeTypeOpenFace_nid_no_patch(GuestLibrary* library, const GuestOp
     }
     if (args->flags & FT_OPEN_PARAMS) {
         native.flags |= FT_OPEN_PARAMS;
-        native.num_params = args->num_params;
+        native.num_params = static_cast<FT_Int>(parameters.size());
         native.params = parameters.data();
     }
+    const FT_Library hostLibrary = ReadGuestLibraryHost(library, "FT_Open_Face");
+    if ((args->flags & FT_OPEN_DRIVER) && args->driver) {
+        native.flags |= FT_OPEN_DRIVER;
+        native.driver = static_cast<FT_Module>(args->driver);
+        if (!OwnsModule(hostLibrary, native.driver)) NotImplemented_nid_no_patch("FT_Open_Face with a driver that is not a module of the library");
+    }
     FT_Face host = nullptr;
-    const FT_Error error = FT_Open_Face(ReadGuestLibraryHost(library, "FT_Open_Face"), &native, static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
+    const FT_Error error = FT_Open_Face(hostLibrary, &native, static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
     return PublishFace(library, std::move(face), host, aface, "FT_Open_Face");
 }
