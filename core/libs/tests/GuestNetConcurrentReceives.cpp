@@ -36,7 +36,7 @@ void RequireAt(bool condition, int line) {
 std::int64_t Receive(int call, int descriptor, char* buffer, std::size_t size) {
     if (call == 0) return sceNetRecv(descriptor, buffer, size, 0);
     if (call == 1) return sceNetRecvfrom(descriptor, buffer, size, WaitAll, nullptr, nullptr);
-    NetIovec part{buffer, static_cast<int>(size)};
+    NetIovec part{buffer, size};
     NetMsghdr message{nullptr, 0, &part, 1, nullptr, 0, 0};
     return sceNetRecvmsg(descriptor, &message, 0);
 }
