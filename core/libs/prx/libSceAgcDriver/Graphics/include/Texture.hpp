@@ -169,8 +169,9 @@ public:
     bool HasUnormView() const { return unormInfo.has_value(); }
     bool HasArrayView() const { return arrayInfo.has_value(); }
     VkImageView ArrayView() const;
+    VkImageView CubeView() const;
     VkImageView SrgbView(bool firstLayer, bool baseLevel) const;
-    VkImageView SampledGammaView(bool firstLayer, bool baseLevel, bool srgb) const;
+    VkImageView SampledGammaView(bool firstLayer, bool baseLevel, bool srgb, bool cube = false) const;
     struct ViewRange {
         VkImageViewType type;
         std::uint32_t levels;
@@ -219,6 +220,8 @@ private:
     void release() noexcept;
     bool refreshBlockCopy();
     bool refreshSrgbExpand();
+    VkImageView alternateView(VkImageViewCreateInfo info, float minimumLod, VkImageView& slot) const;
+    void prepareCubeView(VkImageViewCreateInfo viewInfo);
     void createFirstLayerView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
     void prepareBaseLevelView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
     void prepareSrgbView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo, bool unormView = false);
@@ -242,12 +245,15 @@ private:
     std::optional<VkImageViewCreateInfo> unormInfo;
     float srgbMinLod = 0.0f;
     mutable std::mutex srgbMutex;
-    mutable std::array<VkImageView, 3> srgbViews{};
-    mutable std::array<VkImageView, 3> unormViews{};
+    mutable std::array<VkImageView, 4> srgbViews{};
+    mutable std::array<VkImageView, 4> unormViews{};
     std::optional<VkImageViewCreateInfo> arrayInfo;
     float arrayMinLod = 0.0f;
     mutable std::mutex arrayMutex;
     mutable VkImageView arrayView = VK_NULL_HANDLE;
+    std::optional<VkImageViewCreateInfo> cubeInfo;
+    float cubeMinLod = 0.0f;
+    mutable VkImageView cubeView = VK_NULL_HANDLE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkDeviceSize allocationBytes = 0;
     VkFormat viewFormat = VK_FORMAT_UNDEFINED;

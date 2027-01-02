@@ -616,6 +616,9 @@ IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparatio
     }
     program.Resources().srgbDecodeFormats = request.target.srgbDecodeFormats;
     program.Resources().maxImageArrayLayers = request.target.maxImageArrayLayers;
+    if (!supports(spv::CapabilitySampledCubeArray)) {
+        for (auto& image : program.Resources().info.images) image.cubeViewCompatible = false;
+    }
     if (request.context.convertedSamples) {
         for (auto& image : program.Resources().info.images) image.convertedSamples = true;
     }

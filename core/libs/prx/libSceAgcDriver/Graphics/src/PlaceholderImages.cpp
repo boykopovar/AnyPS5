@@ -11,7 +11,7 @@ bool PlaceholderImageSupported(const Context& context, const PlaceholderImageSha
     context.formatProperties(context.physical, shape.format, &properties);
     if ((properties.optimalTilingFeatures & shape.features) != shape.features) return false;
     VkImageFormatProperties limits{};
-    if (context.imageFormatProperties(context.physical, shape.format, shape.type, VK_IMAGE_TILING_OPTIMAL, shape.usage, 0, &limits) != VK_SUCCESS) return false;
+    if (context.imageFormatProperties(context.physical, shape.format, shape.type, VK_IMAGE_TILING_OPTIMAL, shape.usage, shape.flags, &limits) != VK_SUCCESS) return false;
     return (limits.sampleCounts & shape.samples) != 0;
 }
 
@@ -19,15 +19,16 @@ PlaceholderImages::PlaceholderImages(const Context& context) : context(context) 
     try {
         std::vector<VkImageMemoryBarrier> toClear;
         for (std::uint32_t index = 0; index < images.size(); ++index) {
-            const auto shape = PlaceholderImageShapeForDevice(ShaderRecompiler::RuntimeAbi::FirstImageBinding + index, context.storageImageMultisample, context.imageInt64Atomics);
+            const auto shape = PlaceholderImageShapeForDevice(ShaderRecompiler::RuntimeAbi::FirstImageBinding + index, context.storageImageMultisample, context.imageInt64Atomics, context.imageCubeArray);
             if (!shape || !PlaceholderImageSupported(context, *shape)) continue;
             auto& image = images[index];
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            info.flags = shape->flags;
             info.imageType = shape->type;
             info.format = shape->format;
             info.extent = {1, 1, 1};
             info.mipLevels = 1;
-            info.arrayLayers = 1;
+            info.arrayLayers = shape->layers;
             info.samples = shape->samples;
             info.tiling = VK_IMAGE_TILING_OPTIMAL;
             info.usage = shape->usage;
@@ -45,7 +46,7 @@ PlaceholderImages::PlaceholderImages(const Context& context) : context(context) 
             viewInfo.image = image.image;
             viewInfo.viewType = shape->viewType;
             viewInfo.format = shape->format;
-            viewInfo.subresourceRange = {shape->aspect, 0, 1, 0, 1};
+            viewInfo.subresourceRange = {shape->aspect, 0, 1, 0, shape->layers};
             Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &image.view), "vkCreateImageView placeholder");
             VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

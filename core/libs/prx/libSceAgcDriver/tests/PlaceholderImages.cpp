@@ -65,9 +65,9 @@ void CheckEveryHeap() {
                                 continue;
                             }
                             const auto shape = AgcDriver::Graphics::PlaceholderImageShapeOf(heap);
-                            const auto withoutStorageMsaa = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, false, true);
-                            const auto withStorageMsaa = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, true, true);
-                            const auto withoutImageInt64 = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, true, false);
+                            const auto withoutStorageMsaa = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, false, true, true);
+                            const auto withStorageMsaa = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, true, true, true);
+                            const auto withoutImageInt64 = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, true, false, true);
                             const auto where = " for heap " + std::to_string(heap);
                             const bool storage = resourceClass == ImageResourceClass::Storage;
                             const bool multisampled = dimension == RdnaImageDimension::Dim2DMsaa || dimension == RdnaImageDimension::Dim2DMsaaArray;
@@ -90,7 +90,19 @@ void CheckEveryHeap() {
             }
         }
     }
-    Require(heaps.size() == RuntimeAbi::ImageBindingCount, "not every typed image heap is reachable from an image resource: " + std::to_string(heaps.size()));
+    ImageResource cube;
+    cube.resourceClass = ImageResourceClass::Sampled;
+    cube.numericClass = IrTextureNumericClass::Float;
+    cube.dimension = RdnaImageDimension::Dim2DArray;
+    cube.cube = true;
+    const auto cubeHeap = static_cast<std::uint32_t>(DescriptorBindingForImage(cube));
+    const auto cubeShape = AgcDriver::Graphics::PlaceholderImageShapeOf(cubeHeap);
+    Require(cubeHeap == RuntimeAbi::CubeImageBinding && heaps.insert(cubeHeap).second, "a cube view shares its heap with another image type");
+    Require(cubeShape.viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && cubeShape.layers == 6u && cubeShape.flags == VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT && cubeShape.samples == VK_SAMPLE_COUNT_1_BIT,
+            "the placeholder of the cube heap cannot be viewed as a cube");
+    Require(!AgcDriver::Graphics::PlaceholderImageShapeForDevice(cubeHeap, true, true, false), "a device without cube arrays exposes a cube placeholder");
+    constexpr std::uint32_t comparedMultisampleHeaps = 2u;
+    Require(heaps.size() == RuntimeAbi::ImageBindingCount - comparedMultisampleHeaps + 1u, "not every typed image heap is reachable from an image resource: " + std::to_string(heaps.size()));
 }
 
 void CheckMissingPlaceholders() {
@@ -98,8 +110,8 @@ void CheckMissingPlaceholders() {
     using AgcDriver::Graphics::PlaceholderImageShape;
     const auto every = [](const PlaceholderImageShape&) { return true; };
     const auto withoutSignedMultisample = [](const PlaceholderImageShape& shape) { return !(shape.format == VK_FORMAT_R32_SINT && shape.samples == VK_SAMPLE_COUNT_4_BIT); };
-    Require(MissingPlaceholderHeaps(true, false, false, [](const PlaceholderImageShape&) { return false; }) == 0u, "a device with nullDescriptor misses a placeholder image");
-    Require(MissingPlaceholderHeaps(false, true, true, every) == 0u, "a device that creates every placeholder image misses one");
+    Require(MissingPlaceholderHeaps(true, false, false, false, [](const PlaceholderImageShape&) { return false; }) == 0u, "a device with nullDescriptor misses a placeholder image");
+    Require(MissingPlaceholderHeaps(false, true, true, true, every) == 0u, "a device that creates every placeholder image misses one");
     std::uint64_t signedMultisample = 0;
     std::uint64_t storageMultisample = 0;
     for (std::uint32_t index = 0; index < RuntimeAbi::ImageBindingCount; ++index) {
@@ -113,9 +125,10 @@ void CheckMissingPlaceholders() {
     image.dimension = RdnaImageDimension::Dim2DMsaa;
     const auto sampledSigned = static_cast<std::uint32_t>(DescriptorBindingForImage(image)) - RuntimeAbi::FirstImageBinding;
     Require(signedMultisample != 0u && ((signedMultisample >> sampledSigned) & 1u) != 0u, "the sampled signed multisampled heap has no R32_SINT 4-sample placeholder");
-    Require(MissingPlaceholderHeaps(false, true, true, withoutSignedMultisample) == signedMultisample, "a device without nullDescriptor or 4-sample R32_SINT images does not miss exactly the signed multisampled placeholders");
-    Require(MissingPlaceholderHeaps(false, false, true, every) == storageMultisample, "a device without nullDescriptor or storage-image multisampling does not miss exactly the multisampled storage placeholders");
-    Require(MissingPlaceholderHeaps(true, false, true, withoutSignedMultisample) == 0u, "a device with nullDescriptor misses a placeholder its formats cannot create");
+    Require(MissingPlaceholderHeaps(false, true, true, true, withoutSignedMultisample) == signedMultisample, "a device without nullDescriptor or 4-sample R32_SINT images does not miss exactly the signed multisampled placeholders");
+    Require(MissingPlaceholderHeaps(false, false, true, true, every) == storageMultisample, "a device without nullDescriptor or storage-image multisampling does not miss exactly the multisampled storage placeholders");
+    Require(MissingPlaceholderHeaps(false, true, true, false, every) == std::uint64_t{1} << (RuntimeAbi::CubeImageBinding - RuntimeAbi::FirstImageBinding), "a device without nullDescriptor or cube arrays does not miss exactly the cube placeholder");
+    Require(MissingPlaceholderHeaps(true, false, true, true, withoutSignedMultisample) == 0u, "a device with nullDescriptor misses a placeholder its formats cannot create");
 }
 
 }
