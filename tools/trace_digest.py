@@ -15,7 +15,8 @@ import zlib
 from io import BufferedReader, StringIO, TextIOWrapper
 from pathlib import Path
 
-from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
+from performance_compare import (CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unbound_counts,
+                                 unique_json_object, validate_trace_drops)
 
 DESCRIPTION = """Digest of an APS5_TRACE_FRAMES / APS5_TRACE_SECONDS capture (aps5-trace-*.json.gz) for an issue or a
 pull request: the summary line, the slowest frames with their largest slices, the busy and wait time of each
@@ -859,8 +860,10 @@ def validate_interval(record):
     gpu_write_waits_per_present(record)
     validate_cpu(record)
     validate_transfer_bytes(record)
-    if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
-        raise ValueError("trace_dropped must be a boolean")
+    if "trace_dropped" in record:
+        validate_trace_drops(record)
+        if not record["trace_dropped"] and unbound_counts(record):
+            raise ValueError("unbound counts disagree with trace_dropped")
     for field in INTERVAL_IDENTITY_STRINGS:
         if field in record and not isinstance(record[field], str):
             raise ValueError(f"{field} must be a string")
@@ -923,7 +926,8 @@ def markdown_intervals(result):
               "|---|---|---|---|---|---|---|---|" + ("---|" if cpu else "") + "---|---|"]
     for index, row in enumerate(rows, 1):
         frame = row["frame_ms"]
-        worker = f"{row['busiest_worker']['pct']:.0f} %" if row["busiest_worker"] else "-"
+        worker = (f"{table_cell(row['busiest_worker']['thread'])} {row['busiest_worker']['pct']:.0f} %"
+                  if row["busiest_worker"] else "-")
         phase = f"{row['top_phase']['name']} {row['top_phase']['ms_per_frame']:.1f}" if row["top_phase"] else "-"
         process = "" if not cpu else " - |" if "process_cpu_ms_per_present" not in row else f" {row['process_cpu_ms_per_present']:.1f} |"
         lines.append(f"| {index} | {row['start_s']:.3f}-{row['end_s']:.3f}{' (dropped)' if row['trace_dropped'] else ''} | {row['presents']} | {frame['p50']:.1f} | {frame['p90']:.1f} "
@@ -1129,13 +1133,17 @@ def batch_delays(trace, frames, top):
     duplicates = set()
     starts = [frame[1] for frame in frames]
     for tid, ts, duration, name, batch in trace.batched:
-        if trace.name(tid) != "gpu":
-            if batch not in recorded or ts + duration > recorded[batch][0]:
-                recorded[batch] = (ts + duration, tid, name, ts)
-        elif name == "batch":
+        gpu = trace.name(tid) == "gpu"
+        if gpu and name != "batch":
+            continue
+        finish = float(decimal.Decimal(str(ts)) + decimal.Decimal(str(duration)))
+        if not gpu:
+            if batch not in recorded or finish > recorded[batch][0]:
+                recorded[batch] = (finish, tid, name, ts)
+        else:
             if batch in batches:
                 duplicates.add(batch)
-            batches[batch] = (ts, ts + duration)
+            batches[batch] = (ts, finish)
     gaps = []
     negative = []
     unmatched = 0
@@ -1275,11 +1283,15 @@ def main(arguments=None):
     if options.summary and summary is None:
         parser.error(f"{options.summary}: no summary record for {Path(options.trace).name}")
     try:
+        end = trace.summary_end(summary)
+        if end is not None and trace.window_end is not None and abs(end - trace.window_end) > 0.5 + 0.001:
+            source = options.summary or Path(options.trace).with_name("aps5-summary.jsonl")
+            parser.exit(2, f"FAIL: {source}: the summary record for {Path(options.trace).name} ends its window at "
+                           f"{end / 1000:.3f} ms but the trace ends it at {trace.window_end / 1000:.3f} ms\n")
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
-            end = trace.summary_end(summary)
             result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
         if not options.json and "diagnostics" in result:

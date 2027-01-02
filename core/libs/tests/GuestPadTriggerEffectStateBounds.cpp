@@ -31,7 +31,7 @@ void TestPostInitializationUnopenedHandleBounds() {
     PadTriggerEffectStateInformation info{};
 
     for (int handle : {-1000, -100, -2, -1, 0, 1, 2, 3, 4, 10, 32, 33, 100, PAD_REMOTE_HANDLE, PAD_SPECIAL_HANDLE, 9999}) {
-        Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadGetTriggerEffectState(handle, &info) == PAD_ERROR_INVALID_HANDLE);
     }
 }
@@ -62,7 +62,11 @@ void TestStandardHandleTriggerEffectStateBounds() {
     Require(scePadGetTriggerEffectState(handle0, &info) == PAD_OK);
     Require(info.state[0] == 0 && info.state[1] == 0);
 
-    for (std::uint8_t effect : {4u, 5u, 10u, 255u}) {
+    PadPublishTriggerStatus_nid_postfix(0, 4, 2, 4, 255);
+    Require(scePadGetTriggerEffectState(handle0, &info) == PAD_OK);
+    Require(info.state[0] == 0 && info.state[1] == 0);
+
+    for (std::uint8_t effect : {5u, 10u, 255u}) {
         PadPublishTriggerStatus_nid_postfix(0, effect, 0, effect, 1);
         Require(scePadGetTriggerEffectState(handle0, &info) == PAD_OK);
         Require(info.state[0] == 0 && info.state[1] == 0);
@@ -137,18 +141,18 @@ void TestSpecialAndRemotePortBehavior() {
     Require(specialInfo.state[0] == 0 && specialInfo.state[1] == 0);
 
     Require(scePadClose_nid_postfix(special) == PAD_OK);
-    Require(scePadGetTriggerEffectState(special, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadGetTriggerEffectState(special, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadGetTriggerEffectState(special, &specialInfo) == PAD_ERROR_INVALID_HANDLE);
 
     const int remote = scePadOpen_nid_postfix(PAD_USER_ID_SYSTEM, PAD_PORT_TYPE_REMOTE, 0, nullptr);
     Require(remote == PAD_REMOTE_HANDLE);
 
     PadTriggerEffectStateInformation remoteInfo{};
-    Require(scePadGetTriggerEffectState(remote, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadGetTriggerEffectState(remote, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadGetTriggerEffectState(remote, &remoteInfo) == PAD_ERROR_INVALID_HANDLE);
 
     Require(scePadClose_nid_postfix(remote) == PAD_OK);
-    Require(scePadGetTriggerEffectState(remote, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadGetTriggerEffectState(remote, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadGetTriggerEffectState(remote, &remoteInfo) == PAD_ERROR_INVALID_HANDLE);
 }
 

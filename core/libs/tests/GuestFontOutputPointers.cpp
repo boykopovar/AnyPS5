@@ -334,6 +334,26 @@ static int CheckWatched() {
     return 0;
 }
 
+static void CheckTextCodesPointers() {
+    std::size_t pageSize = 0;
+    auto* const codes = static_cast<FontTextCodes*>(AllocatePage(pageSize));
+    std::array<FontTextCharacter, 2> characters{};
+    characters[0].next = &characters[1];
+    characters[1].prev = &characters[0];
+    Require(sceFontCharactersRefersTextCodes(&characters[0], nullptr, codes) == codes);
+    ProtectPage(codes, pageSize, true);
+    Require(sceFontTextCodesStepNext(codes) == nullptr);
+    ProtectPage(codes, pageSize, false);
+    Require(sceFontTextCodesStepNext(codes) == codes);
+    ProtectPage(codes, pageSize, true);
+    Require(sceFontTextCodesStepBack(codes) == nullptr);
+    ProtectPage(codes, pageSize, false);
+    Require(sceFontTextCodesStepBack(codes) == codes);
+    FreePage(codes, pageSize);
+    int level = 7;
+    Require(sceFontCharacterGetBidiLevel(reinterpret_cast<const FontTextCharacter*>(0x10), &level) == SCE_FONT_ERROR_INVALID_PARAMETER && level == 7);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--watched") return CheckWatched();
     if (argc != 1) return 1;
@@ -342,6 +362,7 @@ int main(int argc, char** argv) {
     Require(sceFontMemoryInit(&memory, nullptr, 0, &iface, nullptr, nullptr, nullptr) == SCE_FONT_OK);
     CheckLibraryTermTransaction(memory);
     CheckPublicLibraryTermTransaction();
+    CheckTextCodesPointers();
     auto* const unmappedLibrary = reinterpret_cast<FontLibrary*>(0x10);
     errno = 71;
     Require(sceFontCreateLibraryWithEdition(&memory, sceFontSelectLibraryFt(0), 0, unmappedLibrary) == SCE_FONT_ERROR_INVALID_PARAMETER);

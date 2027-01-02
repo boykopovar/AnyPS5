@@ -1057,6 +1057,29 @@ static void CheckVirtualQueryKeepsRangesApartAfterPoolCalls() {
     Require(sceKernelReleaseDirectMemory(phys, page * (pages + 2)) == 0);
 }
 
+static void CheckPoolCommitAcrossDirectPage() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t pages = 5;
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, page * pages, 0, 0) == 0);
+    auto* const base = static_cast<unsigned char*>(reserved);
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    MapFixedPages(base, 2, 1, 3, phys);
+    Require(sceKernelSetVirtualRangeName(base, page * pages, "") == 0);
+    Require(sceKernelMemoryPoolCommit(base, page * pages, 0, 3, 0) == 0);
+    RequireRange(base, 0, 0, 2, 3);
+    RequireRange(base, 1, 0, 2, 3);
+    RequireRange(base, 2, 2, 3, 3);
+    RequireRange(base, 3, 3, 5, 3);
+    RequireRange(base, 4, 3, 5, 3);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(base + page * 2, 0, &info, sizeof(info)) == 0);
+    Require(info.is_direct == 1 && info.offset == static_cast<std::uint64_t>(phys));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * pages) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+}
+
 static void CheckVirtualQueryReadsOneState() {
     constexpr std::size_t page = 0x4000;
     constexpr std::size_t pages = 8;
@@ -1270,7 +1293,8 @@ static void CheckDirectMemoryFollowsPhysicalPages() {
     Require(!DirectMemoryAliased_nid_postfix(reinterpret_cast<std::uintptr_t>(first) + page, page));
     static_cast<unsigned char*>(first)[0] = 11;
     static_cast<unsigned char*>(first)[page + 5] = 22;
-    Require(sceKernelEnableDmemAliasing() == 0);
+    errno = 71;
+    Require(sceKernelEnableDmemAliasing() == 0 && errno == 71);
     void* alias = nullptr;
     Require(sceKernelMapDirectMemory(&alias, page, 3, 0, phys + page, 0) == 0);
     Require(DirectMemoryAliased_nid_postfix(reinterpret_cast<std::uintptr_t>(alias), page));
@@ -3037,7 +3061,7 @@ static void CheckGuestModuleImageProtection() {
     }
     Require(rejected);
 
-    const auto prxPath = std::filesystem::path(path).parent_path() / "guest_memory_module_foreign.prx";
+    const auto prxPath = std::filesystem::path(path).parent_path() / ("guest_memory_module_foreign_" + std::to_string(GetCurrentProcessId()) + ".prx");
     std::filesystem::copy_file(path, prxPath, std::filesystem::copy_options::overwrite_existing);
     void* foreignModule = dlopen_nid_postfix(prxPath.generic_string().c_str(), 2);
     Require(foreignModule != nullptr);
@@ -6049,6 +6073,41 @@ static void CheckDirectMemoryWriteWatchSeesWritesThroughAliases() {
     Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
 }
 
+static void CheckDirectMemoryWriteWatchKeepsWritesOfRemovedMappings() {
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        std::puts("write watch unavailable: writes before an unmap not tested");
+        return;
+    }
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t small = 4096;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 3, 0, 0, &phys) == 0);
+    enum class Removal { Unmap, UnmapHalf, MapDirectOver, MapFlexibleOver };
+    for (const auto removal : {Removal::Unmap, Removal::UnmapHalf, Removal::MapDirectOver, Removal::MapFlexibleOver}) {
+        std::array<void*, 3> views{};
+        for (auto& view : views) Require(sceKernelMapDirectMemory(&view, page * 2, 3, 0, phys, 0) == 0);
+        const auto [first, second, third] = views;
+        static_cast<void>(CollectPages(first, 0, page * 2));
+        Require(CollectPages(first, 0, page * 2).empty());
+        static_cast<volatile unsigned char*>(second)[small + 8] = 1;
+        static_cast<volatile unsigned char*>(second)[page + small * 2 + 8] = 2;
+        auto expected = PagesOf({{first, small}, {first, page + small * 2}, {third, small}, {third, page + small * 2}});
+        if (removal != Removal::Unmap) expected.merge(PagesOf({{second, page + small * 2}}));
+        void* over = second;
+        if (removal == Removal::MapDirectOver) Require(sceKernelMapDirectMemory(&over, page, 3, 0x10, phys + page * 2, 0) == 0 && over == second);
+        else if (removal == Removal::MapFlexibleOver) Require(sceKernelMapFlexibleMemory(&over, page, 3, 0x10) == 0 && over == second);
+        else Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), removal == Removal::Unmap ? page * 2 : page) == 0);
+        Require(CollectPages(first, 0, page * 2) == expected);
+        Require(CollectPages(first, 0, page * 2).empty() && CollectPages(third, 0, page * 2).empty());
+        if (removal == Removal::MapDirectOver || removal == Removal::MapFlexibleOver) Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), page) == 0);
+        if (removal != Removal::Unmap) Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second) + page, page) == 0);
+        Require(CollectPages(first, 0, page * 2).empty());
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page * 2) == 0);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(third), page * 2) == 0);
+    }
+    Require(sceKernelReleaseDirectMemory(phys, page * 3) == 0);
+}
+
 static void CheckDirectMemoryWriteWatchDropsAliasOnRemap() {
     if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
         std::puts("write watch unavailable: direct memory alias remap not tested");
@@ -7239,6 +7298,7 @@ int main(int argc, char** argv) {
     CheckVirtualQueryKeepsSeparateMapsApart();
     CheckVirtualQueryReportsOneRangePerPoolCommit();
     CheckVirtualQueryKeepsRangesApartAfterPoolCalls();
+    CheckPoolCommitAcrossDirectPage();
     CheckVirtualQueryReadsOneState();
     CheckVirtualQueryReadsItsNeighboursOnce();
     CheckVirtualQueryOfADirectMapAcrossAllocations();
@@ -7385,6 +7445,7 @@ int main(int argc, char** argv) {
     CheckDirectMemoryWriteWatch();
     CheckDirectMemoryWriteWatchFollowsRemovedMappings();
     CheckDirectMemoryWriteWatchSeesWritesThroughAliases();
+    CheckDirectMemoryWriteWatchKeepsWritesOfRemovedMappings();
     CheckDirectMemoryWriteWatchDropsAliasOnRemap();
     CheckMappingCostFollowsTheMappingCount();
     CheckDirectMemoryBackingNeedsNoFilesystem();

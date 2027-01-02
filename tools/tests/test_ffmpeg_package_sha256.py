@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,8 @@ class FfmpegPackageTests(unittest.TestCase):
         self.unpacked = self.archive.parent / "ffmpeg"
 
     def call(self, function, *arguments):
+        if not shutil.which(CMAKE):
+            self.skipTest("CMake is unavailable")
         script = self.root / "call.cmake"
         quoted = " ".join(f"[==[{argument}]==]" for argument in arguments)
         script.write_text(f"include([==[{MODULE.as_posix()}]==])\n{function}({quoted})\n", encoding="utf-8")

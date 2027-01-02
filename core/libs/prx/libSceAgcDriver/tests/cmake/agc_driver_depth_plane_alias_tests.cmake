@@ -1,0 +1,7 @@
+if(TARGET agc_driver_depth_plane_alias_tests)
+    target_link_libraries(agc_driver_depth_plane_alias_tests PRIVATE libkernel)
+    if(BUILD_TESTING AND NOT WIN32)
+        add_test(NAME agc_driver_depth_plane_alias_unwatched COMMAND agc_driver_depth_plane_alias_tests)
+        set_tests_properties(agc_driver_depth_plane_alias_unwatched PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_WRITE_WATCH_IMPORTS=unwatch" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    endif()
+endif()

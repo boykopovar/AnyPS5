@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <vector>
@@ -183,6 +184,112 @@ static void TestWideTransformSums() {
     Require(outline.n_points == 3 && outline.n_contours == 1 && outline.flags == FT_OUTLINE_EVEN_ODD_FILL);
     Require(outline.points == points && outline.tags == tags && outline.contours == contours);
     Require(tags[0] == 1 && tags[1] == 1 && tags[2] == 1 && contours[0] == 2);
+}
+
+static void TestWideInputs() {
+    {
+        GuestVector points[] = {{0x40000001LL, 0}, {0, 0x40000001LL}};
+        unsigned char tags[] = {1, 1};
+        unsigned short contours[] = {1};
+        GuestOutline outline{1, 2, points, tags, contours, 0};
+        const GuestMatrix matrix{0x10000, 0, 0, 0x10000};
+        FT_Outline_Transform_nid_postfix(&outline, &matrix);
+        Require(points[0].x == 0x40000001LL && points[0].y == 0);
+        Require(points[1].x == 0 && points[1].y == 0x40000001LL);
+#ifndef _WIN32
+        FT_Vector nativePoints[] = {{0x40000001LL, 0}, {0, 0x40000001LL}};
+        const FT_Matrix nativeMatrix{0x10000, 0, 0, 0x10000};
+        FT_Outline nativeOutline{1, 2, nativePoints, tags, contours, 0};
+        FT_Outline_Transform(&nativeOutline, &nativeMatrix);
+        Require(points[0].x == nativePoints[0].x && points[0].y == nativePoints[0].y);
+        Require(points[1].x == nativePoints[1].x && points[1].y == nativePoints[1].y);
+#endif
+    }
+    {
+        GuestVector points[] = {{1, 0}};
+        unsigned char tags[] = {1};
+        unsigned short contours[] = {0};
+        GuestOutline outline{1, 1, points, tags, contours, 0};
+        const GuestMatrix matrix{0x100000000LL, 0, 0, 0x10000};
+        FT_Outline_Transform_nid_postfix(&outline, &matrix);
+        Require(points[0].x == 65536 && points[0].y == 0);
+#ifndef _WIN32
+        FT_Vector nativePoints[] = {{1, 0}};
+        const FT_Matrix nativeMatrix{0x100000000LL, 0, 0, 0x10000};
+        FT_Outline nativeOutline{1, 1, nativePoints, tags, contours, 0};
+        FT_Outline_Transform(&nativeOutline, &nativeMatrix);
+        Require(points[0].x == nativePoints[0].x && points[0].y == nativePoints[0].y);
+#endif
+    }
+    {
+        GuestVector points[] = {{1, 0}};
+        unsigned char tags[] = {1};
+        unsigned short contours[] = {0};
+        GuestOutline outline{1, 1, points, tags, contours, 0};
+        const GuestMatrix matrix{std::numeric_limits<std::int64_t>::max(), 0, 0, 0x10000};
+        FT_Outline_Transform_nid_postfix(&outline, &matrix);
+        Require(points[0].x == -140737488355328LL && points[0].y == 0);
+#ifndef _WIN32
+        FT_Vector nativePoints[] = {{1, 0}};
+        const FT_Matrix nativeMatrix{std::numeric_limits<std::int64_t>::max(), 0, 0, 0x10000};
+        FT_Outline nativeOutline{1, 1, nativePoints, tags, contours, 0};
+        FT_Outline_Transform(&nativeOutline, &nativeMatrix);
+        Require(points[0].x == nativePoints[0].x && points[0].y == nativePoints[0].y);
+#endif
+    }
+    {
+        GuestVector points[] = {{0, 0}, {640, 0}, {640, 640}, {0, 640}};
+        unsigned char tags[] = {1, 1, 1, 1};
+        unsigned short contours[] = {3};
+        GuestOutline outline{1, 4, points, tags, contours, 0};
+        Require(FT_Outline_EmboldenXY_nid_postfix(&outline, 0x80000000LL, 0) == 0);
+        Require(points[0].x == 0 && points[0].y == 0);
+        Require(points[1].x == 2147484288LL && points[1].y == 0);
+        Require(points[2].x == 2147484288LL && points[2].y == 640);
+        Require(points[3].x == 0 && points[3].y == 640);
+#ifndef _WIN32
+        FT_Vector nativePoints[] = {{0, 0}, {640, 0}, {640, 640}, {0, 640}};
+        FT_Outline nativeOutline{1, 4, nativePoints, tags, contours, 0};
+        Require(FT_Outline_EmboldenXY(&nativeOutline, 0x80000000LL, 0) == 0);
+        for (std::size_t index = 0; index < 4; ++index) Require(points[index].x == nativePoints[index].x && points[index].y == nativePoints[index].y);
+#endif
+    }
+    {
+        GuestVector points[] = {{0, 0}, {640, 0}, {640, 640}, {0, 640}};
+        unsigned char tags[] = {1, 1, 1, 1};
+        unsigned short contours[] = {3};
+        GuestOutline outline{1, 4, points, tags, contours, 0};
+        Require(FT_Outline_Embolden_nid_postfix(&outline, 0x80000000LL) == 0);
+        Require(points[0].x == 0 && points[0].y == 0);
+        Require(points[1].x == 2147484288LL && points[1].y == 0);
+        Require(points[2].x == 2147484288LL && points[2].y == 2147484288LL);
+        Require(points[3].x == 0 && points[3].y == 2147484288LL);
+#ifndef _WIN32
+        FT_Vector nativePoints[] = {{0, 0}, {640, 0}, {640, 640}, {0, 640}};
+        FT_Outline nativeOutline{1, 4, nativePoints, tags, contours, 0};
+        Require(FT_Outline_Embolden(&nativeOutline, 0x80000000LL) == 0);
+        for (std::size_t index = 0; index < 4; ++index) Require(points[index].x == nativePoints[index].x && points[index].y == nativePoints[index].y);
+#endif
+    }
+    {
+        GuestVector points[] = {{0x40000001LL, 0x40000001LL}, {0x40000001LL + 640, 0x40000001LL}, {0x40000001LL + 640, 0x40000001LL + 640},
+                                {0x40000001LL, 0x40000001LL + 640}};
+        unsigned char tags[] = {1, 1, 1, 1};
+        unsigned short contours[] = {3};
+        GuestOutline outline{1, 4, points, tags, contours, 0};
+        Require(FT_Outline_EmboldenXY_nid_postfix(&outline, 64, 64) == 0);
+        Require(points[0].x == 1073741825LL && points[0].y == 1073741825LL);
+        Require(points[1].x == 1073742529LL && points[1].y == 1073741825LL);
+        Require(points[2].x == 1073742529LL && points[2].y == 1073742529LL);
+        Require(points[3].x == 1073741825LL && points[3].y == 1073742529LL);
+#ifndef _WIN32
+        FT_Vector nativePoints[] = {{0x40000001LL, 0x40000001LL}, {0x40000001LL + 640, 0x40000001LL}, {0x40000001LL + 640, 0x40000001LL + 640},
+                                    {0x40000001LL, 0x40000001LL + 640}};
+        FT_Outline nativeOutline{1, 4, nativePoints, tags, contours, 0};
+        Require(FT_Outline_EmboldenXY(&nativeOutline, 64, 64) == 0);
+        for (std::size_t index = 0; index < 4; ++index) Require(points[index].x == nativePoints[index].x && points[index].y == nativePoints[index].y);
+#endif
+    }
 }
 
 static void TestUnreadable() {
@@ -479,6 +586,7 @@ int main() {
     TestTransform();
     TestNoopEmbolden();
     TestWideTransformSums();
+    TestWideInputs();
     TestUnreadable();
     TestHugeCountsRejectedBeforeAllocation();
     TestCopyHostWriteGuard();

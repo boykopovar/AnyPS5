@@ -83,6 +83,7 @@ void Driver::writeDataWords(ShaderRecompiler::RecompileResult& result, const Dis
 std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
     auto patched = *variant.compiled;
     writeDataWords(patched, variant, words);
+    patched.bindings.Share();
     return Graphics::RecordPatchedGraphicsPipelineStageInput(*variant.compiled, std::move(patched));
 }
 

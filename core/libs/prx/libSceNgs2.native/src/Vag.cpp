@@ -39,9 +39,9 @@ std::size_t Ngs2VagBlockBytes(std::uint32_t channels, const Ngs2WaveformBlock& b
     return static_cast<std::size_t>(VagFrames(block) * VAG_FRAME_BYTES * channels);
 }
 
-void Ngs2CheckVag(std::uint32_t channels, const std::uint8_t* data, const Ngs2WaveformBlock& block) {
-    const std::uint64_t frames = VagFrames(block);
-    for (std::uint64_t frame = 0; frame < frames * channels; frame++) {
+void Ngs2CheckVag(std::uint32_t channels, const std::uint8_t* data, std::size_t size) {
+    const std::size_t frames = size / (VAG_FRAME_BYTES * channels);
+    for (std::size_t frame = 0; frame < frames * channels; frame++) {
         const auto* unit = data + frame * VAG_FRAME_BYTES;
         const std::uint32_t predictor = (unit[1] & 0xf0u) | (unit[0] >> 4);
         if (predictor > VAG_MAX_PREDICTOR || (unit[0] & 0xfu) > VAG_MAX_SHIFT) {
@@ -54,11 +54,13 @@ static std::size_t BytesBefore(const Ngs2Voice& voice, std::uint64_t position) {
     return static_cast<std::size_t>(position / VAG_FRAME_SAMPLES * VAG_FRAME_BYTES * voice.channels);
 }
 
-void Ngs2DecodeVag(Ngs2Voice& voice, Ngs2Block& block) {
-    const std::uint64_t frames = VagFrames(block.info);
+void Ngs2AppendVag(Ngs2Voice& voice, Ngs2Block& block, const std::uint8_t* data, std::size_t size) {
     const std::uint32_t channels = voice.channels;
-    if (block.data != voice.vag.next) voice.vag.history = {};
-    auto pcm = std::make_shared<std::vector<std::int16_t>>(static_cast<std::size_t>(frames * VAG_FRAME_SAMPLES * channels), 0);
+    const std::size_t frames = size / (VAG_FRAME_BYTES * channels);
+    if (!block.pcm) block.pcm = std::make_shared<std::vector<std::int16_t>>();
+    const auto decoded = block.pcm->size();
+    block.pcm->resize(decoded + frames * VAG_FRAME_SAMPLES * channels);
+    auto* const pcm = block.pcm->data() + decoded;
     Ngs2VagFrameStream input{};
     input.stream.read = ReadVagFrame;
     for (std::uint32_t channel = 0; channel < channels; channel++) {
@@ -70,13 +72,17 @@ void Ngs2DecodeVag(Ngs2Voice& voice, Ngs2Block& block) {
         decoder.adpcm_history3_32 = history[2];
         decoder.adpcm_history4_32 = history[3];
         for (std::uint64_t frame = 0; frame < frames; frame++) {
-            input.frame = block.data + (frame * channels + channel) * VAG_FRAME_BYTES;
-            decode_hevag(&decoder, pcm->data() + frame * VAG_FRAME_SAMPLES * channels + channel, static_cast<int>(channels), 0, static_cast<std::int32_t>(VAG_FRAME_SAMPLES));
+            input.frame = data + (frame * channels + channel) * VAG_FRAME_BYTES;
+            decode_hevag(&decoder, pcm + frame * VAG_FRAME_SAMPLES * channels + channel, static_cast<int>(channels), 0, static_cast<std::int32_t>(VAG_FRAME_SAMPLES));
         }
         history = {decoder.adpcm_history1_32, decoder.adpcm_history2_32, decoder.adpcm_history3_32, decoder.adpcm_history4_32};
     }
-    block.pcm = std::move(pcm);
-    voice.vag.next = block.data + frames * VAG_FRAME_BYTES * channels;
+    voice.vag.next = data + frames * VAG_FRAME_BYTES * channels;
+}
+
+void Ngs2DecodeVag(Ngs2Voice& voice, Ngs2Block& block) {
+    if (block.data != voice.vag.next) voice.vag.history = {};
+    Ngs2AppendVag(voice, block, block.data, std::min<std::size_t>(Ngs2VagBlockBytes(voice.channels, block.info), block.info.data_size));
 }
 
 std::uint32_t Ngs2ReadSamplerVag(Ngs2Voice& voice, float* dest, std::uint32_t stride, std::uint32_t count) {
@@ -91,7 +97,12 @@ std::uint32_t Ngs2ReadSamplerVag(Ngs2Voice& voice, float* dest, std::uint32_t st
             Ngs2FinishBlock(voice);
             continue;
         }
-        const std::uint64_t position = static_cast<std::uint64_t>(block.info.num_skip_samples) + block.info.num_samples - voice.pcmRemaining;
+        if (block.pcmCursor * voice.channels == block.pcm->size()) {
+            if (voice.blocks.size() == 1 && voice.acceptsBlocks) break;
+            Ngs2FinishBlock(voice);
+            continue;
+        }
+        const auto position = block.pcmCursor++;
         const auto* frame = block.pcm->data() + position * voice.channels;
         for (std::uint32_t channel = 0; channel < voice.channels; ++channel) dest[static_cast<std::size_t>(channel) * stride + written] = frame[channel] / 32768.0f;
         ++written;
@@ -100,7 +111,7 @@ std::uint32_t Ngs2ReadSamplerVag(Ngs2Voice& voice, float* dest, std::uint32_t st
         const auto cursor = BytesBefore(voice, position + 1);
         voice.decodedBytes += cursor - block.dataCursor;
         block.dataCursor = cursor;
-        if (voice.pcmRemaining != 0 && written == count) voice.waveformData = block.data + block.dataCursor;
+        if (voice.pcmRemaining != 0 && (written == count || block.pcmCursor * voice.channels == block.pcm->size())) voice.waveformData = block.data + block.dataCursor;
         if (voice.pcmRemaining == 0) Ngs2FinishBlock(voice);
     }
     return written;

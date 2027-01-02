@@ -213,6 +213,18 @@ void MatchSize() {
     index = 99;
     Require(FT_Match_Size_nid_postfix(&fixture.face, &request, 0, &index) == 0x17 && index == 99, "no matching strike is an invalid pixel size");
     Require(FT_Match_Size_nid_postfix(&fixture.face, &request, 1, &index) == 0 && index == 1, "ignoring the width matches the height only");
+    request = {0, 1, 16 * 64, 0, 0};
+    index = 99;
+    Require(FT_Match_Size_nid_postfix(&fixture.face, &request, 0, &index) == 0x17 && index == 99,
+            "a nonzero width rounded to zero does not inherit the height");
+    Require(FT_Match_Size_nid_postfix(&fixture.face, &request, 1, &index) == 0 && index == 1,
+            "ignoring a rounded-zero width selects the first strike with matching height");
+    Fixture small(2);
+    small.sizes[0].y_ppem = 31;
+    request = {0, 13 * 64, 1, 0, 0};
+    Require(FT_Match_Size_nid_postfix(&small.face, &request, 0, &index) == 0 && index == 0,
+            "a rounded-zero height matches a strike whose height rounds to zero");
+    index = 99;
     request = {0, 0, 13 * 64 - 20, 0, 0};
     Require(FT_Match_Size_nid_postfix(&fixture.face, &request, 0, &index) == 0 && index == 0, "a missing width takes the height and both round to pixels");
     request = {0, 12, 0, 96 * 64, 0};

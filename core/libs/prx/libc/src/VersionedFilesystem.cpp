@@ -110,11 +110,11 @@ int APS5_VABI _ZNSt8__sce_v210filesystem5_StatEPKcPNS0_5permsEPi_nid_postfix(con
 }
 
 void* APS5_VABI _ZNSt8__sce_v210filesystem9_Open_dirERA260_cPKcRiRNS0_9file_typeE_nid_postfix(char* target, const char* path, int* error, int* type) {
-    return GuestFilesystem::OpenDir(target, path, error, type);
+    return GuestFilesystem::OpenDir(target, path, error, type, __func__);
 }
 
 char* APS5_VABI _ZNSt8__sce_v210filesystem9_Read_dirERA260_cPvRNS0_9file_typeE_nid_postfix(char* target, void* handle, int* type) {
-    return GuestFilesystem::ReadDir(target, handle, type);
+    return GuestFilesystem::ReadDir(target, handle, type, __func__);
 }
 
 int APS5_VABI _ZNSt8__sce_v210filesystem10_Close_dirEPv_nid_postfix(void* handle) {

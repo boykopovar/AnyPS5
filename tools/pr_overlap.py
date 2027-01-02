@@ -936,6 +936,20 @@ def probe(pr, bases=None, prefetched=None):
     return files, (exports(diff), source_changed_exports(identity_diff, "+")), existing
 
 
+def prefetch_diffs(prs, executor, base_of):
+    found = list(executor.map(base_of, prs))
+    pairs = [(base, pr["ref"]) for pr, (base, _) in zip(prs, found) if base is not None]
+    options = patch_options()
+
+    def diff_chunk(chunk):
+        return zip(diff_many(chunk, "--name-status", "--no-renames", "-z"),
+                   diff_many(chunk, "-p", *options, "--find-renames", "-l1000", "-U0", "--no-color", "--", *EXPORT_PATHS))
+
+    chunks = [pairs[start:start + DIFF_PAIRS] for start in range(0, len(pairs), DIFF_PAIRS)]
+    diffs = iter([diff for part in executor.map(diff_chunk, chunks) for diff in part])
+    return found, [(base, *next(diffs)) if base is not None else (None, None, None) for base, _ in found]
+
+
 def related(branches, executor, use_cache):
     by_path, by_name, by_key = defaultdict(set), defaultdict(set), defaultdict(set)
     others = {}
@@ -963,18 +977,7 @@ def related(branches, executor, use_cache):
         bases = {ref: cached[ref]} if ref in cached else {}
         return bases[ref] if ref in bases else merge_base(ref, bases), bases
 
-    found = list(executor.map(base_of, others.values()))
-    pairs = [(base, pr["ref"]) for pr, (base, _) in zip(others.values(), found) if base is not None]
-
-    options = patch_options()
-
-    def diff_chunk(chunk):
-        return zip(diff_many(chunk, "--name-status", "--no-renames", "-z"),
-                   diff_many(chunk, "-p", *options, "--find-renames", "-l1000", "-U0", "--no-color", "--", *EXPORT_PATHS))
-
-    chunks = [pairs[start:start + DIFF_PAIRS] for start in range(0, len(pairs), DIFF_PAIRS)]
-    diffs = iter([diff for part in executor.map(diff_chunk, chunks) for diff in part])
-    prefetched = [(base, *next(diffs)) if base is not None else (None, None, None) for base, _ in found]
+    found, prefetched = prefetch_diffs(list(others.values()), executor, base_of)
 
     def inspect(item):
         (number, pr), known, (_, bases) = item
@@ -1336,12 +1339,13 @@ def canonical(name):
     return NID_DISAMBIG.sub("", nid_names.strip_nid_postfix(name))
 
 
-def body_exports(pr, files, names):
+def body_exports(pr, files, names, base=None):
     paths = sorted(path for path in files if path.endswith(".cpp") and library_for_path(path) in names
                    and not any(part.lower() in {"test", "tests"} for part in Path(path).parts))
     if not paths:
         return set()
-    base = merge_base(pr["ref"])
+    if base is None:
+        base = merge_base(pr["ref"])
     if base is None:
         raise RuntimeError(f"cannot inspect function bodies for pull request {pr.get('_number', '?')} without a merge base")
     found = set()
@@ -1389,16 +1393,18 @@ def pull_requests_with(names, prs, jobs):
                 bodies.setdefault(library, {}).setdefault(canonical(name), set()).update(requested)
 
     def inspect(item):
-        number, pr = item
+        (number, pr), known = item
         pr["_number"] = number
         try:
-            files, (exported, added), existing = probe(pr)
-            return files, (exported | body_exports(pr, existing, bodies), added), existing
+            files, (exported, added), existing = probe(pr, prefetched=known)
+            return files, (exported | body_exports(pr, existing, bodies, known[0]), added), existing
         finally:
             pr.pop("_number", None)
 
     with ThreadPoolExecutor(max_workers=jobs) as executor:
-        for index, (number, (_files, (exported, added), _existing)) in enumerate(zip(prs, executor.map(inspect, prs.items())), 1):
+        _, prefetched = prefetch_diffs(list(prs.values()), executor, lambda pr: (merge_base(pr["ref"]), {}))
+        inspected = executor.map(inspect, zip(prs.items(), prefetched))
+        for index, (number, (_files, (exported, added), _existing)) in enumerate(zip(prs, inspected), 1):
             touched = {canonical(name) for name in exported}
             for (_library, nid), defined in added.items():
                 touched.update(canonical(name) for name in defined)

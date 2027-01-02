@@ -510,28 +510,60 @@ LibreSsl3X509Extension* NewExtension(const LibreSslAsn1Object* source, int crit,
     return extension;
 }
 
-LibreSslStack* StackOf(LibreSsl3ExtensionsX509* certificate) {
-    auto* info = const_cast<LibreSsl3ExtensionsCertInfo*>(certificate->certInfo);
-    auto* stack = reinterpret_cast<LibreSslStack*>(const_cast<LibreSsl3Stack*>(info->extensions));
-    if (stack && stack->num < 0) throw std::invalid_argument("X509_add1_ext_i2d: negative extension count");
+template <typename T>
+T ReadGuest(const T* source, const char* function) {
+    T value{};
+    const int savedErrno = errno;
+    const bool ok = source && GuestCopyIn_nid_no_patch(&value, source, sizeof(T));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+    return value;
+}
+
+template <typename T>
+void WriteGuest(T* destination, const T& value, const char* function) {
+    const int savedErrno = errno;
+    const bool ok = destination && GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+}
+
+LibreSslStack* StackOf(LibreSsl3ExtensionsX509* certificate, const char* function) {
+    auto* info = const_cast<LibreSsl3ExtensionsCertInfo*>(ReadGuest(
+        reinterpret_cast<const LibreSsl3ExtensionsCertInfo* const*>(reinterpret_cast<const std::byte*>(certificate) + offsetof(LibreSsl3ExtensionsX509, certInfo)), function));
+    auto* stack = reinterpret_cast<LibreSslStack*>(const_cast<LibreSsl3Stack*>(ReadGuest(
+        reinterpret_cast<const LibreSsl3Stack* const*>(reinterpret_cast<const std::byte*>(info) + offsetof(LibreSsl3ExtensionsCertInfo, extensions)), function)));
+    if (stack && ReadGuest(&stack->num, function) < 0) throw std::invalid_argument("X509_add1_ext_i2d: negative extension count");
     return stack;
 }
 
-bool RemoveExtensionAt(LibreSslStack* stack, int position) {
-    if (!stack || !stack->data || position < 0 || position >= stack->num) return false;
-    auto* removed = reinterpret_cast<LibreSsl3X509Extension*>(stack->data[position]);
-    if (position + 1 < stack->num) {
-        std::memmove(&stack->data[position], &stack->data[position + 1],
-                     static_cast<std::size_t>(stack->num - position - 1) * sizeof(char*));
+bool RemoveExtensionAt(LibreSslStack* stack, int position, const char* function) {
+    if (!stack) return false;
+    const LibreSslStack local = ReadGuest(stack, function);
+    if (!local.data || position < 0 || position >= local.num) return false;
+    auto* removed = reinterpret_cast<LibreSsl3X509Extension*>(ReadGuest(local.data + position, function));
+    if (position + 1 < local.num) {
+        std::vector<char*> tail(static_cast<std::size_t>(local.num - position - 1));
+        const int savedErrno = errno;
+        const bool copiedIn = GuestCopyIn_nid_no_patch(tail.data(), local.data + position + 1, tail.size() * sizeof(char*));
+        errno = savedErrno;
+        if (!copiedIn) GuestFault_nid_no_patch(function);
+        const int savedWriteErrno = errno;
+        const bool copiedOut = GuestCopyOut_nid_no_patch(local.data + position, tail.data(), tail.size() * sizeof(char*));
+        errno = savedWriteErrno;
+        if (!copiedOut) GuestFault_nid_no_patch(function);
     }
-    --stack->num;
-    stack->data[stack->num] = nullptr;
+    const int nextNum = local.num - 1;
+    char* const nullEntry = nullptr;
+    WriteGuest(&stack->num, nextNum, function);
+    WriteGuest(local.data + nextNum, nullEntry, function);
     X509_EXTENSION_free_nid_postfix(removed);
     return true;
 }
 
-void MarkModified(LibreSsl3ExtensionsCertInfo* info) {
-    reinterpret_cast<LibreSsl3X509CertInfo*>(info)->encModified = 1;
+void MarkModified(LibreSsl3ExtensionsCertInfo* info, const char* function) {
+    const int modified = 1;
+    WriteGuest(reinterpret_cast<int*>(reinterpret_cast<std::byte*>(info) + offsetof(LibreSsl3X509CertInfo, encModified)), modified, function);
 }
 
 }
@@ -541,10 +573,11 @@ extern "C" {
 int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate, int nid, void* value,
                                              int crit, std::uint64_t flags) {
     if (!certificate) throw std::invalid_argument(std::string(__func__) + ": null certificate");
-    auto* info = const_cast<LibreSsl3ExtensionsCertInfo*>(certificate->certInfo);
+    auto* info = const_cast<LibreSsl3ExtensionsCertInfo*>(ReadGuest(
+        reinterpret_cast<const LibreSsl3ExtensionsCertInfo* const*>(reinterpret_cast<const std::byte*>(certificate) + offsetof(LibreSsl3ExtensionsX509, certInfo)), __func__));
     if (!info) throw std::invalid_argument(std::string(__func__) + ": null certificate info");
 
-    LibreSslStack* stack = StackOf(certificate);
+    LibreSslStack* stack = StackOf(certificate, __func__);
     const std::uint64_t operation = flags & OperationMask;
     if (!IsOperation(operation)) {
         if ((flags & SilentFlag) == 0) PutError(UnsupportedOptionReason);
@@ -584,8 +617,8 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate
             if ((flags & SilentFlag) == 0) PutError(ExtensionNotFoundReason);
             return 0;
         }
-        if (!RemoveExtensionAt(stack, position)) return -1;
-        MarkModified(info);
+        if (!RemoveExtensionAt(stack, position, __func__)) return -1;
+        MarkModified(info, __func__);
         return 1;
     }
 
@@ -627,10 +660,12 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate
     }
 
     if (position >= 0) {
-        auto* replaced = reinterpret_cast<LibreSsl3X509Extension*>(stack->data[position]);
-        stack->data[position] = reinterpret_cast<char*>(extension);
+        char** const data = ReadGuest(&stack->data, __func__);
+        auto* replaced = reinterpret_cast<LibreSsl3X509Extension*>(ReadGuest(data + position, __func__));
+        char* const nextEntry = reinterpret_cast<char*>(extension);
+        WriteGuest(data + position, nextEntry, __func__);
         X509_EXTENSION_free_nid_postfix(replaced);
-        MarkModified(info);
+        MarkModified(info, __func__);
         return 1;
     }
 
@@ -641,18 +676,20 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate
             X509_EXTENSION_free_nid_postfix(extension);
             return -1;
         }
-        info->extensions = reinterpret_cast<const LibreSsl3Stack*>(stack);
+        const LibreSsl3Stack* const guestStack = reinterpret_cast<const LibreSsl3Stack*>(stack);
+        WriteGuest(reinterpret_cast<const LibreSsl3Stack**>(reinterpret_cast<std::byte*>(info) + offsetof(LibreSsl3ExtensionsCertInfo, extensions)), guestStack, __func__);
         created = true;
     }
     if (!sk_push_nid_postfix(stack, extension)) {
         X509_EXTENSION_free_nid_postfix(extension);
         if (created) {
             sk_free_nid_postfix(stack);
-            info->extensions = nullptr;
+            const LibreSsl3Stack* const nullStack = nullptr;
+            WriteGuest(reinterpret_cast<const LibreSsl3Stack**>(reinterpret_cast<std::byte*>(info) + offsetof(LibreSsl3ExtensionsCertInfo, extensions)), nullStack, __func__);
         }
         return -1;
     }
-    MarkModified(info);
+    MarkModified(info, __func__);
     return 1;
 }
 

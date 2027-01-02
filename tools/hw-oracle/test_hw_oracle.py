@@ -1119,6 +1119,31 @@ class VulkanRuntimeTests(unittest.TestCase):
                 self.assertEqual(hw_oracle.main(), 0)
         self.assertTrue(json.loads(output.getvalue())["validation_only"])
 
+    def test_mixed_ieee_and_dx10_clamp_pairs_are_refused_offline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            body, rows = Path(directory) / "body.s", Path(directory) / "rows.txt"
+            body.write_text("s_nop 0", encoding="utf-8")
+            rows.write_text("1 2 3 4\n", encoding="utf-8")
+            base = {name: str(value) for name, value in MODES.items() if name not in ("ieee", "dx10_clamp")}
+            cases = (({"ieee": "none", "dx10_clamp": "1"}, 2), ({"ieee": "0", "dx10_clamp": "none"}, 2),
+                     ({"ieee": "none", "dx10_clamp": "none"}, 0), ({"ieee": "0", "dx10_clamp": "1"}, 0))
+            for pair, expected in cases:
+                options = [part for name, value in {**base, **pair}.items() for part in ["--" + name.replace("_", "-"), value]]
+                argv = ["hw_oracle.py", str(body), str(rows), *options, "--validate-only", "--json"]
+                with self.subTest(pair=pair), patch("sys.argv", argv), \
+                        patch.object(hw_oracle, "run", side_effect=AssertionError("run")), \
+                        patch.object(hw_oracle, "target", side_effect=AssertionError("target lookup")), \
+                        patch.object(hw_oracle, "vulkan_runner", side_effect=AssertionError("runner lookup")), \
+                        contextlib.redirect_stderr(io.StringIO()) as errors, contextlib.redirect_stdout(io.StringIO()) as output:
+                    if expected:
+                        with self.assertRaises(SystemExit) as exited:
+                            hw_oracle.main()
+                        self.assertEqual(exited.exception.code, expected)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertIn("ieee and dx10_clamp must both be none", errors.getvalue())
+                    else:
+                        self.assertEqual(hw_oracle.main(), 0)
+
     def test_json_report_names_the_runtime(self):
         os.environ["HW_ORACLE_TARGET"] = "gfx1036"
         with tempfile.TemporaryDirectory() as directory:

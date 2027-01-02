@@ -265,6 +265,83 @@ void UnwatchedHandoff(Fixture& fixture, std::string_view mode) {
     if (gpuAfter) fixture.CheckDepth(2u);
 }
 
+void LeavesWatch(Fixture& fixture, std::string_view mode) {
+    const auto store = [&] {
+        std::memset(reinterpret_cast<void*>(fixture.Stencil()), 5, Block);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    };
+    fixture.Write(0u, 203u);
+    const bool again = mode.starts_with("leaves_watch_again");
+    const bool complement = mode == "leaves_watch_cpu_complement";
+    const bool takenBack = mode == "leaves_watch_cpu_taken_back";
+    const bool handedOn = mode == "leaves_watch_cpu_handed_on" || takenBack;
+    const bool otherSwizzle = mode.find("_other_swizzle") != std::string_view::npos;
+    if (mode == "leaves_watch_cpu_before" || complement || handedOn || otherSwizzle) store();
+    if (mode == "leaves_watch_cpu_before_check") AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t address, std::size_t bytes, bool checked) { if (!checked) std::memset(reinterpret_cast<void*>(address), 5, bytes); });
+    if (mode == "leaves_watch_cpu_after_check") AgcDriver::Graphics::SetStencilUnwatchHookForTest([](std::uint64_t address, std::size_t bytes, bool checked) { if (checked) std::memset(reinterpret_cast<void*>(address), 5, bytes); });
+    AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    AgcDriver::Graphics::SetStencilUnwatchHookForTest(nullptr);
+    Require(!AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane stayed write-watched");
+    if (again) {
+        if (mode == "leaves_watch_again_cpu") store();
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> plane{{{fixture.Stencil(), fixture.Stencil() + Block}}};
+        AgcDriver::GuestMemory::Rewatch(plane);
+        Require(AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block), "the stencil plane is not write-watched again");
+        if (!otherSwizzle) AgcDriver::GuestMemory::Unwatch(fixture.Stencil(), Block);
+    }
+    if (handedOn) {
+        if (takenBack) fixture.Write(1u, 91u);
+        const std::uint8_t newest = takenBack ? 91u : 5u;
+        const auto tested = fixture.Draw(fixture.Surface(takenBack ? 0u : 2u), Fixture::Options(newest, false));
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block));
+        fixture.device.WaitIdle();
+        std::vector<std::byte> held(Block);
+        AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), held);
+        const auto right = std::ranges::count(held, static_cast<std::byte>(newest));
+        const std::string what = takenBack ? "a draw of a second surface, taken back by the first one," : "a CPU store over a drawn stencil plane, handed on to another surface,";
+        Require(tested == Texels && right == static_cast<std::ptrdiff_t>(Block), what + " is seen by " + std::to_string(tested) + " of " + std::to_string(Texels) + " samples and " + std::to_string(right) + " of " + std::to_string(Block) + " bytes in memory");
+        return;
+    }
+    if (otherSwizzle) {
+        const bool drawn = mode.ends_with("_drawn");
+        const bool cleared = mode.ends_with("_cleared");
+        auto other = fixture.Surface(1u);
+        other.swizzle = 0u;
+        if (cleared) {
+            other.htile = fixture.Stencil(3u);
+            std::memset(reinterpret_cast<void*>(other.htile), 0xff, Block);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            other.htileStencil = true;
+        }
+        const std::uint8_t newest = drawn ? 91u : cleared ? 0u : 5u;
+        static_cast<void>(fixture.Draw(other, Fixture::Options(91u, drawn)));
+        if (cleared) {
+            AgcDriver::Graphics::NoteDepthMetadataFill(other.htile, Block, 0u);
+            Require(fixture.Draw(other, Fixture::Options(0u, false)) == Texels, "the surface with another swizzle does not hold its HTILE clear");
+        }
+        const auto tested = fixture.Draw(fixture.Surface(0u), Fixture::Options(newest, false));
+        Require(tested == Texels, std::to_string(tested) + " of " + std::to_string(Texels) + " samples see " + (drawn ? "the draw of a surface with another swizzle" : cleared ? "the HTILE clear of a surface with another swizzle" : "a CPU store") + " once the first surface has a stencil plane back that left the write watch");
+        return;
+    }
+    if (mode == "leaves_watch_cpu_after") store();
+    if (complement) {
+        *reinterpret_cast<std::uint8_t*>(fixture.Stencil()) = 0xfau;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block));
+    fixture.device.WaitIdle();
+    std::vector<std::byte> bytes(Block);
+    AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), bytes);
+    const auto expected = mode == "leaves_watch" || mode == "leaves_watch_again" ? std::byte{203} : std::byte{5};
+    const std::uint32_t replaced = complement ? 1u : 0u;
+    Require(!complement || bytes.front() == std::byte{0xfa}, "the byte the CPU stored after a stencil plane left the write watch is not in memory");
+    const auto kept = std::ranges::count(bytes, expected);
+    Require(kept == static_cast<std::ptrdiff_t>(Block - replaced), std::to_string(kept) + " of " + std::to_string(Block) + (expected == std::byte{5} ? " bytes the CPU stored over a drawn stencil plane that leaves the write watch are kept" : " bytes of a drawn stencil plane that left the write watch reached memory"));
+    const auto drawn = fixture.Draw(fixture.Surface(0u), Fixture::Options(static_cast<std::uint8_t>(expected), false));
+    Require(drawn == Texels - replaced, std::to_string(drawn) + " of " + std::to_string(Texels - replaced) + " samples of a stencil plane that left the write watch are tested against the newest value");
+    Require(!complement || fixture.Draw(fixture.Surface(0u), Fixture::Options(0xfau, false)) == 1u, "no sample holds the byte the CPU stored after a stencil plane left the write watch");
+}
+
 void PendingClear(Fixture& fixture) {
     auto surface = fixture.Surface(0u);
     surface.htile = fixture.Stencil(3u);
@@ -360,12 +437,17 @@ int main(int argc, char** argv) {
         if (mode == "write" || mode == "d16") SharedWrites(fixture);
         else if (mode == "alternate") AlternatingWrites(fixture);
         else if (mode == "readonly") ReadOnly(fixture);
-        else if (mode == "cpu" || mode == "cpu_fresh") {
+        else if (mode == "cpu" || mode == "cpu_fresh" || mode.starts_with("leaves_watch")) {
             if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block)) {
                 std::puts("skipped, guest write watch unavailable");
                 return VulkanTestSkipped;
             }
-            CpuStore(fixture, mode == "cpu_fresh");
+            if (mode.starts_with("leaves_watch_again") && !AgcDriver::GuestMemory::RewatchSupported()) {
+                std::puts("skipped, the guest write watch cannot take a range back");
+                return VulkanTestSkipped;
+            }
+            if (mode.starts_with("leaves_watch")) LeavesWatch(fixture, mode);
+            else CpuStore(fixture, mode == "cpu_fresh");
         } else if (mode == "unwatched_cpu_fresh" || mode == "unwatched_cpu_reused" || mode == "unwatched_cpu_after" || mode == "unwatched_gpu_after") {
             UnwatchedHandoff(fixture, mode);
         } else if (mode == "clear") PendingClear(fixture);

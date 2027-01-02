@@ -15,11 +15,13 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <source_location>
 #include <thread>
 
 #ifdef _WIN32
@@ -32,7 +34,12 @@ constexpr NativeSocket NativeInvalid = -1;
 static void CloseNative(NativeSocket socket) { close(socket); }
 #endif
 
-static void Require(bool value) { if (!value) std::abort(); }
+static void Require(bool value, const std::source_location where = std::source_location::current()) {
+    if (value) return;
+    const int host = errno;
+    std::fprintf(stderr, "guest_select_urgent_data: the check at line %u failed (guest errno %d, host errno %d)\n", static_cast<unsigned>(where.line()), *__error_nid_postfix(), host);
+    std::abort();
+}
 
 constexpr short Priority = 0x2;
 constexpr short In = 0x1;
