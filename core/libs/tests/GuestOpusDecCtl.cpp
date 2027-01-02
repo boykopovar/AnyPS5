@@ -2,15 +2,28 @@
 #include "prx/libSceOpusDec/libSceOpusDec.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
 
 #include <opus.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef far
+#undef near
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -132,6 +145,195 @@ void RequireRequests(const Api& api) {
     Require(api.terminate(&context) == 0);
 }
 
+std::size_t PageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    Require(page > 0);
+    return static_cast<std::size_t>(page);
+#endif
+}
+
+std::uint8_t* MapPages(std::size_t bytes) {
+#ifdef _WIN32
+    return static_cast<std::uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    void* memory = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? nullptr : static_cast<std::uint8_t*>(memory);
+#endif
+}
+
+void UnmapPages(std::uint8_t* memory, std::size_t bytes) {
+#ifdef _WIN32
+    (void)bytes;
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, bytes);
+#endif
+}
+
+bool ProtectReadOnly(std::uint8_t* memory, std::size_t bytes) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    return VirtualProtect(memory, bytes, PAGE_READONLY, &previous) != 0;
+#else
+    return mprotect(memory, bytes, PROT_READ) == 0;
+#endif
+}
+
+bool UnmapSecondPage(std::uint8_t* memory, std::size_t page) {
+#ifdef _WIN32
+    return VirtualFree(memory + page, page, MEM_DECOMMIT) != 0;
+#else
+    return munmap(memory + page, page) == 0;
+#endif
+}
+
+void RequireOutputPointers(const Api& api, const std::vector<std::uint8_t>& packet) {
+    std::uint32_t context = 0;
+    Require(api.initialize(&context) == 0);
+    std::array<std::uint8_t, 640> state{};
+    Require(api.createEx(&context, state.data(), 48000, 2) == 0);
+    Require(api.ctl(state.data(), OPUS_SET_GAIN_REQUEST, -300) == 0);
+    Require(api.ctl(state.data(), OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST, 1) == 0);
+    if (!api.celt) {
+        Require(api.ctl(state.data(), OPUS_SET_INBAND_FEC_REQUEST, 1) == 0);
+        Require(api.ctl(state.data(), 4050, 1) == 0);
+    }
+
+    auto* unmapped = reinterpret_cast<std::int32_t*>(0x10);
+    auto* wraparound = reinterpret_cast<std::int32_t*>(std::numeric_limits<std::uintptr_t>::max() - 1);
+    const std::size_t page = PageBytes();
+    Require(page >= sizeof(std::int32_t) * 2);
+
+    std::vector<int> getRequests{
+        OPUS_GET_SAMPLE_RATE_REQUEST,
+        OPUS_GET_FINAL_RANGE_REQUEST,
+        OPUS_GET_GAIN_REQUEST,
+        OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST,
+    };
+    if (!api.celt) {
+        getRequests.push_back(OPUS_GET_INBAND_FEC_REQUEST);
+        getRequests.push_back(4051);
+    }
+
+    std::uint8_t* readOnly = MapPages(page);
+    Require(readOnly != nullptr);
+    std::memset(readOnly, 0x5a, page);
+    Require(ProtectReadOnly(readOnly, page));
+
+    std::uint8_t* partial = MapPages(page * 2);
+    Require(partial != nullptr);
+    std::memset(partial, 0x5a, page);
+    Require(UnmapSecondPage(partial, page));
+    auto* partialStraddle = reinterpret_cast<std::int32_t*>(partial + page - 2);
+
+    std::uint8_t* mixed = MapPages(page * 2);
+    Require(mixed != nullptr);
+    std::memset(mixed, 0x5a, page * 2);
+    Require(ProtectReadOnly(mixed + page, page));
+    auto* mixedStraddle = reinterpret_cast<std::int32_t*>(mixed + page - 2);
+
+    std::uint8_t* writableTwo = MapPages(page * 2);
+    Require(writableTwo != nullptr);
+    std::memset(writableTwo, 0x5a, page * 2);
+    auto* mappedStraddle = reinterpret_cast<std::int32_t*>(writableTwo + page - 2);
+
+    for (int request : getRequests) {
+        errno = 71;
+        Require(api.ctl(state.data(), request, unmapped) == api.error(13) && errno == 71);
+        errno = 71;
+        Require(api.ctl(state.data(), request, wraparound) == api.error(13) && errno == 71);
+        errno = 71;
+        Require(api.ctl(state.data(), request, reinterpret_cast<std::int32_t*>(readOnly)) == api.error(13) && errno == 71);
+        Require(readOnly[0] == 0x5a && readOnly[1] == 0x5a && readOnly[2] == 0x5a && readOnly[3] == 0x5a);
+        errno = 71;
+        Require(api.ctl(state.data(), request, partialStraddle) == api.error(13) && errno == 71);
+        Require(partial[page - 2] == 0x5a && partial[page - 1] == 0x5a);
+        errno = 71;
+        Require(api.ctl(state.data(), request, mixedStraddle) == api.error(13) && errno == 71);
+        Require(mixed[page - 2] == 0x5a && mixed[page - 1] == 0x5a && mixed[page] == 0x5a && mixed[page + 1] == 0x5a);
+    }
+
+    Require(api.ctl(state.data(), OPUS_GET_SAMPLE_RATE_REQUEST, mappedStraddle) == 0);
+    std::int32_t sampleRate = 0;
+    std::memcpy(&sampleRate, mappedStraddle, sizeof(sampleRate));
+    Require(sampleRate == 48000);
+    Require(writableTwo[page - 3] == 0x5a && writableTwo[page + 2] == 0x5a);
+
+    std::int32_t sentinel = 0x5a5a5a5a;
+    errno = 71;
+    Require(api.ctl(state.data(), -1, unmapped, &sentinel) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    errno = 71;
+    Require(api.ctl(state.data(), -1, &sentinel, unmapped) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    errno = 71;
+    Require(api.ctl(state.data(), -1, wraparound, &sentinel) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    errno = 71;
+    Require(api.ctl(state.data(), -1, &sentinel, wraparound) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    errno = 71;
+    Require(api.ctl(state.data(), -1, reinterpret_cast<std::int32_t*>(readOnly), &sentinel) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    Require(readOnly[0] == 0x5a && readOnly[1] == 0x5a && readOnly[2] == 0x5a && readOnly[3] == 0x5a);
+    errno = 71;
+    Require(api.ctl(state.data(), -1, &sentinel, reinterpret_cast<std::int32_t*>(readOnly)) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    Require(readOnly[0] == 0x5a && readOnly[1] == 0x5a && readOnly[2] == 0x5a && readOnly[3] == 0x5a);
+    errno = 71;
+    Require(api.ctl(state.data(), -1, partialStraddle, &sentinel) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    Require(partial[page - 2] == 0x5a && partial[page - 1] == 0x5a);
+    errno = 71;
+    Require(api.ctl(state.data(), -1, &sentinel, partialStraddle) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    Require(partial[page - 2] == 0x5a && partial[page - 1] == 0x5a);
+    errno = 71;
+    Require(api.ctl(state.data(), -1, mixedStraddle, &sentinel) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    Require(mixed[page - 2] == 0x5a && mixed[page - 1] == 0x5a && mixed[page] == 0x5a && mixed[page + 1] == 0x5a);
+    errno = 71;
+    Require(api.ctl(state.data(), -1, &sentinel, mixedStraddle) == api.error(13) && errno == 71 && sentinel == 0x5a5a5a5a);
+    Require(mixed[page - 2] == 0x5a && mixed[page - 1] == 0x5a && mixed[page] == 0x5a && mixed[page + 1] == 0x5a);
+
+    std::int32_t aliased = 0x5a5a5a5a;
+    Require(api.ctl(state.data(), -1, &aliased, &aliased) == 0 && aliased == 0);
+    std::int32_t zero = 123;
+    std::memcpy(mappedStraddle, &zero, sizeof(zero));
+    Require(api.ctl(state.data(), -1, mappedStraddle, &zero) == 0 && zero == 0);
+    std::memcpy(&zero, mappedStraddle, sizeof(zero));
+    Require(zero == 0);
+    Require(writableTwo[page - 3] == 0x5a && writableTwo[page + 2] == 0x5a);
+
+    if (!api.celt) Require(api.ctl(state.data(), 4050, 0) == 0);
+    std::vector<std::int16_t> pcm(960 * 2);
+    Require(api.decode(state.data(), packet.data(), static_cast<int>(packet.size()), pcm.data(), 960 * 4) == 960 * 4);
+    const std::int32_t range = Get(api, state.data(), OPUS_GET_FINAL_RANGE_REQUEST);
+    Require(range != 0);
+    Require(api.ctl(state.data(), OPUS_GET_FINAL_RANGE_REQUEST, mappedStraddle) == 0);
+    std::int32_t straddledRange = 0;
+    std::memcpy(&straddledRange, mappedStraddle, sizeof(straddledRange));
+    Require(straddledRange == range);
+    bool threwAfterDecode = false;
+    try {
+        api.ctl(state.data(), -1, unmapped, &sentinel);
+    } catch (const std::runtime_error&) {
+        threwAfterDecode = true;
+    }
+    Require(threwAfterDecode && sentinel == 0x5a5a5a5a);
+
+    UnmapPages(writableTwo, page * 2);
+    UnmapPages(mixed, page * 2);
+    UnmapPages(partial, page);
+    UnmapPages(readOnly, page);
+
+    Require(Get(api, state.data(), OPUS_GET_SAMPLE_RATE_REQUEST) == 48000);
+    Require(Get(api, state.data(), OPUS_GET_GAIN_REQUEST) == -300);
+    Require(Get(api, state.data(), OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST) == 1);
+    if (!api.celt) {
+        Require(Get(api, state.data(), OPUS_GET_INBAND_FEC_REQUEST) == 1);
+        Require(Get(api, state.data(), 4051) == 0);
+    }
+    Require(api.destroy(state.data()) == 0);
+    Require(api.terminate(&context) == 0);
+}
+
 void RequireDecoding(const Api& api, const std::vector<std::vector<std::uint8_t>>& packets) {
     std::uint32_t context = 0;
     Require(api.initialize(&context) == 0);
@@ -238,6 +440,7 @@ int main() {
     const auto packets = Packets(12);
     for (const auto* api : {&opus, &celt}) {
         RequireRequests(*api);
+        RequireOutputPointers(*api, packets[0]);
         RequireDecoding(*api, packets);
     }
     RequireInterleavedStreams(opus, packets);
