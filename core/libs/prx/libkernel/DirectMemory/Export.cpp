@@ -350,6 +350,10 @@ void DropRangeNames(std::uintptr_t address, size_t len) {
  EraseRangeNames(address, address + len);
 }
 
+void NameRangeAfterCaller(std::uintptr_t address, size_t len, const void* returnAddress) {
+ NameUnnamedRange(reinterpret_cast<const void*>(address), len, CallerRangeName(returnAddress));
+}
+
 static size_t DirectMemoryLimit() {
     static const size_t size = [] {
         if (std::getenv("APS5_DIRECT_MEMORY_FROM_FLEXIBLE") == nullptr) return DIRECT_MEMORY_SIZE;
@@ -647,11 +651,14 @@ int APS5_VABI sceKernelReleaseDirectMemory(int64_t start, size_t len) {
 }
 
 int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, size_t alignment) {
+ auto unnamed = CallerRangeName(__builtin_return_address(0));
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
  bool refinedReservation = false;
  const int result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
- if (result != 0 || refinedReservation) return result;
+ if (result != 0) return result;
+ NameUnnamedRange(hint, len, std::move(unnamed));
+ if (refinedReservation) return 0;
  _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
  return WriteMapSlot(addr, hint);
 }
@@ -679,12 +686,14 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
  if (GuestReservation(address, &reservedStart, &reservedEnd)) {
   info->start = reservedStart;
   info->end = reservedEnd;
+  ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   return 0;
  }
  const auto best = GuestAllocations::GuestAllocationsLookup_nid_postfix(address, (flags & findNext) != 0);
  if (best != nullptr && best->address > address && GuestReservation(best->address, &reservedStart, &reservedEnd)) {
   info->start = reservedStart;
   info->end = reservedEnd;
+  ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   return 0;
  }
  if (best != nullptr) {

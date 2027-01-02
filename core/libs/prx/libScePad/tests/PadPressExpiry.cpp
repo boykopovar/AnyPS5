@@ -55,6 +55,29 @@ void Expect(const char* name, std::uint32_t buttons, unsigned r2 = 0, unsigned l
         data.buttons, data.analog_buttons_r2, data.analog_buttons_l2);
 }
 
+void CheckReplayOrigin() {
+    Publish(Circle);
+    nowUs += 300000;
+    Publish(0);
+    nowUs += 100000;
+    PadData samples[8]{};
+    if (Pad::Read(samples, 8) != 2 || samples[0].buttons != Cross || samples[1].buttons != Cross) {
+        ++failures;
+        std::fprintf(stderr, "queued input advanced replay before the first read\n");
+    }
+    Expect("first replay read", Cross);
+    nowUs += 149999;
+    Expect("before replay release", Cross);
+    Publish(Circle);
+    ++nowUs;
+    Publish(0);
+    Expect("at replay release", 0);
+    if (Pad::Read(samples, 8) != 2 || samples[0].buttons != Cross || samples[1].buttons != 0) {
+        ++failures;
+        std::fprintf(stderr, "buffered input lost the replay release boundary\n");
+    }
+}
+
 void Begin(std::uint64_t interval = 1000) {
     nowUs += 1000000;
     Publish(0);
@@ -63,6 +86,44 @@ void Begin(std::uint64_t interval = 1000) {
     Pad::ReadState();
     nowUs += interval;
     Pad::ReadState();
+}
+
+void CheckMotionResume() {
+    PadInputState moving;
+    moving.hasMotion = true;
+    moving.gyro[1] = 1.0f;
+    for (int port : {2, 3}) {
+        Pad::SetConnected(port, false);
+        Pad::SetConnected(port, true);
+        Pad::ResetOrientation(port);
+        PadPublishInputForPort_nid_postfix(port, moving);
+    }
+    nowUs += 30000;
+    for (int port : {2, 3}) {
+        if (Pad::ReadState(port).orientation_y <= 0.0f) {
+            ++failures;
+            std::fprintf(stderr, "port %d did not rotate before motion was disabled\n", port);
+        }
+        Pad::SetMotionEnabled(port, false);
+    }
+    nowUs += 100000;
+    Pad::ReadState(3);
+    for (int port : {2, 3}) {
+        Pad::SetMotionEnabled(port, true);
+        const auto resumed = Pad::ReadState(port);
+        if (resumed.orientation_y != 0.0f || resumed.orientation_w != 1.0f || resumed.angular_velocity_y != 1.0f) {
+            ++failures;
+            std::fprintf(stderr, "port %d resumed with orientation y %f and gyro y %f\n", port, resumed.orientation_y, resumed.angular_velocity_y);
+        }
+    }
+    nowUs += 10000;
+    Pad::SetMotionEnabled(2, true);
+    const auto first = Pad::ReadState(2);
+    const auto second = Pad::ReadState(3);
+    if (first.orientation_y <= 0.0f || first.orientation_y != second.orientation_y) {
+        ++failures;
+        std::fprintf(stderr, "a repeated enable changed motion integration\n");
+    }
 }
 
 void CheckStaleMotionReplay(bool sameTime) {
@@ -307,6 +368,71 @@ void CheckCommandTimestamps() {
             std::fprintf(stderr, " [%d: t=%llu b=%x]", i, static_cast<unsigned long long>(samples[i].timestamp - started), samples[i].buttons);
         }
         std::fprintf(stderr, "\n");
+    }
+
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    constexpr unsigned left = 0x200000, right = 0x400000;
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 2 4\n0 100 %u\n100 100 %u\n200 50 %u\n300 50 %u\n",
+        left, left | Circle, left | right, left);
+    std::fclose(file);
+    nowUs += 100000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    Publish(0, 0, 0, true);
+    nowUs += 10000;
+    Pad::ReadState();
+    Publish(0);
+    const auto check = [](const char* label, unsigned buttons, unsigned x) {
+        const auto data = Pad::ReadState();
+        if (data.buttons != buttons || data.touch_data_touch_num != (x != 0) || data.touch_data_touch0_x != x) {
+            ++failures;
+            std::fprintf(stderr, "%s: buttons %x contacts %u x %u\n", label, data.buttons,
+                data.touch_data_touch_num, data.touch_data_touch0_x);
+        }
+    };
+    nowUs += 10000;
+    check("held half after dialog", 0, 0);
+    nowUs += 90000;
+    check("adjacent hold with fresh button", Circle, 0);
+    nowUs += 100000;
+    check("fresh opposite half", TouchPad, kTouchPadWidth * 3 / 4);
+    nowUs += 100000;
+    check("new press after unsampled gap", TouchPad, kTouchPadWidth / 4);
+
+    Begin();
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 3 2\n10 30 %u\n100 50 %u\n", left, left);
+    std::fclose(file);
+    nowUs += 100000;
+    const auto origin3 = nowUs;
+    Expect("arm separated touches", 0);
+    nowUs += 20000;
+    Publish(Circle);
+    nowUs += 10000;
+    Publish(0);
+    nowUs += 5000;
+    if (Pad::Read(samples, 1) != 1 || samples[0].timestamp != origin3 + 10000 || samples[0].buttons != TouchPad) {
+        ++failures;
+        std::fprintf(stderr, "first touch missing before capture\n");
+    }
+    nowUs = origin3 + 110000;
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    const int queued = Pad::Read(samples, 8);
+    for (int i = 0; i < 2; ++i) {
+        if (queued <= i || samples[i].timestamp != origin3 + 20000 + i * 10000 ||
+            samples[i].buttons != (TouchPad | (i == 0 ? Circle : 0u)) ||
+            samples[i].touch_data_touch_num != 1 || samples[i].touch_data_touch0_x != kTouchPadWidth / 4) {
+            ++failures;
+            std::fprintf(stderr, "earlier touch lost from queued sample %d\n", i);
+        }
     }
 }
 
@@ -622,6 +748,10 @@ extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long lo
 
 int main(int argc, char** argv) {
     Pad::Initialize();
+    if (argc == 2 && std::string_view(argv[1]) == "replay") {
+        CheckReplayOrigin();
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "commands") {
         CheckCommandTimestamps();
         return failures == 0 ? 0 : 1;
@@ -636,6 +766,7 @@ int main(int argc, char** argv) {
         else CheckScriptDialog();
         return failures == 0 ? 0 : 1;
     }
+    CheckMotionResume();
     CheckStaleMotionReplay(false);
     CheckStaleMotionReplay(true);
     CheckTiltCorrection();

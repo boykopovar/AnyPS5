@@ -1,5 +1,7 @@
 if(WIN32)
-    target_sources(agc_driver_memory_types_tests PRIVATE Execution/src/MemoryTypes.cpp tests/AllocationFailure.cpp)
+    if(NOT ANYPS5_AGC_EXECUTION_TESTS OR "MemoryTypes" IN_LIST ANYPS5_AGC_EXECUTION_TESTS)
+        target_sources(agc_driver_memory_types_tests PRIVATE Execution/src/MemoryTypes.cpp tests/AllocationFailure.cpp)
+    endif()
     target_link_libraries(agc_driver_memory_types_tests PRIVATE libkernel)
     if(BUILD_TESTING)
         set_tests_properties(agc_driver_memory_types PROPERTIES TIMEOUT 30)

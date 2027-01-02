@@ -323,21 +323,21 @@ private:
         codes.setupState(prepared.data(), instanceId, sampleRate, channels);
         if (!GuestCopyOut_nid_no_patch(state, prepared.data(), codes.stateSize)) GuestFault_nid_no_patch(__func__);
         EraseReplaced(state, replaced);
-        auto encoder = std::make_shared<Encoder>();
-        encoder->context = context;
-        encoder->channels = channels;
-        encoder->sampleRate = sampleRate;
-        int opusError = OPUS_OK;
-        encoder->codec.reset(opus_encoder_create(sampleRate, channels, application, &opusError));
-        if (opusError == OPUS_ALLOC_FAIL) {
+        try {
+            auto encoder = std::make_shared<Encoder>();
+            encoder->context = context;
+            encoder->channels = channels;
+            encoder->sampleRate = sampleRate;
+            int opusError = OPUS_OK;
+            encoder->codec.reset(opus_encoder_create(sampleRate, channels, application, &opusError));
+            if (opusError == OPUS_ALLOC_FAIL) throw std::bad_alloc();
+            if (!encoder->codec || opusError != OPUS_OK) fail("cannot create libopus encoder");
+            encoders.emplace(instanceId, std::move(encoder));
+        } catch (...) {
+            Retire(replaced);
             clearState(state);
-            throw std::bad_alloc();
+            throw;
         }
-        if (!encoder->codec || opusError != OPUS_OK) {
-            clearState(state);
-            fail("cannot create libopus encoder");
-        }
-        encoders.emplace(instanceId, std::move(encoder));
         return replaced;
     }
 

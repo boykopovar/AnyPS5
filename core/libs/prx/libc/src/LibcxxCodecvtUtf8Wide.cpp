@@ -107,21 +107,238 @@ private:
     std::size_t position = 0;
 };
 
+constexpr std::size_t StateBytes = 16;
+using ConversionState = std::array<unsigned char, StateBytes>;
+
+void CheckBaseFacet(const void* self) {
+    WideCodecvt facet{};
+    GuestCopyInOrThrow(&facet, self, sizeof(facet), "libc++ codecvt<wchar_t>: unreadable facet");
+}
+
+ConversionState ReadConversionState(void* state) {
+    ConversionState value{};
+    GuestCopyInOrThrow(value.data(), state, value.size(), "libc++ codecvt<wchar_t>: unreadable conversion state");
+    return value;
+}
+
+void WriteConversionState(void* state, const ConversionState& value, const ConversionState& initial) {
+    if (value == initial) return;
+    GuestCopyOutOrThrow(state, value.data(), value.size(), "libc++ codecvt<wchar_t>: unwritable conversion state");
+}
+
+template <typename TElement>
+std::size_t FindNull(GuestSourceWindow<TElement>& source, std::size_t start, std::size_t count) {
+    for (std::size_t index = start; index < count; ++index)
+        if (source[index] == 0) return index;
+    return count;
+}
+
+template <typename TElement>
+std::size_t CopySource(GuestSourceWindow<TElement>& source, std::size_t offset, std::size_t count, TElement* destination, std::size_t capacity) {
+    const std::size_t length = count < capacity ? count : capacity;
+    for (std::size_t index = 0; index < length; ++index) destination[index] = source[offset + index];
+    return length;
+}
+
+int APS5_VABI BaseOut(
+    const void* self, void* state, const char16_t* from, const char16_t* fromEnd, const char16_t** fromNext,
+    char* to, char* toEnd, char** toNext
+) {
+    CheckBaseFacet(self);
+    const auto initial = ReadConversionState(state);
+    auto current = initial;
+    const auto inCount = Count(from, fromEnd);
+    const auto outCount = Count(to, toEnd);
+    GuestSourceWindow<char16_t> source(from, inCount, "libc++ codecvt<wchar_t>: unreadable source range");
+    GuestDestinationWindow<char> destination(to, "libc++ codecvt<wchar_t>: unwritable destination range");
+    std::size_t fend = FindNull(source, 0, inCount);
+    std::size_t frm = 0;
+    std::size_t toPos = 0;
+    std::size_t frmNext = 0;
+    std::size_t toNextPos = 0;
+    std::array<char, 6> buffer{};
+    const auto finish = [&](int result, std::size_t read, std::size_t written) {
+        destination.Flush();
+        WriteConversionState(state, current, initial);
+        WriteNext(fromNext, from + read);
+        WriteNext(toNext, to + written);
+        return result;
+    };
+    while (frm < inCount && toPos < outCount) {
+        std::size_t cursor = frm;
+        std::size_t room = outCount - toPos;
+        std::size_t written = 0;
+        while (cursor < fend && room > 0) {
+            const auto length = wcrtomb_nid_postfix(buffer.data(), static_cast<std::uint16_t>(source[cursor]), current.data());
+            if (length == static_cast<std::size_t>(-1)) return finish(Error, cursor, toPos + written);
+            if (length > room) break;
+            for (std::size_t index = 0; index < length; ++index) destination.Put(buffer[index]);
+            ++cursor;
+            written += length;
+            room -= length;
+        }
+        frmNext = cursor;
+        if (written == 0) return finish(Partial, frmNext, toPos);
+        toNextPos = toPos + written;
+        if (toNextPos == outCount) break;
+        if (fend != inCount) {
+            const auto length = wcrtomb_nid_postfix(buffer.data(), 0, current.data());
+            if (length == static_cast<std::size_t>(-1)) return finish(Error, frmNext, toNextPos);
+            if (length > outCount - toNextPos) return finish(Partial, frmNext, toNextPos);
+            for (std::size_t index = 0; index < length; ++index) destination.Put(buffer[index]);
+            toNextPos += length;
+            ++frmNext;
+            fend = FindNull(source, frmNext, inCount);
+        }
+        frm = frmNext;
+        toPos = toNextPos;
+    }
+    return finish(frmNext == inCount ? Ok : Partial, frmNext, toNextPos);
+}
+
+int APS5_VABI BaseIn(
+    const void* self, void* state, const char* from, const char* fromEnd, const char** fromNext,
+    char16_t* to, char16_t* toEnd, char16_t** toNext
+) {
+    CheckBaseFacet(self);
+    const auto initial = ReadConversionState(state);
+    auto current = initial;
+    const auto inCount = Count(from, fromEnd);
+    const auto outCount = Count(to, toEnd);
+    GuestSourceWindow<char> source(from, inCount, "libc++ codecvt<wchar_t>: unreadable source range");
+    GuestDestinationWindow<char16_t> destination(to, "libc++ codecvt<wchar_t>: unwritable destination range");
+    std::size_t fend = FindNull(source, 0, inCount);
+    std::size_t frm = 0;
+    std::size_t toPos = 0;
+    std::size_t frmNext = 0;
+    std::size_t toNextPos = 0;
+    std::array<char, 3> bytes{};
+    const auto finish = [&](int result, std::size_t read, std::size_t written) {
+        destination.Flush();
+        WriteConversionState(state, current, initial);
+        WriteNext(fromNext, from + read);
+        WriteNext(toNext, to + written);
+        return result;
+    };
+    while (frm < inCount && toPos < outCount) {
+        std::size_t cursor = frm;
+        std::size_t remaining = fend - frm;
+        std::size_t converted = 0;
+        std::size_t slots = outCount - toPos;
+        bool failed = false;
+        bool incomplete = false;
+        while (slots > 0 && remaining > 0) {
+            const std::size_t length = CopySource(source, cursor, remaining, bytes.data(), bytes.size());
+            std::uint16_t unit = 0;
+            const auto consumed = mbrtowc_nid_postfix(&unit, bytes.data(), length, current.data());
+            if (consumed == static_cast<std::size_t>(-1)) {
+                failed = true;
+                break;
+            }
+            if (consumed == static_cast<std::size_t>(-2) || consumed == 0) {
+                incomplete = true;
+                break;
+            }
+            destination.Put(static_cast<char16_t>(unit));
+            ++converted;
+            cursor += consumed;
+            remaining -= consumed;
+            --slots;
+        }
+        if (failed) return finish(Partial, cursor, toPos + converted);
+        frmNext = incomplete ? cursor + remaining : cursor;
+        toNextPos = toPos + converted;
+        if (toNextPos == outCount) break;
+        if (fend != inCount) {
+            const std::size_t length = CopySource(source, frmNext, 1, bytes.data(), bytes.size());
+            std::uint16_t unit = 0;
+            const auto consumed = mbrtowc_nid_postfix(&unit, bytes.data(), length, current.data());
+            if (consumed != 0) return finish(Error, frmNext, toNextPos);
+            destination.Put(static_cast<char16_t>(unit));
+            ++toNextPos;
+            ++frmNext;
+            fend = FindNull(source, frmNext, inCount);
+        }
+        frm = frmNext;
+        toPos = toNextPos;
+    }
+    return finish(frmNext == inCount ? Ok : Partial, frmNext, toNextPos);
+}
+
+int APS5_VABI BaseUnshift(const void* self, void* state, char* to, char* toEnd, char** toNext) {
+    CheckBaseFacet(self);
+    const auto initial = ReadConversionState(state);
+    auto current = initial;
+    const auto outCount = Count(to, toEnd);
+    std::array<char, 6> buffer{};
+    const auto length = wcrtomb_nid_postfix(buffer.data(), 0, current.data());
+    const auto finish = [&](int result, std::size_t written) {
+        WriteConversionState(state, current, initial);
+        WriteNext(toNext, to + written);
+        return result;
+    };
+    if (length == static_cast<std::size_t>(-1) || length == 0) return finish(Error, 0);
+    const auto shift = length - 1;
+    if (shift > outCount) return finish(Partial, 0);
+    if (shift != 0) {
+        GuestDestinationWindow<char> destination(to, "libc++ codecvt<wchar_t>: unwritable destination range");
+        for (std::size_t index = 0; index < shift; ++index) destination.Put(buffer[index]);
+        destination.Flush();
+    }
+    return finish(Ok, shift);
+}
+
+int APS5_VABI BaseEncoding(const void* self) {
+    CheckBaseFacet(self);
+    return 1;
+}
+
+bool APS5_VABI BaseAlwaysNoconv(const void*) {
+    return false;
+}
+
+int APS5_VABI BaseLength(const void* self, void* state, const char* from, const char* fromEnd, std::size_t max) {
+    CheckBaseFacet(self);
+    const auto initial = ReadConversionState(state);
+    auto current = initial;
+    const auto inCount = Count(from, fromEnd);
+    if (inCount == 0 || max == 0) return 0;
+    GuestSourceWindow<char> source(from, inCount, "libc++ codecvt<wchar_t>: unreadable source range");
+    std::array<char, 3> bytes{};
+    std::size_t offset = 0;
+    std::size_t count = 0;
+    int nbytes = 0;
+    while (count < max && offset < inCount) {
+        const std::size_t length = CopySource(source, offset, inCount - offset, bytes.data(), bytes.size());
+        const auto consumed = mbrlen_nid_postfix(bytes.data(), length, current.data());
+        if (consumed == static_cast<std::size_t>(-1) || consumed == static_cast<std::size_t>(-2)) break;
+        if (consumed == 0) {
+            ++nbytes;
+            ++offset;
+        } else {
+            nbytes += static_cast<int>(consumed);
+            offset += consumed;
+        }
+        ++count;
+    }
+    WriteConversionState(state, current, initial);
+    return nbytes;
+}
+
+int APS5_VABI BaseMaxLength(const void* self) {
+    CheckBaseFacet(self);
+    return 1;
+}
+
 void APS5_VABI DeleteWideCodecvt(LibcxxFacet* self) {
     _ZNSt3__17codecvtIwc11__mbstate_tED2Ev_nid_postfix(self);
     _ZdlPv_nid_postfix(self);
 }
 
-template <typename TResult, typename... TArguments>
-TResult APS5_VABI UnsupportedConversion(TArguments...) {
-    NotImplemented_nid_no_patch("std::__1::codecvt<wchar_t, char, __mbstate_t>");
-}
-
 const GuestLocale::LibcxxCodecvtVtable<char16_t> WideCodecvtVtable{
     0, &libcxxWideCodecvtType_nid_no_patch,
     {_ZNSt3__17codecvtIwc11__mbstate_tED2Ev_nid_postfix, DeleteWideCodecvt, _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix},
-    UnsupportedConversion, UnsupportedConversion, UnsupportedConversion, UnsupportedConversion,
-    UnsupportedConversion, UnsupportedConversion, UnsupportedConversion,
+    BaseOut, BaseIn, BaseUnshift, BaseEncoding, BaseAlwaysNoconv, BaseLength, BaseMaxLength,
 };
 
 }

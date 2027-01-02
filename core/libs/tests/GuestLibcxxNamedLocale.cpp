@@ -1,6 +1,7 @@
 #include "GuardedBuffer.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostStandardStreams.hpp"
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 
@@ -198,6 +199,13 @@ void TestFacets() {
     Require(longResult[1] == large.size() && std::string_view(data) == large);
     _ZdlPv_nid_postfix(data);
     RequireThrows<std::invalid_argument>([&] { compare(std::string_view(), {nullptr, 1}); });
+
+    GuardedBuffer guarded;
+    const std::string_view unreadable(guarded.At<char>(2), 2);
+    guarded.NoAccess();
+    RequireThrows<GuestFaultError>([&] { compare(unreadable, "ab"); });
+    RequireThrows<GuestFaultError>([&] { compare("ab", unreadable); });
+    RequireThrows<GuestFaultError>([&] { methods.transform(&transformed, collate, unreadable.data(), unreadable.data() + unreadable.size()); });
 }
 
 int released = 0;

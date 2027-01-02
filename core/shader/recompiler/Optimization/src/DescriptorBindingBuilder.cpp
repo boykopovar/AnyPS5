@@ -842,7 +842,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
         const bool convertedSample = !info.images[index].srgbDecodeCompatible && index < info.runtimeImageModes.size() && std::ranges::any_of(info.runtimeImageModes.at(index), [](const ImageResource& mode) { return IsConvertedSampleTextureFormat(mode.conversionFormat); });
         if (info.images[index].volumeGather && !info.images[index].depthCompare) {
             if (convertedSample) fail("a 3D gather of a converted image is not implemented");
-            compareStates[index] = ResourceMaterializer::VolumeGatherState(info, snapshot, index);
+            compareStates[index] = ResourceMaterializer::VolumeGatherState(info, snapshot, index, info.runtimeImageModes.at(index).at(imageModes[index]));
             if (!registrationModules) plan.specialization.push_back({PipelineSpecialization::VolumeGatherBase + index, compareStates[index]});
             continue;
         }

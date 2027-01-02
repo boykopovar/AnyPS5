@@ -2474,6 +2474,24 @@ void requireColorCompareFormat(IrBufferFormat format) {
     throw std::runtime_error("comparison sampling of a color texture is implemented only for floating-point, UNORM and SNORM formats (format " + std::to_string(value) + ")");
 }
 
+bool storesAlpha(IrBufferFormat format) {
+    const auto code = static_cast<std::uint32_t>(format);
+    if (code <= static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return GetImageFormatInfo(format).componentCount == 4u;
+    constexpr std::array<std::uint32_t, 13> formats{130u, 131u, 134u, 135u, 136u, 169u, 170u, 171u, 172u, 173u, 174u, 181u, 182u};
+    return std::ranges::find(formats, code) != formats.end();
+}
+
+std::uint32_t volumeGatherBorderOnes(const DescriptorValue& descriptor, std::uint32_t border) {
+    std::uint32_t ones = 0u;
+    for (std::uint32_t channel = 0u; channel < 4u; ++channel) {
+        const auto select = (descriptorImageSwizzle(descriptor) >> (channel * 3u)) & 0x7u;
+        const bool color = select >= 4u && border == VolumeGather::BorderOpaqueWhite;
+        const bool alpha = select == 7u && border == VolumeGather::BorderOpaqueBlack && storesAlpha(rawImageFormat(descriptor));
+        if (select == 1u || color || alpha) ones |= 1u << channel;
+    }
+    return ones;
+}
+
 bool convertedSampleCompatible(const ImageResource& image) {
     return image.resourceClass != ImageResourceClass::Storage && !image.depthCompare && !image.atomic && !image.packed && image.table == NoTable && image.depthBitsCompatible && (image.emulatedCompare & EmulatedCompare::ConvertedSampleUnsupported) == 0u && (image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray);
 }
@@ -4287,7 +4305,7 @@ bool ResourceMaterializer::StorageReadCandidate(const ImageResource& storage, co
     return sampled.numericClass == IrTextureNumericClass::Float && (rawFloat16Format(storage.conversionFormat) || packedFloatFormat(storage.conversionFormat));
 }
 
-std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
+std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index, const ImageResource& mode) {
     const auto& image = info.images[index];
     const auto& descriptor = snapshot.images[index];
     if (image.table != NoTable) throw std::runtime_error("a 3D gather of an image table entry is not implemented");
@@ -4310,9 +4328,11 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
         const auto border = (words[3] >> 30u) & 0x3u;
         const bool bordered = clampX >= 4u || clampY >= 4u || clampZ >= 6u;
         if (bordered && border == 3u) throw std::runtime_error("a 3D gather with a border color table is not implemented");
-        if (bordered && (image.numericClass == IrTextureNumericClass::Uint || image.numericClass == IrTextureNumericClass::Sint)) throw std::runtime_error("a 3D gather of an integer texture with border addressing is not implemented");
-        if (bordered && descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle) throw std::runtime_error("a 3D gather of a swizzled texture with border addressing is not implemented");
-        const auto state = (clampX << VolumeGather::ClampXShift) | (clampY << VolumeGather::ClampYShift) | (clampZ << VolumeGather::ClampZShift) | ((bordered ? border : 0u) << VolumeGather::BorderShift);
+        const auto format = rawImageFormat(descriptor);
+        const bool packedDepth = format >= IrBufferFormat::Format8_24UNorm && format <= IrBufferFormat::Format24_8UInt;
+        const auto borderOnes = bordered ? volumeGatherBorderOnes(descriptor, border) : 0u;
+        if (bordered && (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || packedDepth) && (borderOnes != 0u || descriptorImageSwizzle(descriptor) != ShaderImageIdentitySwizzle)) throw std::runtime_error("a 3D gather of a converted or packed depth texture with a swizzle or a border other than zero is not implemented");
+        const auto state = (clampX << VolumeGather::ClampXShift) | (clampY << VolumeGather::ClampYShift) | (clampZ << VolumeGather::ClampZShift) | (borderOnes << VolumeGather::BorderOnesShift);
         if (samplerState.has_value() && *samplerState != state) throw std::runtime_error("a 3D gather through samplers that disagree is not implemented");
         samplerState = state;
     }

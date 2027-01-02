@@ -6,6 +6,7 @@
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
 #include "prx/libScePad/include/HostAudioInControl.hpp"
 #include "prx/libScePad/include/PadState.hpp"
+#include "prx/libSceMouse/include/Api.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "tests/VideoOutTestEnvironment.hpp"
@@ -93,6 +94,51 @@ void DuplicateConfiguredSerialIsRejected() {
 void UpdateWithReports(PadInput& padInput, const DisplayWindow& window) {
     SDL_GameControllerUpdate();
     padInput.Update(window);
+}
+
+void TouchKeysAfterModal(PadInput& padInput, DisplayWindow& window) {
+    constexpr std::uint32_t TouchPad = 0x100000;
+    const auto key = [&](SDL_Scancode code, Uint32 type) {
+        SDL_Event event{};
+        event.type = type;
+        event.key.keysym.scancode = code;
+        padInput.HandleEvent(event, window);
+    };
+    const auto check = [&](int x) {
+        const auto state = Pad::ReadState(0);
+        Require((state.buttons & TouchPad) == (x == 0 ? 0 : TouchPad));
+        Require(state.touch_data_touch_num == (x == 0 ? 0 : 1));
+        if (x != 0) Require(state.touch_data_touch0_x == x);
+    };
+    ModalDialogSetPresenter_nid_postfix(true);
+    ModalDialogRequest request;
+    request.message = u"Continue?";
+    request.buttons = {u"OK"};
+    for (const auto held : {SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_TAB}) {
+        const auto other = held == SDL_SCANCODE_BACKSPACE ? SDL_SCANCODE_TAB : SDL_SCANCODE_BACKSPACE;
+        const int x = held == SDL_SCANCODE_BACKSPACE ? kTouchPadWidth / 4 : kTouchPadWidth * 3 / 4;
+        key(held, SDL_KEYDOWN);
+        check(x);
+        Require(ModalDialogOpen_nid_postfix(request));
+        padInput.Update(window);
+        Require(Pad::ReadState(0).buttons == 0x80000000);
+        ModalDialogClose_nid_postfix();
+        padInput.Update(window);
+        check(0);
+        padInput.Update(window);
+        check(0);
+        key(other, SDL_KEYDOWN);
+        check(kTouchPadWidth - x);
+        key(other, SDL_KEYUP);
+        check(0);
+        key(held, SDL_KEYUP);
+        key(held, SDL_KEYDOWN);
+        check(x);
+        key(held, SDL_KEYUP);
+        check(0);
+        ModalDialogReset_nid_postfix();
+    }
+    ModalDialogSetPresenter_nid_postfix(false);
 }
 
 void HandOff(PadInput& padInput, const DisplayWindow& window, int device) {
@@ -474,6 +520,33 @@ void ControllerHotkeysAfterModal(PadInput& padInput, DisplayWindow& window, int 
     button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, true);
     checkMapping(Circle);
     button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, false);
+
+    const auto expectFace = [&](std::uint32_t expected, std::source_location where = std::source_location::current()) {
+        padInput.Update(window);
+        Require((Pad::ReadState(0).buttons & (Cross | Circle | Square)) == expected, where);
+    };
+    for (bool capture : {false, true}) {
+        writeConfig("Circle");
+        reloadMapping();
+        button(SDL_CONTROLLER_BUTTON_A, true);
+        expectFace(Circle);
+        if (capture) {
+            Require(ModalDialogOpen_nid_postfix(request));
+            expectFace(0);
+            ModalDialogClose_nid_postfix();
+            expectFace(0);
+        }
+        writeConfig("Square");
+        reloadMapping();
+        expectFace(capture ? 0 : Square);
+        button(SDL_CONTROLLER_BUTTON_X, true);
+        expectFace(Square);
+        button(SDL_CONTROLLER_BUTTON_X, false);
+        expectFace(capture ? 0 : Square);
+        button(SDL_CONTROLLER_BUTTON_A, false);
+        expectFace(0);
+        checkMapping(Square);
+    }
     ModalDialogReset_nid_postfix();
     ModalDialogSetPresenter_nid_postfix(false);
 
@@ -827,7 +900,7 @@ void MappingsOutsideTheUsual(PadInput& padInput, DisplayWindow& window) {
     Require(SDL_JoystickDetachVirtual(device) == 0);
 }
 
-void OutputsWithTwoBindings(PadInput& padInput, DisplayWindow& window) {
+void OutputsWithTwoBindings(PadInput& padInput, DisplayWindow& window, const std::filesystem::path& configPath) {
     constexpr std::uint32_t Cross = 0x4000;
     constexpr std::uint32_t Circle = 0x2000;
     constexpr std::uint32_t L2 = 0x0100;
@@ -845,7 +918,7 @@ void OutputsWithTwoBindings(PadInput& padInput, DisplayWindow& window) {
     Require(device >= 0);
     std::array<char, 33> guid{};
     SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(device), guid.data(), static_cast<int>(guid.size()));
-    Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + ",a:b0,a:b1,lefttrigger:b2,lefttrigger:b3,b:b4, b :b5,").c_str()) >= 0);
+    Require(SDL_GameControllerAddMapping((std::string(guid.data()) + "," + desc.name + ",a:b0,a:b1,lefttrigger:b2,lefttrigger:b3,b:b4, b :b5,leftx:a0,x:+a0,y:+a1,rightx:a1,").c_str()) >= 0);
 
     SDL_Event event{};
     event.type = SDL_CONTROLLERDEVICEADDED;
@@ -867,6 +940,55 @@ void OutputsWithTwoBindings(PadInput& padInput, DisplayWindow& window) {
     for (const auto& sample : ReadQueued()) Require(sample.buttons == (Cross | Circle | L2) && sample.analog_buttons_l2 == 255);
     press(secondInputs, false);
     Require(Pad::ReadState(0).buttons == 0 && Pad::ReadState(0).analog_buttons_l2 == 0);
+
+    const auto reload = [&] {
+        SDL_Event key{};
+        key.key.keysym.scancode = SDL_SCANCODE_F1;
+        key.type = SDL_KEYDOWN;
+        padInput.HandleEvent(key, window);
+        key.type = SDL_KEYUP;
+        padInput.HandleEvent(key, window);
+    };
+    const auto configure = [&](const char* target) {
+        std::ofstream config(configPath, std::ios::trunc);
+        config << "ReloadInputMapping = KEY:F1\nReloadInputMapping = PAD:Square\nReloadInputMapping = PAD:Triangle\n"
+               << "SDLButton:b = " << target << "\n";
+        Require(config.good());
+    };
+    configure("Circle");
+    reload();
+    Require(SDL_JoystickSetVirtualButton(joystick, 4, 1) == 0);
+    SDL_GameControllerUpdate();
+    HandleQueuedEvents(padInput, window);
+    Require(Pad::ReadState(0).buttons == Circle);
+    const auto checkChord = [&](int axis, std::uint32_t button) {
+        for (const bool swap : {true, false}) {
+            configure(swap ? "Cross" : "Circle");
+            Require(SDL_JoystickSetVirtualAxis(joystick, axis, SDL_JOYSTICK_AXIS_MAX) == 0);
+            SDL_GameControllerUpdate();
+            HandleQueuedEvents(padInput, window);
+            const auto expected = swap ? Cross : Circle;
+            Require(Pad::ReadState(0).buttons == (button | expected));
+            configure(swap ? "Circle" : "Cross");
+            Require(SDL_JoystickSetVirtualAxis(joystick, axis, SDL_JOYSTICK_AXIS_MAX - 1) == 0);
+            SDL_GameControllerUpdate();
+            HandleQueuedEvents(padInput, window);
+            Require(Pad::ReadState(0).buttons == (button | expected));
+            Require(SDL_JoystickSetVirtualAxis(joystick, axis, 0) == 0);
+            SDL_GameControllerUpdate();
+            HandleQueuedEvents(padInput, window);
+            Require(Pad::ReadState(0).buttons == expected);
+        }
+    };
+    constexpr std::uint32_t Triangle = 0x1000;
+    constexpr std::uint32_t Square = 0x8000;
+    checkChord(1, Triangle);
+    checkChord(0, Square);
+    Require(SDL_JoystickSetVirtualButton(joystick, 4, 0) == 0);
+    SDL_GameControllerUpdate();
+    HandleQueuedEvents(padInput, window);
+    Require(std::ofstream(configPath, std::ios::trunc).good());
+    reload();
 
     event.type = SDL_CONTROLLERDEVICEREMOVED;
     event.cdevice.which = SDL_JoystickGetDeviceInstanceID(device);
@@ -1050,6 +1172,36 @@ void MuteButtonMutesTheMicrophone(PadInput& padInput, DisplayWindow& window, con
     disconnect(device);
 }
 
+void MouseOpenReleasesBindings() {
+    Pad::Initialize();
+    Require(sceMouseInit() == 0);
+    DisplayWindow window;
+    PadInput padInput;
+    padInput.Update(window);
+    constexpr auto square = static_cast<std::uint32_t>(Pad::PadButton::Square);
+    for (bool windowEvent : {false, true}) {
+        SDL_Event button{};
+        button.type = SDL_MOUSEBUTTONDOWN;
+        button.button.button = SDL_BUTTON_LEFT;
+        padInput.HandleEvent(button, window);
+        Require((Pad::ReadState(0).buttons & square) != 0);
+        const int handle = sceMouseOpen(255, 0, 0, nullptr);
+        Require(handle >= 0);
+        if (windowEvent) {
+            SDL_Event resize{};
+            resize.type = SDL_WINDOWEVENT;
+            resize.window.event = SDL_WINDOWEVENT_SIZE_CHANGED;
+            padInput.HandleEvent(resize, window);
+        } else {
+            padInput.Update(window);
+        }
+        Require((Pad::ReadState(0).buttons & square) == 0);
+        button.type = SDL_MOUSEBUTTONUP;
+        padInput.HandleEvent(button, window);
+        Require(sceMouseClose(handle) == 0);
+    }
+}
+
 int MouseTouchRelease() {
     VideoOutTestEnvironment environment;
     const bool displayRequired = std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr;
@@ -1168,6 +1320,8 @@ int main(int argc, char** argv) {
         return 77;
     }
 
+    MouseOpenReleasesBindings();
+
     SDL_VirtualJoystickDesc desc{};
     desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
     desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
@@ -1255,6 +1409,7 @@ int main(int argc, char** argv) {
     Require(!padInput.SlotOccupied(1));
     Require(padInput.SlotOccupied(2));
     HandOff(padInput, window, reconnected);
+    TouchKeysAfterModal(padInput, window);
     PressesReportedTogether(padInput, window, reconnected);
     ControllerHotkeysAfterModal(padInput, window, reconnected, configPath);
     ControllerRemapping(padInput, window, reconnected, configPath);
@@ -1297,7 +1452,7 @@ int main(int argc, char** argv) {
     InjectedAnswer(padInput, window, commandPath);
     InjectedPressAfterUnreadRelease(padInput, window, commandPath, 3, false);
     InjectedPressAfterUnreadRelease(padInput, window, commandPath, 4, true);
-    OutputsWithTwoBindings(padInput, window);
+    OutputsWithTwoBindings(padInput, window, configPath);
     MappingsOutsideTheUsual(padInput, window);
     CreatePressesMissingTouchpadButton(padInput, window, 0x0ce6, SDL_CONTROLLER_TYPE_PS5, nullptr);
     CreatePressesMissingTouchpadButton(padInput, window, 0x09cc, SDL_CONTROLLER_TYPE_PS4, "a:b0,back:b4,touchpad:b5,");

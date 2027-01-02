@@ -1,9 +1,9 @@
-import {actions, actionsForInput, asciiTrim, canonicalValue, chordButtons, defaults, groups, inputFilename, inputTitleId, mouseValues, typesForAction, wheelValues} from './mapping.js';
+import {actions, actionsForInput, asciiTrim, canonicalValue, chordButtons, defaults, groups, inputFilename, inputTitleId, mouseValues, padButtons, typesForAction, wheelValues} from './mapping.js';
 import {exportableKeys} from './keys.js';
 import {captureKey} from './capture.js';
-import {axisDestinations, controllerDestinations, controllerSlots, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, validate, validateSettings} from './validation.js';
+import {axisDestinations, controllerDestinations, controllerSlots, mouseStickTargets, parseIni, sdlControllerAxes, sdlControllerButtons, serialize, settings as settingDefinitions, splitMode, validate, validateSettings} from './validation.js';
 import {diagnostic, initialLocale, locales, translate} from './i18n.js';
-import {createDropdown} from './dropdown.js';
+import {createDropdown, normalizeSearch} from './dropdown.js';
 
 const byId = id => document.getElementById(id);
 let entries = [];
@@ -335,9 +335,12 @@ function renderChordControl(entry, label) {
         summary.textContent = entry.value || t('select');
         summary.setAttribute('aria-label', `${label} (${summary.textContent})`);
     };
-    options.addEventListener('change', () => {
+    options.addEventListener('change', event => {
         entry.value = checkboxes.filter(checkbox => checkbox.checked).map(checkbox => checkbox.value).join('+');
         updateSummary();
+        if (control.open && byId('search').value.trim() && document.activeElement?.closest('.chord-picker') !== control) {
+            event.target.focus({preventScroll: true});
+        }
         updateOutput();
     });
     control.dir = 'ltr';
@@ -366,10 +369,9 @@ function renderBinding(entry, position) {
     const row = element('div', undefined, 'binding');
     const label = t('bindingLabel', {action: entry.action, number: position + 1});
     const types = typesForAction(entry.action);
-    const typeChoices = entry.mode === 'TURBO'
-        ? types.filter(type => type !== 'WHEEL').map(type => ({value: type, label: `TURBO ${type}`}))
-        : types;
-    const type = selectControl(t('typeLabel', {binding: label}), typeChoices, entry.type);
+    if (padButtons.has(entry.action)) types.push('TURBO KEY', 'TURBO MOUSE');
+    const selected = entry.mode ? `${entry.mode} ${entry.type}` : entry.type;
+    const type = selectControl(t('typeLabel', {binding: label}), types, selected);
     const valueLabel = t('valueLabel', {binding: label});
     let value = renderBindingValue(entry, valueLabel);
     type.element.dir = 'ltr';
@@ -389,13 +391,17 @@ function renderBinding(entry, position) {
         (action.hidden ? byId('search') : remaining).focus();
     });
     type.select.addEventListener('change', () => {
-        if (entry.type === type.select.value) return;
-        entry.type = type.select.value;
-        entry.value = '';
-        const next = renderBindingValue(entry, valueLabel);
-        value.replaceWith(next);
-        value = next;
-        capture.disabled = entry.type !== 'KEY';
+        const {mode, rest} = splitMode(type.select.value);
+        if (mode) entry.mode = mode;
+        else delete entry.mode;
+        if (entry.type !== rest) {
+            entry.type = rest;
+            entry.value = '';
+            const next = renderBindingValue(entry, valueLabel);
+            value.replaceWith(next);
+            value = next;
+            capture.disabled = entry.type !== 'KEY';
+        }
         updateOutput();
     });
     row.append(type.element, value, capture, remove);
@@ -558,6 +564,7 @@ function filterActions() {
     const focused = document.activeElement;
     const focusedAction = focused?.closest('.action');
     const inputActions = actionsForInput(search, entries);
+    const categorySearch = normalizeSearch(search);
     if (search && focused?.closest('.binding')?.querySelector('[aria-invalid="true"]')) {
         unfinishedSearches.set(focusedAction.dataset.action, search);
     }
@@ -568,13 +575,15 @@ function filterActions() {
     }
     let visible = 0;
     for (const section of document.querySelectorAll('.group')) {
+        const category = groupLabel(section.dataset.group);
+        const categoryMatches = search && normalizeSearch(category).includes(categorySearch);
         let matches = 0;
         for (const action of section.querySelectorAll('.action')) {
             const name = action.dataset.action;
             if (unfinishedSearches.get(name) === search && action.querySelector('[aria-invalid="true"]')) inputActions.add(name);
             else unfinishedSearches.delete(name);
-            const label = `${section.dataset.group} ${groupLabel(section.dataset.group)} ${name}`.toLowerCase();
-            action.hidden = search ? !label.includes(search) && !inputActions.has(name) : section.dataset.group !== selectedGroup;
+            const label = `${section.dataset.group} ${category} ${name}`.toLowerCase();
+            action.hidden = search ? !categoryMatches && !label.includes(search) && !inputActions.has(name) : section.dataset.group !== selectedGroup;
             if (!action.hidden) matches++;
         }
         section.hidden = matches === 0;
@@ -792,11 +801,14 @@ byId('controller-remap-scope').addEventListener('change', renderControllerRemaps
 function restoreView() {
     const view = location.hash.slice(1) || 'controls';
     if (!['controls', 'configuration', 'help'].includes(view)) return;
+    const enteringControls = view === 'controls' && activeView !== view;
     showView(view, false, false);
     const picker = byId('picker-dialog');
-    if (!picker.open) return;
+    if (!picker.open && !enteringControls) return;
     window.requestAnimationFrame(() => {
-        if (picker.open && document.activeElement === document.body) byId('picker-search').focus({preventScroll: true});
+        if (document.activeElement !== document.body && !document.activeElement?.closest('[hidden]')) return;
+        if (picker.open) byId('picker-search').focus({preventScroll: true});
+        else if (enteringControls && activeView === 'controls') byId('content').focus({preventScroll: true});
     });
 }
 window.addEventListener('popstate', restoreView);

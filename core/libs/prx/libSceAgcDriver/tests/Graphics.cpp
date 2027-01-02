@@ -13222,6 +13222,11 @@ struct PipelineCacheCompileProbe {
 
 PipelineCacheCompileProbe pipelineCacheCompileProbe;
 
+AgcDriver::CompileMemory& ampleCompileMemory() {
+    static AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; });
+    return memory;
+}
+
 void pipelineCacheCompileLockTests() {
     using namespace AgcDriver::Graphics;
     using namespace std::chrono_literals;
@@ -22068,6 +22073,7 @@ void commandStateTests() {
             auto optimizing = pipelineContext;
             optimizing.graphicsPipelineLibrary = true;
             optimizing.pipelineLinkTimeOptimization = true;
+            optimizing.compileMemory = &ampleCompileMemory();
             WaitForOptimizedPipelines(optimizing.device);
             ClearCachedPipelines(optimizing.device);
             {
@@ -22383,6 +22389,7 @@ void deferredRelinkAfterClearTests() {
     context.functions = &functions;
     context.graphicsPipelineLibrary = true;
     context.pipelineLinkTimeOptimization = true;
+    context.compileMemory = &ampleCompileMemory();
     context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
         if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {

@@ -75,6 +75,7 @@ class PeModule:
         if directories > (optional_size - 112) // 8:
             raise ValueError(f"{path}: PE data directories exceed the optional header")
         export_rva, export_size = struct.unpack_from("<II", data, optional + 112) if directories else (0, 0)
+        self.export_directory_present = bool(export_rva and export_size)
         self.sections = []
         for index in range(sections):
             entry = optional + optional_size + index * 40
@@ -692,6 +693,33 @@ def main(argv=None):
         parser.error(str(error))
 
 
+def check_module_output(parser, directories, output, capture):
+    referenced_modules = {name.lower() for name, _ in capture.self_counts}
+    referenced_modules.update(name.lower() for name, _ in capture.inclusive)
+    for frames in capture.stacks:
+        for frame in frames.split(";"):
+            name, separator, _ = split_frame_offset(frame)
+            if separator:
+                referenced_modules.add(name.lower())
+    module_output_alias = False
+    for directory in directories:
+        for source in Path(directory).iterdir():
+            if not source.is_file() or not (os.path.realpath(source) == os.path.realpath(output) or
+                                            (source.exists() and output.exists() and source.samefile(output))):
+                continue
+            if source.name.lower() in referenced_modules or source.suffix.lower() in (".prx", ".dll", ".exe"):
+                module_output_alias = True
+                continue
+            try:
+                with source.open("rb") as module:
+                    if module.read(2) == b"MZ":
+                        module_output_alias = True
+            except OSError:
+                module_output_alias = True
+    if module_output_alias:
+        parser.error("symbolized output must be separate from module inputs")
+
+
 def symbolize(parser, args):
     if args.out:
         output = Path(args.out)
@@ -700,49 +728,25 @@ def symbolize(parser, args):
                 source = Path(source)
                 if os.path.realpath(source) == os.path.realpath(output) or (source.exists() and output.exists() and source.samefile(output)):
                     parser.error("symbolized output must be separate from the sample captures")
-    samples = load(args.samples, args.thread)
-    if args.thread is not None and samples.threads and args.thread not in samples.threads:
-        raise ValueError(f"{args.samples}: thread {args.thread} is not in the capture (threads: {', '.join(sorted(samples.threads, key=int))})")
-    if args.out and not samples.stacks:
+    capture = load(args.samples, args.thread)
+    if args.thread is not None and capture.threads and args.thread not in capture.threads:
+        raise ValueError(f"{args.samples}: thread {args.thread} is not in the capture (threads: {', '.join(sorted(capture.threads, key=int))})")
+    if args.out and not capture.stacks:
         parser.error("--out needs a collapsed-stack file")
+    samples = capture
     if args.since:
         earlier = load(args.since, args.thread)
         if samples.capture_format and earlier.capture_format and samples.capture_format != earlier.capture_format:
             raise ValueError(f"{args.since}: sample captures use different data formats")
         samples = window(samples, earlier, require_matching=args.require_matching_window)
-    if args.out and samples.stacks:
-        referenced_modules = {name.lower() for name, _ in samples.self_counts}
-        referenced_modules.update(name.lower() for name, _ in samples.inclusive)
-        for frames in samples.stacks:
-            for frame in frames.split(";"):
-                name, separator, _ = split_frame_offset(frame)
-                if separator:
-                    referenced_modules.add(name.lower())
-        module_output_alias = False
-        for directory in args.libs:
-            for source in Path(directory).iterdir():
-                if not source.is_file() or not (os.path.realpath(source) == os.path.realpath(output) or
-                                                (source.exists() and output.exists() and source.samefile(output))):
-                    continue
-                if source.name.lower() in referenced_modules or source.suffix.lower() in (".prx", ".dll", ".exe"):
-                    module_output_alias = True
-                    continue
-                try:
-                    with source.open("rb") as module:
-                        if module.read(2) == b"MZ":
-                            module_output_alias = True
-                except OSError:
-                    module_output_alias = True
-        if module_output_alias:
-            parser.error("symbolized output must be separate from module inputs")
+    if args.out:
+        check_module_output(parser, args.libs, output, capture)
     symbolizer = Symbolizer(args.libs, samples.headers, args.demangle, warn=lambda text: print("warning: " + text, file=sys.stderr), unverified=args.unverified)
     if args.json:
         lines = [json.dumps(json_report(symbolizer, samples, args.top), ensure_ascii=True)]
     else:
         lines = summarize(symbolizer, samples, args.top)
     if args.out:
-        if not samples.stacks:
-            parser.error("--out needs a collapsed-stack file")
         with open(args.out, "w", encoding="utf-8") as output:
             for frames, count in samples.stacks.items():
                 output.write(";".join(symbolizer.frame(frame) for frame in frames.split(";")) + f" {count}\n")

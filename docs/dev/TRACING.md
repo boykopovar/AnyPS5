@@ -137,7 +137,7 @@ python tools/symbolize_samples.py later.collapsed.txt --libs path/to/runtime --s
 Take both snapshots from the same process because these checks cannot establish that the snapshots came from one run.
 Add `--out window.stacks.txt` to write the symbolized stack counts for that interval. This needs collapsed-stack
 input. Keep the output path separate from both sample snapshots and the runtime modules. An interval with no
-new stacks produces no output file and can report `--out needs a collapsed-stack file` even with valid input.
+new stacks writes an empty file, which replaces an older file at that path.
 Omit `--out` to inspect the sample count for that interval.
 
 ## Performance captures
@@ -474,8 +474,9 @@ python tools/diagnostics.py compare before after --json
 
 Inspect waits and GPU activity over the same interval before attributing a delay to a scope.
 Use the same scene and machine for both captures. Check the recorded configuration and loss
-before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md)
-from `tools/trace_digest.py` on main and the change.
+before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md#branches-and-pull-requests):
+the `aps5-summary.jsonl` lines of `main` and of the change, both traces and the output of
+`tools/trace_digest.py` for each.
 
 ### Compare report collections
 
