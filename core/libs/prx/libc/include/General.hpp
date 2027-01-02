@@ -97,6 +97,9 @@ extern "C" int RenameGuestPath_nid_no_patch(const char* from, const char* to);
 // Guest path aliases: a guest prefix such as "/savedata0" (a save-data mount point) resolves to a host
 // directory instead of the run directory; the prefix matches whole path components only.
 extern "C" void AddPathAlias_nid_no_patch(const char* guestPrefix, const char* hostPath);
+extern "C" void SetPathAlias_nid_no_patch(const char* guestPrefix, const char* hostPath, bool readOnly, bool redirect = false);
+extern "C" int ReadOnlyMountError_nid_no_patch(const std::filesystem::path& path, int missing = 2, int existing = 30);
+extern "C" bool ReadOnlyMountPath_nid_no_patch(const std::filesystem::path& path);
 extern "C" void RemovePathAlias_nid_no_patch(const char* guestPrefix);
 extern "C" std::uint64_t PathAliasGeneration_nid_no_patch();
 using PathProvider = std::filesystem::path (*)(const std::filesystem::path& root);

@@ -75,6 +75,7 @@ struct PathAliases {
     std::vector<std::pair<std::string, std::string>> entries;
     std::vector<std::string> blocked;
     std::vector<std::pair<std::string, PathProvider>> providers;
+    std::vector<std::pair<std::string, std::filesystem::path>> readOnlyRoots;
     std::atomic<std::uint64_t> generation{0};
 };
 
@@ -1205,6 +1206,28 @@ extern "C" int KeepHostStandardOutput_nid_no_patch() {
 #endif
 
 extern "C" void AddPathAlias_nid_no_patch(const char* guestPrefix, const char* hostPath) {
+    SetPathAlias_nid_no_patch(guestPrefix, hostPath, false);
+}
+
+extern "C" bool ReadOnlyMountPath_nid_no_patch(const std::filesystem::path& path) {
+    auto& aliases = Aliases();
+    std::lock_guard lock(aliases.mutex);
+    for (const auto& entry : aliases.readOnlyRoots) {
+        if (RelativeComponents(path.lexically_normal(), entry.second)) return true;
+    }
+    return false;
+}
+
+extern "C" int ReadOnlyMountError_nid_no_patch(const std::filesystem::path& path, int missing, int existing) {
+    if (!ReadOnlyMountPath_nid_no_patch(path)) return 0;
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    if (status.type() == std::filesystem::file_type::not_found) return missing;
+    if (error == std::errc::not_a_directory) return 20;
+    return error ? 30 : existing;
+}
+
+extern "C" void SetPathAlias_nid_no_patch(const char* guestPrefix, const char* hostPath, bool readOnly, bool redirect) {
     if (guestPrefix == nullptr || hostPath == nullptr) {
         APS5_INVALID_ARG_EX;
     }
@@ -1213,6 +1236,8 @@ extern "C" void AddPathAlias_nid_no_patch(const char* guestPrefix, const char* h
     aliases.generation.fetch_add(1, std::memory_order_release);
     const auto prefix = TrimSlashes(guestPrefix);
     std::erase_if(aliases.blocked, [&](const auto& entry) { return SameName(entry, prefix); });
+    if (!redirect) std::erase_if(aliases.readOnlyRoots, [&](const auto& entry) { return SameName(entry.first, prefix); });
+    if (readOnly) aliases.readOnlyRoots.emplace_back(prefix, std::filesystem::path(hostPath).lexically_normal());
     for (auto& entry : aliases.entries) {
         if (SameName(entry.first, prefix)) {
             entry.second = hostPath;
@@ -1248,6 +1273,7 @@ extern "C" void RemovePathAlias_nid_no_patch(const char* guestPrefix) {
     std::lock_guard lock(aliases.mutex);
     aliases.generation.fetch_add(1, std::memory_order_release);
     const auto prefix = TrimSlashes(guestPrefix);
+    std::erase_if(aliases.readOnlyRoots, [&](const auto& entry) { return SameName(entry.first, prefix); });
     std::erase_if(aliases.entries, [&](const auto& entry) { return SameName(entry.first, prefix); });
 }
 
@@ -1342,6 +1368,7 @@ extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
     auto& aliases = Aliases();
     std::lock_guard lock(aliases.mutex);
     aliases.generation.fetch_add(1, std::memory_order_release);
+    std::erase_if(aliases.readOnlyRoots, [&](const auto& entry) { return SameName(entry.first, prefix); });
     std::erase_if(aliases.entries, [&](const auto& entry) { return SameName(entry.first, prefix); });
     std::erase_if(aliases.blocked, [&](const auto& entry) { return SameName(entry, prefix); });
     aliases.blocked.push_back(prefix);

@@ -3,6 +3,13 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
+#include <cerrno>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -490,6 +497,119 @@ void CheckExplicitBackup() {
     restore.dir_name = &name;
     Check(sceSaveDataRestoreBackupData(&restore) == 0, "the explicit backup can be restored");
     Check(Snapshot(live) == original, "restoring the explicit backup restores the original files and metadata");
+}
+
+void CheckReadOnlyFiles() {
+    SceSaveDataDirName name{"file-access"};
+    SaveDataMountResult mounted{};
+    Check(MountSave(&name, MountReadWrite | MountCreate2, &mounted), "create the file access fixture");
+    const auto live = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    WriteText(live / "progress", "saved");
+    std::filesystem::create_directory(live / "empty");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "release the writable mount");
+    const auto before = Snapshot(live);
+    Check(MountSave(&name, 1, &mounted), "open the existing save read-only");
+    const std::string root = mounted.mount_point.data;
+    const auto file = root + "/progress";
+#ifdef _WIN32
+    const auto folded = live.parent_path() / "FILE-ACCESS";
+    std::error_code caseError;
+    if (std::filesystem::equivalent(folded, live, caseError))
+        Check(ReadOnlyMountPath_nid_no_patch(folded / "progress"), "Windows save name casing preserves mount access");
+#endif
+    const auto other = root + "/other";
+    const auto folder = root + "/empty";
+    const int fd = sceKernelOpen(file.c_str(), SCE_KERNEL_O_RDONLY, 0);
+    char bytes[5]{};
+    Check(fd >= 0 && sceKernelRead(fd, bytes, sizeof(bytes)) == 5 && std::memcmp(bytes, "saved", 5) == 0, "read the save through the kernel");
+    if (fd >= 0) {
+        Check(sceKernelFchmod(fd, 0600) == SCE_KERNEL_ERROR_EROFS, "reject descriptor mode changes");
+        Check(sceKernelFutimes(fd, nullptr) == SCE_KERNEL_ERROR_EROFS, "reject descriptor timestamp changes");
+        Check(sceKernelFtruncate(fd, 0) == SCE_KERNEL_ERROR_EROFS, "reject descriptor truncation");
+        sceKernelClose(fd);
+    }
+    const int existing = sceKernelOpen(file.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_CREAT, 0600);
+    Check(existing >= 0, "read an existing save with O_CREAT");
+    if (existing >= 0) sceKernelClose(existing);
+    Check(sceKernelOpen(file.c_str(), SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0600) == SCE_KERNEL_ERROR_EEXIST, "exclusive creation finds the existing file");
+    Check(sceKernelOpen(other.c_str(), SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_ENOENT, "missing read-write open reports ENOENT");
+    Check(sceKernelMkdir(folder.c_str(), 0700) == SCE_KERNEL_ERROR_EEXIST, "mkdir finds the existing directory");
+    Check(sceKernelTruncate_nid_postfix(other.c_str(), 0) == SCE_KERNEL_ERROR_ENOENT, "missing truncate reports ENOENT");
+    Check(!fopen_nid_postfix(other.c_str(), "r+b") && *__error_nid_postfix() == 2, "missing update stream reports ENOENT");
+    Check(access_nid_postfix(other.c_str(), 2) == -1 && *__error_nid_postfix() == 2, "missing write access reports ENOENT");
+    Check(sceKernelUnlink(other.c_str()) == SCE_KERNEL_ERROR_ENOENT, "missing unlink reports ENOENT");
+    Check(sceKernelRmdir(other.c_str()) == SCE_KERNEL_ERROR_ENOENT, "missing rmdir reports ENOENT");
+    Check(sceKernelRename(other.c_str(), file.c_str()) == SCE_KERNEL_ERROR_ENOENT, "missing rename source reports ENOENT");
+    Check(sceKernelChmod_nid_postfix(other.c_str(), 0600) == SCE_KERNEL_ERROR_ENOENT, "missing chmod reports ENOENT");
+    Check(sceKernelUtimes_nid_postfix(other.c_str(), nullptr) == SCE_KERNEL_ERROR_ENOENT, "missing utimes reports ENOENT");
+    auto* reader = fopen_nid_postfix(file.c_str(), "rb");
+    Check(reader != nullptr, "open a read-only stream");
+    if (reader) {
+        const int streamFd = fileno_nid_postfix(reader);
+        Check(sceKernelFchmod(streamFd, 0600) == SCE_KERNEL_ERROR_EROFS, "stream descriptor retains the mount mode");
+        Check(sceKernelFutimes(streamFd, nullptr) == SCE_KERNEL_ERROR_EROFS, "stream descriptor cannot update timestamps");
+        fclose_nid_postfix(reader);
+    }
+    const auto reject = [](int result, const char* message) {
+        if (result >= 0) sceKernelClose(result);
+        Check(result == SCE_KERNEL_ERROR_EROFS, message);
+    };
+    reject(sceKernelOpen(file.c_str(), SCE_KERNEL_O_RDWR, 0), "reject read-write open");
+    reject(sceKernelOpen(file.c_str(), SCE_KERNEL_O_TRUNC, 0), "reject truncate with read access");
+    reject(sceKernelOpen(other.c_str(), SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0600), "reject file creation");
+    Check(sceKernelTruncate_nid_postfix(file.c_str(), 1) == SCE_KERNEL_ERROR_EROFS, "reject path truncation");
+    Check(sceKernelMkdir((root + "/new").c_str(), 0700) == SCE_KERNEL_ERROR_EROFS, "reject mkdir");
+    Check(sceKernelRmdir(folder.c_str()) == SCE_KERNEL_ERROR_EROFS, "reject rmdir");
+    Check(sceKernelRename(file.c_str(), other.c_str()) == SCE_KERNEL_ERROR_EROFS, "reject rename out of a read-only file");
+    Check(sceKernelUtimes_nid_postfix(file.c_str(), nullptr) == SCE_KERNEL_ERROR_EROFS, "reject timestamp changes");
+    Check(sceKernelChmod_nid_postfix(file.c_str(), 0600) == SCE_KERNEL_ERROR_EROFS, "reject mode changes");
+    Check(link_nid_postfix(file.c_str(), other.c_str()) == -1 && *__error_nid_postfix() == 30, "reject hard link creation");
+    Check(sceKernelUnlink(file.c_str()) == SCE_KERNEL_ERROR_EROFS, "reject unlink");
+    Check(access_nid_postfix(file.c_str(), 2) == -1 && *__error_nid_postfix() == 30, "report read-only write access");
+    auto* stream = fopen_nid_postfix(file.c_str(), "wb");
+    Check(stream == nullptr && *__error_nid_postfix() == 30, "reject a writable stream");
+    if (stream) fclose_nid_postfix(stream);
+    Check(remove_nid_postfix(file.c_str()) == -1 && *__error_nid_postfix() == 30, "reject remove");
+    const int dir = sceKernelOpen(root.c_str(), SCE_KERNEL_O_DIRECTORY, 0);
+    Check(dir >= 0, "open a read-only save directory");
+    if (dir >= 0) {
+        const int opened = openat_nid_postfix(dir, "progress", SCE_KERNEL_O_WRONLY);
+        Check(opened == -1 && *__error_nid_postfix() == 30, "reject relative open for writing");
+        if (opened >= 0) sceKernelClose(opened);
+        Check(mkdirat_nid_postfix(dir, "sub", 0700) == -1 && *__error_nid_postfix() == 30, "reject relative mkdir");
+        Check(unlinkat_nid_postfix(dir, "progress", 0) == -1 && *__error_nid_postfix() == 30, "reject relative unlink");
+        Check(renameat_nid_postfix(dir, "progress", dir, "renamed") == -1 && *__error_nid_postfix() == 30, "reject relative rename");
+        Check(fchmodat_nid_postfix(dir, "progress", 0600, 0) == -1 && *__error_nid_postfix() == 30, "reject relative chmod");
+        Check(symlinkat_nid_postfix("progress", dir, "pointer") == -1 && *__error_nid_postfix() == 30, "reject relative symbolic link creation");
+        Check(mkdirat_nid_postfix(dir, "empty", 0700) == -1 && *__error_nid_postfix() == 17, "relative mkdir reports EEXIST");
+    }
+    SceSaveDataDirName sibling{"file-access-more"};
+    SaveDataMountResult second{};
+    Check(MountSave(&sibling, MountReadWrite | MountCreate2, &second), "open a writable sibling");
+    const auto source = std::string(second.mount_point.data) + "/source";
+    const auto siblingFile = ResolveDiskPath_nid_no_patch(source.c_str());
+    WriteText(siblingFile, "other");
+    Check(sceKernelRename(source.c_str(), file.c_str()) == SCE_KERNEL_ERROR_EROFS, "reject rename into a read-only save");
+    Check(ReadText(siblingFile) == "other", "the rename leaves the source in place");
+    Check(sceKernelUnlink(source.c_str()) == 0, "a sibling with a common prefix is writable");
+    Check(sceSaveDataUmount2(0, &second.mount_point) == 0, "release the sibling");
+    Check(Snapshot(live) == before, "the live files and directories are unchanged");
+    Check(sceSaveDataPrepare(&mounted.mount_point, nullptr) == 0, "prepare a writable working copy");
+    if (dir >= 0) {
+        Check(unlinkat_nid_postfix(dir, "progress", 0) == -1 && *__error_nid_postfix() == 30, "the original directory remains read-only after prepare");
+        sceKernelClose(dir);
+    }
+    stream = fopen_nid_postfix(file.c_str(), "wb");
+    Check(stream != nullptr, "allow a stream on the working copy");
+    if (stream) fclose_nid_postfix(stream);
+    Check(sceSaveDataUmount2(2, &mounted.mount_point) == 0 && Snapshot(live) == before, "discard the working copy");
+    Check(MountSave(&name, 1, &mounted), "remount without preparing");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "release an unprepared read-only mount");
+    Check(MountSave(&name, MountReadWrite, &mounted), "reuse the slot for writing");
+    const int writer = sceKernelOpen((std::string(mounted.mount_point.data) + "/progress").c_str(), SCE_KERNEL_O_WRONLY, 0);
+    Check(writer >= 0, "a writable remount accepts writes");
+    if (writer >= 0) sceKernelClose(writer);
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "release the file access fixture");
 }
 
 void CheckPlayerSlots() {
@@ -1734,6 +1854,7 @@ int main() {
     CheckEquivalentMounts();
     CheckInvalidNamesAreRejected();
     CheckBackups();
+    CheckReadOnlyFiles();
     CheckPlayerSlots();
     CheckExplicitBackup();
     CheckCorruptBackups();

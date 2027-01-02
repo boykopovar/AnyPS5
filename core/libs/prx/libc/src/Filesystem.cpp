@@ -58,6 +58,7 @@ extern "C" int GuestAccess_nid_no_patch(const char* path, int mode) {
     }
     try {
         const auto resolved = ResolveArchivedPath_nid_no_patch(copy.c_str());
+        if (const int error = (mode & 2) ? ReadOnlyMountError_nid_no_patch(resolved) : 0) { errno = error; return -1; }
         if (AppArchiveOnly_nid_no_patch(resolved)) {
             AppArchiveNode node{};
             if (!AppArchiveLookup_nid_no_patch(resolved, &node)) throw std::logic_error("access: " + resolved.string() + " left app0.zar while checking it");
@@ -170,6 +171,7 @@ extern "C" int APS5_VABI remove_nid_postfix(const char* path) {
     if (copy.empty()) { errno = 2; return -1; }
     try {
         const auto resolved = ResolvePath_nid_no_patch(copy.c_str());
+        if (const int error = ReadOnlyMountError_nid_no_patch(resolved)) { errno = error; return -1; }
         if (FinalPathComponentIsDot_nid_no_patch(copy.c_str())) {
             std::error_code statusError;
             const auto status = std::filesystem::status(resolved, statusError);

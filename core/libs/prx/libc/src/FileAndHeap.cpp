@@ -520,7 +520,25 @@ static int OpenFailure(const std::filesystem::path& path, bool writes, int hostE
 static void* (*g_beginClosingDescriptor)(int) = nullptr;
 static void (*g_endClosingDescriptor)(void*) = nullptr;
 
-void LibcRegisterClosedDescriptors_nid_no_patch(void* (*begin)(int), void (*end)(void*)) {
+static void (*g_readOnlyStream)(int) = nullptr;
+
+static void RememberStreamMount(std::FILE* file, const std::filesystem::path& path) {
+    if (!g_readOnlyStream || !ReadOnlyMountPath_nid_no_patch(path)) return;
+#ifdef _WIN32
+    const int fd = ::_fileno(file);
+#else
+    const int fd = ::fileno(file);
+#endif
+    if (fd >= 0) g_readOnlyStream(fd);
+}
+
+static int StreamMountError(const std::filesystem::path& path, const GuestFileMode& mode) {
+    if (!mode.writes) return 0;
+    return ReadOnlyMountError_nid_no_patch(path, mode.native.front() == 'r' ? 2 : 30, mode.exclusive ? 17 : 30);
+}
+
+void LibcRegisterClosedDescriptors_nid_no_patch(void* (*begin)(int), void (*end)(void*), void (*readOnly)(int)) {
+    g_readOnlyStream = readOnly;
     g_beginClosingDescriptor = begin;
     g_endClosingDescriptor = end;
 }
@@ -724,6 +742,7 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
         const auto reservation = ReserveFileStreamReopen_nid_no_patch(stream);
         if (!reservation) { errno = 9; return nullptr; }
         ReopenCleanup cleanup(stream, *reservation);
+        if (const int failure = nullDevice ? 0 : StreamMountError(path, *parsed)) { errno = failure; return nullptr; }
 #ifdef _WIN32
         const bool directory = !parsed->writes && [&] {
             std::error_code status;
@@ -749,6 +768,7 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
 #endif
         if (reopened) {
             if (parsed->append) static_cast<void>(std::fseek(stream->GetHandle(), 0, SEEK_END));
+            if (!nullDevice && !parsed->writes) RememberStreamMount(stream->GetHandle(), path);
             if (!path.empty() && parsed->writes && !nullDevice) RecordWrittenPath_nid_no_patch(path);
             PublishFileStreamReopen_nid_no_patch(stream, *reservation);
             cleanup.committed = true;
@@ -859,6 +879,7 @@ FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode)
     const bool nullDevice = IsNullDevicePath(filename);
     if (nullDevice) fpath = NullDevicePath;
     else if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, fpath, false, true) : 2) { errno = error; return nullptr; }
+    if (const int failure = nullDevice ? 0 : StreamMountError(fpath, *parsed)) { errno = failure; return nullptr; }
     if (const auto archived = OpenArchivedStream(fpath, *parsed)) return *archived;
     if (parsed->native.front() != 'r' && !nullDevice)
         if (const int error = AppArchiveCreateError_nid_no_patch(fpath)) { errno = error; return nullptr; }
@@ -879,6 +900,7 @@ FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode)
     }
     // APS5_LOG_OUT("success: \"%s\"", abs_path.c_str());
     if (parsed->append) static_cast<void>(std::fseek(handle.get(), 0, SEEK_END));
+    if (!nullDevice && !parsed->writes) RememberStreamMount(handle.get(), fpath);
     if (parsed->writes && !nullDevice) RecordWrittenPath_nid_no_patch(fpath);
     auto preallocatedGate = std::make_shared<FileStreamGate>();
     auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);

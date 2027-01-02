@@ -2165,7 +2165,7 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
         }
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    AddPathAlias_nid_no_patch(mountPoint.c_str(), absolutePath.c_str());
+    SetPathAlias_nid_no_patch(mountPoint.c_str(), absolutePath.c_str(), open && rdonly && !rdwr);
     g_slots[slot].used = true;
     g_slots[slot].user_id = localMount.user_id;
     g_slots[slot].read_only = open && rdonly && !rdwr;
@@ -2255,7 +2255,7 @@ int APS5_VABI sceSaveDataPrepare(const SaveDataMountPoint* mount_point, const Sa
         const std::string data = entry_save(working.path);
         copy_transaction_save(mount.real_path, data);
         const auto absolute = std::filesystem::absolute(data).string();
-        AddPathAlias_nid_no_patch(mount.mount_point.c_str(), absolute.c_str());
+        SetPathAlias_nid_no_patch(mount.mount_point.c_str(), absolute.c_str(), false, true);
         mount.transaction_dir.swap(working.path);
         mount.resource = resource;
     } catch (const std::filesystem::filesystem_error&) {

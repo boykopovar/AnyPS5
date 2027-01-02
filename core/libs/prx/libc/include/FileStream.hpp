@@ -53,7 +53,7 @@ extern "C" int _IO_switch_to_get_mode(std::FILE* stream);
 extern "C" void _IO_free_backup_area(std::FILE* stream);
 #endif
 extern "C" int DuplicateHostDescriptor_nid_no_patch(int descriptor);
-extern "C" void LibcRegisterClosedDescriptors_nid_no_patch(void* (*begin)(int descriptor), void (*end)(void* closing));
+extern "C" void LibcRegisterClosedDescriptors_nid_no_patch(void* (*begin)(int descriptor), void (*end)(void* closing), void (*readOnly)(int) = nullptr);
 extern "C" void* BeginClosingDescriptor_nid_no_patch(int descriptor);
 extern "C" void EndClosingDescriptor_nid_no_patch(void* closing);
 

@@ -336,6 +336,7 @@ static int SetTimes(HANDLE handle, const KernelTimeval* times) {
     return SetFileTime(handle, birth, &access, &modified) ? 0 : File::WindowsFileTime::Failure(GetLastError());
 }
 static int NativeUtimes(const std::filesystem::path& path, const KernelTimeval* times, bool followLink = true) {
+    if (const int error = ReadOnlyMountError_nid_no_patch(path)) { errno = error; return -1; }
     std::error_code error;
     const auto verbatim = NativeVerbatimPath_nid_no_patch(path, error);
     const auto& target = error ? path : verbatim;
@@ -348,6 +349,7 @@ static int NativeUtimes(const std::filesystem::path& path, const KernelTimeval* 
     return result;
 }
 static int NativeFutimes(int descriptor, const KernelTimeval* times) {
+    if (File::ReadOnlyMountDescriptor(descriptor)) { errno = EROFS; return -1; }
     if (const auto directory = File::DirectoryDescriptorPath(descriptor)) return NativeUtimes(*directory, times);
 
     const auto original = WindowsDescriptorHandle_nid_no_patch(descriptor);
@@ -603,12 +605,14 @@ int File::TruncateOpenedFile(int descriptor) {
 #endif
 }
 static int NativeUtimes(const std::filesystem::path& path, const KernelTimeval* times, bool followLink = true) {
+    if (const int error = ReadOnlyMountError_nid_no_patch(path)) { errno = error; return -1; }
     if (times == nullptr) return followLink ? ::utimes(path.c_str(), nullptr) : ::lutimes(path.c_str(), nullptr);
     struct timeval values[2]{{static_cast<time_t>(times[0].tv_sec), static_cast<suseconds_t>(times[0].tv_usec)},
         {static_cast<time_t>(times[1].tv_sec), static_cast<suseconds_t>(times[1].tv_usec)}};
     return followLink ? ::utimes(path.c_str(), values) : ::lutimes(path.c_str(), values);
 }
 static int NativeFutimes(int descriptor, const KernelTimeval* times) {
+    if (File::ReadOnlyMountDescriptor(descriptor)) { errno = EROFS; return -1; }
     if (times == nullptr) return ::futimes(descriptor, nullptr);
     struct timeval values[2]{{static_cast<time_t>(times[0].tv_sec), static_cast<suseconds_t>(times[0].tv_usec)},
         {static_cast<time_t>(times[1].tv_sec), static_cast<suseconds_t>(times[1].tv_usec)}};
@@ -1130,6 +1134,7 @@ int APS5_VABI chmod_nid_postfix(const char* path, int mode) {
     path = copy.c_str();
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
+    if (const int error = ReadOnlyMountError_nid_no_patch(native)) return PosixFailure(error);
     if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeChmod(native, mode & 07777); }, true) != 0) return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
     return 0;
 }
@@ -1155,6 +1160,7 @@ int ChangeFileFlags_nid_no_patch(const char* function, const char* path, std::ui
     path = copy.c_str();
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
+    if (const int error = ReadOnlyMountError_nid_no_patch(native)) return PosixFailure(error);
     FileStat linkStatus{};
     const bool link = !follow && native.has_filename() && File::FillLinkStat(native, &linkStatus) && (linkStatus.st_mode & 0170000) == 0120000;
     if (const int error = link ? 0 : LookupError(native)) return PosixFailure(error);
@@ -1619,6 +1625,7 @@ static int GuestFtruncate(int d, int64_t length, bool watched) {
         return PosixFailure(GUEST_EINVAL);
     }
     if (File::IsArchivedFile(d)) return PosixFailure(GUEST_EINVAL);
+    if (File::ReadOnlyMountDescriptor(d)) return PosixFailure(30);
     const auto change = [&] { return NativeFtruncate(d, length); };
     const auto truncate = [&] {
         const int shared = File::TruncateSharedMemory_nid_no_patch(d, length);
@@ -1666,6 +1673,7 @@ int APS5_VABI mkdir_nid_postfix(const char* path, uint16_t mode) {
     path = copy.c_str();
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native, false, true)) return PosixFailure(error);
+    if (const int error = ReadOnlyMountError_nid_no_patch(native, 30, 17)) return PosixFailure(error);
     if (const int archived = ArchivedMkdirError(native)) return PosixFailure(archived);
     if (NativeMkdir(native, mode) != 0) {
         const int nativeError = errno;
@@ -1690,6 +1698,7 @@ int APS5_VABI mkfifo_nid_postfix(const char* path, uint16_t mode) {
     path = copy.c_str();
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
+    if (const int error = ReadOnlyMountError_nid_no_patch(native, 30, 17)) return PosixFailure(error);
     if (::mkfifo(native.c_str(), static_cast<mode_t>(mode)) != 0) return PosixResult(SceErrorFromErrno(errno));
     RecordWrittenPath_nid_no_patch(native);
     return 0;
@@ -2125,6 +2134,7 @@ static int KernelMkdir(const char* path, uint16_t mode) {
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native, false, true)) return SceKernelError(error);
+    if (const int error = ReadOnlyMountError_nid_no_patch(native, 30, 17)) return SceKernelError(error);
     while (!native.has_filename() && native.has_relative_path()) native = native.parent_path();
     if (const int archived = ArchivedMkdirError(native)) return SceErrorFromErrno(archived);
 #ifdef _WIN32
@@ -2501,6 +2511,7 @@ static int KernelRmdir(const char* path) {
     if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
+    if (const int error = ReadOnlyMountError_nid_no_patch(native)) return SceKernelError(error);
 #ifdef _WIN32
     std::error_code pathError;
     const auto verbatimNative = NativeVerbatimPath_nid_no_patch(native, pathError, WindowsMaxDirectoryPathLength);
@@ -2563,6 +2574,7 @@ static int KernelChmod(const char* path, std::uint16_t mode) {
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
+    if (const int error = ReadOnlyMountError_nid_no_patch(native)) return SceKernelError(error);
     if (ChangeWatchedAttributes(native, std::nullopt, [&] { return NativeChmod(native, mode & 07777); }, true) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     return 0;
 }
@@ -2577,6 +2589,7 @@ static int KernelLchmod(const char* path, std::uint16_t mode) {
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(copy.c_str(), native)) return SceKernelError(error);
+    if (const int error = ReadOnlyMountError_nid_no_patch(native)) return SceKernelError(error);
     if (ChmodNativeLink_nid_no_patch(native, mode & 0777) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     return 0;
 }
@@ -2591,6 +2604,7 @@ static int KernelFchmod(int d, std::uint16_t mode) {
     if (KsemChangeMode(d, mode)) return 0;
     if (IsPipeDescriptor(d)) return SceErrorFromErrno(GUEST_EINVAL);
     File::RefuseArchivedFile(d, "fchmod");
+    if (File::ReadOnlyMountDescriptor(d)) return SCE_KERNEL_ERROR_EROFS;
 #ifdef _WIN32
     const int sharedMemoryResult = File::SetSharedMemoryMode_nid_no_patch(d, mode);
     if (sharedMemoryResult != -2) return sharedMemoryResult == 0 ? 0 : SceErrorFromErrno(errno);
@@ -2626,6 +2640,7 @@ static int KernelTruncate(const char* path, std::int64_t length) {
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
     if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
+    if (const int error = ReadOnlyMountError_nid_no_patch(native)) return SceKernelError(error);
     std::error_code error;
     const auto verbatim = NativeVerbatimPath_nid_no_patch(native, error);
     const auto& target = error ? native : verbatim;

@@ -183,6 +183,7 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
     const auto sourceStatus = LinkStatus(actualSource, error);
     if (error && error != std::errc::no_such_file_or_directory) return FilesystemError(error);
     if (sourceStatus.type() == fs::file_type::not_found) return GuestEnoent;
+    if (ReadOnlyMountPath_nid_no_patch(source) || ReadOnlyMountPath_nid_no_patch(destination)) return 30;
 
     const bool sourceIsDirectory = fs::is_directory(sourceStatus) && !IsWindowsLink(actualSource);
     fs::path strippedDest = actualDest;
