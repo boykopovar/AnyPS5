@@ -347,6 +347,7 @@ public:
     void MarkUnitsWritten(const std::vector<bool>& units, std::optional<std::uint64_t> streamPosition = std::nullopt);
     std::vector<VkRect2D> UnitRects(const std::vector<bool>& units) const;
     bool BlockUnits() const { return blockUnits; }
+    static bool TracksBlocks();
     std::uint32_t TrackedUnits() const { return trackedLayers; }
     void MarkSliceDirty(std::uint32_t slice, std::uint32_t count = 1);
     bool MarkDrawn(std::uint32_t slice, std::uint32_t count, VkRect2D scissor);

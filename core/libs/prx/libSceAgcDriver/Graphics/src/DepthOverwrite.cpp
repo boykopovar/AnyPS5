@@ -74,13 +74,18 @@ public:
         for (std::size_t component = 0; component < 4u; ++component) {
             if (!stored[offset + component]) return std::nullopt;
             position[component] = std::bit_cast<float>(*stored[offset + component]);
-            if (!std::isfinite(position[component])) return std::nullopt;
+            if (!std::isfinite(position[component]) || !survivesFlush(*stored[offset + component])) return std::nullopt;
         }
         return position;
     }
 
 private:
     using Value = std::vector<std::uint32_t>;
+
+    static bool survivesFlush(std::uint32_t word) {
+        const auto magnitude = word & 0x7fffffffu;
+        return magnitude == 0u || magnitude > 0x00800000u;
+    }
 
     struct Type {
         spv::Op op = spv::OpNop;
@@ -356,6 +361,17 @@ private:
         return true;
     }
 
+    template <typename Operation>
+    bool eachFloatPair(std::span<const std::uint32_t> words, const Operation& operation) {
+        bool survives = true;
+        const bool evaluated = each(words, 2u, [&](const auto& in) {
+            const auto result = operation(in);
+            survives = survives && survivesFlush(in[0]) && survivesFlush(in[1]) && survivesFlush(result);
+            return result;
+        });
+        return evaluated && survives;
+    }
+
     bool compute(const Instruction& instruction) {
         const auto& [op, words] = instruction;
         const auto real = [](std::uint32_t word) { return std::bit_cast<float>(word); };
@@ -370,9 +386,9 @@ private:
             case spv::OpIAdd: return each(words, 2u, [](const auto& in) { return in[0] + in[1]; });
             case spv::OpISub: return each(words, 2u, [](const auto& in) { return in[0] - in[1]; });
             case spv::OpIMul: return each(words, 2u, [](const auto& in) { return in[0] * in[1]; });
-            case spv::OpFAdd: return each(words, 2u, [&](const auto& in) { return bits(real(in[0]) + real(in[1])); });
-            case spv::OpFSub: return each(words, 2u, [&](const auto& in) { return bits(real(in[0]) - real(in[1])); });
-            case spv::OpFMul: return each(words, 2u, [&](const auto& in) { return bits(real(in[0]) * real(in[1])); });
+            case spv::OpFAdd: return eachFloatPair(words, [&](const auto& in) { return bits(real(in[0]) + real(in[1])); });
+            case spv::OpFSub: return eachFloatPair(words, [&](const auto& in) { return bits(real(in[0]) - real(in[1])); });
+            case spv::OpFMul: return eachFloatPair(words, [&](const auto& in) { return bits(real(in[0]) * real(in[1])); });
             case spv::OpBitwiseAnd: return each(words, 2u, [](const auto& in) { return in[0] & in[1]; });
             case spv::OpBitwiseOr: return each(words, 2u, [](const auto& in) { return in[0] | in[1]; });
             case spv::OpBitwiseXor: return each(words, 2u, [](const auto& in) { return in[0] ^ in[1]; });

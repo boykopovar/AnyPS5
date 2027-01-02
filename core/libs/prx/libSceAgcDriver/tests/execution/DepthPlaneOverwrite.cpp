@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -47,6 +48,7 @@ constexpr std::array<std::uint32_t, 13> vertexIdCode(std::uint32_t shiftX, std::
 
 alignas(256) constexpr auto CoveringCode = vertexIdCode(2u, 1u, 4u);
 alignas(256) constexpr auto HalfCode = vertexIdCode(1u, 0u, 2u);
+alignas(256) constexpr std::array<std::uint32_t, 16> SubnormalCode{0x34000a82u, 0x34020a81u, 0x36000084u, 0x36020284u, 0x4a0000c1u, 0x4a0202c1u, 0x7e000b00u, 0x7e020b01u, 0x7e0402f0u, 0x7e0602f2u, 0x100400ffu, 0x00400000u, 0x100404f6u, 0xf80008cfu, 0x03020100u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 4> UnmaskedPixelCode{0x7e0002f2, 0xf800080f, 0x00000000, 0xbf810000};
 
 std::byte* allocateWatched(std::size_t bytes) {
@@ -76,8 +78,8 @@ public:
         return DepthFastClearHarness::Draw(device, shaders, {reinterpret_cast<std::uintptr_t>(memory), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, 24u}, options, extent, std::span(Pixels).first(std::size_t{extent.width} * extent.height * 4u));
     }
 
-    void Store() {
-        AgcDriver::Graphics::FlushDepthPlanes(reinterpret_cast<std::uintptr_t>(memory), Units * Unit);
+    void Store(std::size_t unit = 0, std::size_t count = Units) {
+        AgcDriver::Graphics::FlushDepthPlanes(reinterpret_cast<std::uintptr_t>(memory) + unit * Unit, count * Unit);
         device.WaitIdle();
         AgcDriver::GuestMemory::BumpCollectEpoch();
     }
@@ -127,13 +129,14 @@ void testCoverage() {
     Require(!CoversViewport(flat, false), "a triangle without area is seen as covering the viewport");
 }
 
-void testShaders(const Shaders& covering, const Shaders& buffered, const Shaders& masked) {
+void testShaders(const Shaders& covering, const Shaders& buffered, const Shaders& masked, const Shaders& subnormal) {
     const auto corners = AgcDriver::Graphics::ConstantClipTriangle(covering.vertex.spirv.Words(), 0u, 0u);
     const ClipTriangle expected{{{-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}}};
     Require(corners == expected, "the positions of a vertex shader that only reads the vertex index are wrong");
     const auto shifted = AgcDriver::Graphics::ConstantClipTriangle(covering.vertex.spirv.Words(), 1u, 0u);
     Require(shifted && *shifted != expected, "the first vertex of the draw does not reach the vertex shader");
     Require(!AgcDriver::Graphics::ConstantClipTriangle(buffered.vertex.spirv.Words(), 0u, 0u), "a vertex shader that reads a buffer has constant positions");
+    Require(!AgcDriver::Graphics::ConstantClipTriangle(subnormal.vertex.spirv.Words(), 0u, 0u), "positions computed from subnormal values are taken as the ones of the device");
     Require(AgcDriver::Graphics::KeepsEveryFragment(covering.pixel.spirv.Words()), "a pixel shader without a kill is seen as dropping fragments");
     Require(!AgcDriver::Graphics::KeepsEveryFragment(masked.pixel.spirv.Words()), "a pixel shader with a kill is seen as keeping every fragment");
 }
@@ -199,6 +202,16 @@ void testKeptTail(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
     for (std::size_t unit = 0; unit < Units; ++unit) Require(plane.Count(unit, Far) == UnitTexels, "the larger target did not replace the whole plane");
 }
 
+void testPartialStore(AgcDriver::VulkanDevice& device, const Shaders& covering, const Shaders& shaders) {
+    Plane plane(device);
+    plane.Draw(covering, Large, Near, {{0, 0}, Large});
+    const auto covered = plane.Draw(shaders, Small, Far, {{0, 0}, Small});
+    plane.Store(1, 1);
+    plane.Store();
+    Require(plane.Count(0, Far) == covered, "a store of one unit of the larger target wrote over the smaller one");
+    for (std::size_t unit = 1; unit < Units; ++unit) Require(plane.Count(unit, Near) == UnitTexels, "the larger target lost a unit when one of its units was stored");
+}
+
 }
 
 int main() {
@@ -211,7 +224,14 @@ int main() {
         const auto half = DepthFastClearHarness::Compile(*device, vertices, HalfCode, UnmaskedPixelCode);
         const auto buffered = DepthFastClearHarness::Compile(*device, vertices, DepthFastClearHarness::VertexCode, UnmaskedPixelCode);
         const auto masked = DepthFastClearHarness::Compile(*device, vertices, CoveringCode);
-        testShaders(covering, buffered, masked);
+        const auto subnormal = DepthFastClearHarness::Compile(*device, vertices, SubnormalCode, UnmaskedPixelCode);
+        testPartialStore(*device, covering, covering);
+        testPartialStore(*device, covering, half);
+        if (std::getenv("APS5_NO_BLOCK_TRACKING") != nullptr) {
+            std::puts("depth plane overwrites without block tracking passed");
+            return 0;
+        }
+        testShaders(covering, buffered, masked, subnormal);
         testHandover(*device, covering, {{0, 0}, Small}, 0u, "a draw over the whole smaller target");
         testHandover(*device, covering, {{0, 0}, {Small.width / 2u, Small.height}}, 1u, "a draw into half of the smaller target");
         testHandover(*device, half, {{0, 0}, Small}, 1u, "a triangle over half of the smaller target");

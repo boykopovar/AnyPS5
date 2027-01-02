@@ -2291,6 +2291,10 @@ static std::atomic<bool>& storageTexturesCreated() {
     return created;
 }
 
+bool StorageTexture::TracksBlocks() {
+    return LayerTrackingEnabled() && BlockTrackingEnabled();
+}
+
 std::shared_ptr<StorageTexture> StorageTexture::Create(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel) {
     return CreateWithStorageFormat(context, detiler, descriptor, mipLevel, VK_FORMAT_UNDEFINED);
 }

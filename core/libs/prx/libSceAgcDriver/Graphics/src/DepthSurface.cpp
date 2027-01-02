@@ -7194,7 +7194,7 @@ bool dropOverwrittenUnits(const Context& context, const DepthTarget& target, con
             const auto unitBegin = other->target.address + unit * other->unitBytes;
             if (units[unit] && !filled(unitBegin, std::min(unitBegin + other->unitBytes, other->target.address + other->MirrorBytes()))) units[unit] = false;
         }
-        if (!anyUnit(units)) continue;
+        if (!anyUnit(units) || (!StorageTexture::TracksBlocks() && units != other->staleUnits)) continue;
         const auto range = stalePlaneRange(*other);
         other->ClearStale(units);
         other->DropMirror();
