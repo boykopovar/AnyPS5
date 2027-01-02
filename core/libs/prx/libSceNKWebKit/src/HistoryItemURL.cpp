@@ -25,26 +25,37 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/HistoryItemURLExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 
+#include <cerrno>
 #include <stdexcept>
 
 namespace {
 
 using NKWebKit::WebCoreAbi::HistoryItem;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
 
-const HistoryItem& Checked(const HistoryItem* self) {
-    if (!self) throw std::invalid_argument("null WebCore::HistoryItem");
-    return *self;
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+StringImpl* ReadStringImpl(const String* field, const char* caller) {
+    StringImpl* impl = nullptr;
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&impl, &field->impl, sizeof(impl)))
+        GuestFault_nid_no_patch(caller);
+    return impl;
 }
 
-URL ParseWithoutBase(const String& string) {
+URL ParseWithoutBase(StringImpl* impl) {
     const URL base{};
     URL url{};
-    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&url, &base, &string, nullptr);
+    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&url, &base, reinterpret_cast<const String*>(&impl), nullptr);
     return url;
 }
 
@@ -53,11 +64,13 @@ URL ParseWithoutBase(const String& string) {
 extern "C" {
 
 URL APS5_VABI _ZNK7WebCore11HistoryItem3urlEv(const HistoryItem* self) {
-    return ParseWithoutBase(Checked(self).urlString);
+    if (!self) throw std::invalid_argument("null WebCore::HistoryItem");
+    return ParseWithoutBase(ReadStringImpl(&self->urlString, __func__));
 }
 
 URL APS5_VABI _ZNK7WebCore11HistoryItem11originalURLEv(const HistoryItem* self) {
-    return ParseWithoutBase(Checked(self).originalURLString);
+    if (!self) throw std::invalid_argument("null WebCore::HistoryItem");
+    return ParseWithoutBase(ReadStringImpl(&self->originalURLString, __func__));
 }
 
 }

@@ -606,6 +606,11 @@ void appendKey(std::vector<std::byte>& key, const TValue& value) {
     key.insert(key.end(), bytes.begin(), bytes.end());
 }
 
+const VkViewport* ClippedDepthBiasViewport(const State& state) {
+    if (!state.extraViewports.empty() || state.depthRemap.mode != 0 || state.depthClamp == RasterDepthClamp::WithoutClip) return nullptr;
+    return &state.viewport;
+}
+
 bool FallbackDepth16(const Context& context, const State& state) {
     return state.depth.has_value() && state.depth->format == VK_FORMAT_D16_UNORM_S8_UINT && HostDepthFormat(context, state.depth->format) != VK_FORMAT_D16_UNORM_S8_UINT;
 }
@@ -1664,7 +1669,7 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
         return;
     }
     if (depthBias) {
-        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant);
+        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant, ClippedDepthBiasViewport(state));
         recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.depthBiasSlope, constant.representation);
     }
     if (!depthBounds) return;
@@ -1677,7 +1682,7 @@ void Pipeline::setLibraryState(CommandState& recording, const State& state) cons
     const auto [minDepthBounds, maxDepthBounds] = depthBounds ? HostDepthBounds(context, state) : std::pair{0.0f, 1.0f};
     recording.SetCullMode(context, overrideNoCull ? VK_CULL_MODE_NONE : state.cullMode);
     recording.SetFrontFace(context, state.frontFace);
-    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
+    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant, ClippedDepthBiasViewport(state)) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
     recording.SetDepthBias(context, constant.value, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f, constant.representation);
     if (dynamicDepthBiasEnable) recording.SetDepthBiasEnable(context, depthBias);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
@@ -1741,7 +1746,7 @@ void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, co
     recording.BindPipeline(context, backFaces, dynamicSlots);
     setColorWriteMasks(recording, state, masked, false);
     setViewports(recording, state);
-    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant);
+    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant, ClippedDepthBiasViewport(state));
     recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.backDepthBiasSlope, constant.representation);
     if (depthBounds) {
         const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);

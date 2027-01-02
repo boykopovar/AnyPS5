@@ -14,15 +14,7 @@
 #include <vector>
 
 namespace ShaderRecompiler {
-namespace {
-
-constexpr std::uint32_t DepthLimit = 8;
-
-bool isSelect(IrOpcode opcode) {
-    return opcode == IrOpcode::SelectU1 || opcode == IrOpcode::SelectU32 || opcode == IrOpcode::SelectF32;
-}
-
-bool isLaneLocal(IrOpcode opcode) {
+bool IrOpcodeIsLaneLocal(IrOpcode opcode) {
     if (IrOpcodeHasSideEffects(opcode)) return false;
     switch (opcode) {
         case IrOpcode::Identity:
@@ -199,6 +191,14 @@ bool isLaneLocal(IrOpcode opcode) {
         default:
             return false;
     }
+}
+
+namespace {
+
+constexpr std::uint32_t DepthLimit = 8;
+
+bool isSelect(IrOpcode opcode) {
+    return opcode == IrOpcode::SelectU1 || opcode == IrOpcode::SelectU32 || opcode == IrOpcode::SelectF32;
 }
 
 bool readsOnlyWhereActive(IrOpcode opcode) {
@@ -1224,7 +1224,7 @@ private:
         slot(unread, user.Id(), MaskSets::All);
         slot(groups, user.Id(), std::uint32_t{0});
         if (sameBlock ? user.IsPhi() : !followable(regions, user.Parent(), family.acrossLoops)) return known = Reader::Outside;
-        const bool passes = user.IsPhi() || isLaneLocal(user.Opcode()) || isExplicitLodSample(program, user) || (sampledByQuad && user.Opcode() == IrOpcode::ImageSampleRaw);
+        const bool passes = user.IsPhi() || IrOpcodeIsLaneLocal(user.Opcode()) || isExplicitLodSample(program, user) || (sampledByQuad && user.Opcode() == IrOpcode::ImageSampleRaw);
         return known = passes ? Reader::Passes : Reader::Reads;
     }
 
@@ -1393,7 +1393,7 @@ std::uint32_t removeIntraBlockLoopSelects(IrProgram& program, const std::vector<
             IrValue* inst = *it;
             if (!inst->HasUses() || inst->Opcode() == IrOpcode::Phi) continue;
             const bool select = isSelect(inst->Opcode()) && inst->ArgumentCount() == 3u;
-            if (!select && !isLaneLocal(inst->Opcode())) continue;
+            if (!select && !IrOpcodeIsLaneLocal(inst->Opcode())) continue;
             const IrValue* target = select ? inst->Argument(0)->Resolve() : nullptr;
             const IrValue* common = nullptr;
             bool ok = true;

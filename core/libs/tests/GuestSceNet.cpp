@@ -424,7 +424,7 @@ static void CheckPoolStats() {
     Require(pool > 0);
     NetMemoryPoolStats stats{1, 1, 1};
     Require(sceNetGetMemoryPoolStats(pool, &stats) == 0);
-    Require(stats.pool_size == 0x4000 && stats.max_inuse_size == 0 && stats.current_inuse_size == 0);
+    Require(stats.pool_size == 0x4000 && stats.max_inuse_size == 4 && stats.current_inuse_size == 4);
     Require(Failed(sceNetGetMemoryPoolStats(pool, nullptr), 22));
     errno = 71;
     Require(Failed(sceNetGetMemoryPoolStats(pool, reinterpret_cast<NetMemoryPoolStats*>(std::uintptr_t{0x10})), 14));

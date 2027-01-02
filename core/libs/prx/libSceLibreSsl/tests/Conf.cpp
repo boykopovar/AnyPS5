@@ -14,6 +14,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -79,9 +80,12 @@ struct HostDirectory {
     std::filesystem::path path;
 
     HostDirectory() {
-        path = std::filesystem::temp_directory_path() /
-            ("anyps5-libressl-conf-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        Require(std::filesystem::create_directory(path), "create the host directory");
+        std::error_code error;
+        do {
+            path = std::filesystem::temp_directory_path() /
+                ("anyps5-libressl-conf-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        } while (!std::filesystem::create_directory(path, error) && (!error || error == std::errc::file_exists));
+        Require(!error, "create the host directory");
         std::ofstream(path / "plain") << "not a directory\n";
     }
 
