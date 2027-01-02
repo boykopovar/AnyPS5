@@ -258,8 +258,9 @@ std::uint32_t DefaultStringForm(const std::vector<FontTextCharacter>& characters
             if (isolateDepth != 0) --isolateDepth;
             continue;
         }
-        if (isolateDepth != 0) continue;
         const auto direction = u_charDirection(static_cast<UChar32>(code));
+        if (direction == U_BLOCK_SEPARATOR) isolateDepth = 0;
+        if (isolateDepth != 0) continue;
         if (direction == U_LEFT_TO_RIGHT) return WRITING_FORM_HORIZONTAL_LTR;
         if (direction == U_RIGHT_TO_LEFT || direction == U_RIGHT_TO_LEFT_ARABIC) return WRITING_FORM_HORIZONTAL_RTL;
     }
