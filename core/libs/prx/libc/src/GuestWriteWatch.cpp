@@ -2878,12 +2878,16 @@ public:
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
         {
             const std::lock_guard lock(_lock);
-            for (auto page = pageStart(begin); page < pageEnd(end); page += PageBytes) {
-                if (!closed(page)) continue;
-                if (!runs.empty() && runs.back().second == page) runs.back().second = page + PageBytes;
-                else runs.emplace_back(page, page + PageBytes);
-            }
+            for (const auto& trap : _traps) appendClosed(trap, pageStart(begin), pageEnd(end), runs);
         }
+        std::sort(runs.begin(), runs.end());
+        std::size_t merged = 0;
+        for (std::size_t index = 0; index < runs.size(); ++index) {
+            const auto run = runs[index];
+            if (merged != 0 && run.first <= runs[merged - 1].second) runs[merged - 1].second = std::max(runs[merged - 1].second, run.second);
+            else runs[merged++] = run;
+        }
+        runs.resize(merged);
         for (const auto& [runBegin, runEnd] : runs) trapped(context, runBegin, runEnd);
     }
 
@@ -3269,6 +3273,19 @@ private:
             if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner != self && trap.first < last && first < trap.last; })) continue;
             function();
             return;
+        }
+    }
+
+    static void appendClosed(const Trap& trap, std::uintptr_t first, std::uintptr_t last, std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& runs) {
+        const auto from = std::max(first, trap.first);
+        const auto to = std::min(last, trap.last);
+        if (from >= to) return;
+        const auto base = trap.open.begin();
+        const auto stop = base + static_cast<std::ptrdiff_t>((to - trap.first) / PageBytes);
+        for (auto page = std::find(base + static_cast<std::ptrdiff_t>((from - trap.first) / PageBytes), stop, std::uint8_t{0}); page != stop;) {
+            const auto opened = std::find(page, stop, std::uint8_t{1});
+            runs.emplace_back(trap.first + static_cast<std::uintptr_t>(page - base) * PageBytes, trap.first + static_cast<std::uintptr_t>(opened - base) * PageBytes);
+            page = std::find(opened, stop, std::uint8_t{0});
         }
     }
 

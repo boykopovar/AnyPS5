@@ -329,6 +329,7 @@ void RunCpuFallback(Slot& slot, const Shape& shape) {
     const auto outcome = device->DispatchIndirect(consumer, reinterpret_cast<std::uintptr_t>(slot.arguments.data()), {}, reinterpret_cast<std::uintptr_t>(CounterCode.data()), preparedConsumer, nullptr, shape.group);
     Require(outcome.cpuReason == 2, std::string(shape.name) + ": the indirect dispatch did not take the pending-label CPU fallback (reason " + std::to_string(outcome.cpuReason) + ")");
     recorder->Sync();
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(slot.counter.data()), sizeof(slot.counter));
     slot.done = 1;
     Check(slot, shape, std::string(shape.name) + ", read on the CPU behind a pending argument label");
 }

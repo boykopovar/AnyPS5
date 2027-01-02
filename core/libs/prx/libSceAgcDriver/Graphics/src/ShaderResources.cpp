@@ -3383,6 +3383,7 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
     // buffers need (a synchronous draw's use would not).
     guestMemory.AllowDeviceStaging();
     guestMemory.AllowResidentDefer();
+    guestMemory.AllowResidentStaging();
     static const std::uint64_t addressStagingMinThreads = [] {
         const char* value = std::getenv("APS5_BDA_STAGING_MIN_THREADS");
         return value != nullptr ? std::strtoull(value, nullptr, 10) : 512ull;
@@ -6583,6 +6584,12 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         proved.epoch = 0;
         return false;
     }
+    if (guestMemory.HasResidentOverlays()) {
+        if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Other};
+        proved.epoch = 0;
+        return false;
+    }
+    guestMemory.LandResidentUses();
     if (EpochProofs() && !perUseTextures) {
         static const bool noFastRevalidate = std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr;
         const auto stamp = currentExitStamp();
@@ -7009,6 +7016,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         }
         return true;
     };
+    const ResidentJoinScope joinScope(guestMemory.StagedJoinKeys());
     if (EpochRevalidate()) {
         if ((!directRegions.empty() || !guestMemory.Writes().empty()) && !(pendingSerialSeen != 0 && pendingSerialSeen == StorageTexture::PendingSerial())) {
             struct RegionsTag {};
@@ -10956,7 +10964,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
     // and the note and mark below cover them like direct writes.
     guestMemory.DeferResidentCopyBacks(recorder);
-    const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies();
+    const bool copyBacksOwed = inRun != nullptr && recorder.RunOpen() && guestMemory.HasGpuCopies() && !guestMemory.HasJoinedShadows() && !guestMemory.ArmsResidentShadows();
     if (copyBacksOwed) {
         recorder.AfterRun([inRun](Recorder& after) { inRun->guestMemory.RecordCopyBacks(after); });
         guestMemory.MarkStagedWrites();
@@ -10980,7 +10988,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     }
     guestMemory.MarkDirectWrites(recorder, copyBacksOwed);
     guestMemory.NoteCarriedShadows(recorder, reachable, copyBacksOwed);
-    guestMemory.NotePassShadows(recorder, reachable);
+    guestMemory.NotePassShadows(recorder);
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();
     // Recorded uses only (dispatches and recorded draws): a synchronous draw writes back in
