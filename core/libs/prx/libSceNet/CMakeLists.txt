@@ -267,7 +267,7 @@ if(BUILD_TESTING)
     if(WIN32)
         add_test_executable(guest_close_unread_tests ${LIBS_INCLUDE_DIR}/tests/GuestCloseUnread.cpp)
         target_include_directories(guest_close_unread_tests PRIVATE ${LIBS_INCLUDE_DIR})
-        target_link_libraries(guest_close_unread_tests PRIVATE libSceNet libkernel libc)
+        target_link_libraries(guest_close_unread_tests PRIVATE libSceNet libkernel libc ws2_32)
         configure_windows_unwind(guest_close_unread_tests)
         add_test(NAME guest_close_unread COMMAND guest_close_unread_tests)
         set_tests_properties(guest_close_unread PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION

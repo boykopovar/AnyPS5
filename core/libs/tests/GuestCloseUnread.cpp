@@ -1,14 +1,17 @@
+#include <winsock2.h>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 #include "prx/libSceNet/include/Net.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/libkernel.hpp"
+#include "prx/libkernel/Socket/include/SocketBorrow.hpp"
 
 #define Require(condition) RequireAt((condition), __LINE__)
 
@@ -100,6 +103,30 @@ static void CheckAborted() {
     Require(close_nid_postfix(connection.peer) == 0);
 }
 
+static void CheckBorrowed() {
+    const SOCKET listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int size = sizeof(address);
+    Require(::bind(listener, reinterpret_cast<sockaddr*>(&address), size) == 0 && ::listen(listener, 1) == 0);
+    Require(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    const SOCKET reader = ::socket(AF_INET, SOCK_STREAM, 0);
+    Require(::connect(reader, reinterpret_cast<sockaddr*>(&address), size) == 0);
+    const SOCKET writer = ::accept(listener, nullptr, nullptr);
+    Require(writer != INVALID_SOCKET);
+    std::shared_ptr<void> owner;
+    const int descriptor = KernelBorrowSocketNative_nid_no_patch(reader, 2, 1, false, &owner);
+    Require(descriptor >= 0 && ::send(writer, "data", 4, 0) == 4);
+    GuestPollDescriptor entry{descriptor, 1, 0};
+    Require(poll_nid_postfix(&entry, 1, 5000) == 1);
+    Require(KernelReleaseBorrowedSocket_nid_no_patch(descriptor, &owner));
+    owner.reset();
+    u_long queued = 0;
+    Require(::ioctlsocket(reader, FIONREAD, &queued) == 0 && queued == 4);
+    for (const SOCKET native : {listener, reader, writer}) ::closesocket(native);
+}
+
 int main() {
     Require(sceNetInit_nid_postfix() == 0);
     for (const bool net : {false, true}) {
@@ -109,5 +136,6 @@ int main() {
     }
     g_net = false;
     CheckAborted();
+    CheckBorrowed();
     return 0;
 }

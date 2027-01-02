@@ -207,7 +207,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
         if (value == Invalid) return;
 #ifdef _WIN32
         if (pairCreated && type == 1) DiscardUnread();
-        else if (type == 1) GuestSockets::DiscardUnreadStream(value);
+        else if (type == 1 && !externalPeer) GuestSockets::DiscardUnreadStream(value);
         closesocket(value);
 #else
         ::close(value);
