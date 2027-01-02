@@ -816,7 +816,6 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     if (window.Handle() != nullptr) SDL_GetWindowSize(window.Handle(), &viewportWidth, &viewportHeight);
     keyboardMouse.SetViewport(viewportWidth, viewportHeight);
     const auto requests = keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now(), port0.Connected());
-    heldKeyboardTriggers &= ~requests.pressedTriggers;
     const bool targetsWindow = window.Handle() != nullptr && event.key.windowID == SDL_GetWindowID(window.Handle());
     applyRequests(requests, targetsWindow, window);
     if (requests.toggleMouse) {
@@ -907,11 +906,14 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     auto& held = slots[slot].heldThroughCapture;
     const bool imeCaptures = ImeCapturesPad_nid_postfix();
     slots[slot].intercepted = imeCaptures || ModalDialogCapturesInput_nid_postfix();
+    if (slot == 0) {
+        keyboardMouse.SetTriggerCapture(slots[slot].intercepted);
+        state.analogButtonsL2 = 0;
+        state.analogButtonsR2 = 0;
+        state = port0.Connected() ? keyboardMouse.Compose(state) : PadInputState{};
+    }
     if (slots[slot].intercepted) {
         if (slot == 0) {
-            heldKeyboardTriggers = 0;
-            if (state.analogButtonsL2 != 0) heldKeyboardTriggers |= static_cast<std::uint32_t>(Pad::PadButton::L2);
-            if (state.analogButtonsR2 != 0) heldKeyboardTriggers |= static_cast<std::uint32_t>(Pad::PadButton::R2);
             state.analogButtonsL2 = std::max(state.analogButtonsL2, slots[slot].state.analogButtonsL2);
         }
         state.buttons |= slots[slot].remappedHeldButtons;
@@ -937,9 +939,7 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     if (slot == 0 && port0.Connected()) {
         const auto merge = [&](Pad::PadButton button, std::uint8_t controller, std::uint8_t& keyboard) {
             const auto mask = static_cast<std::uint32_t>(button);
-            if (keyboard == 0) heldKeyboardTriggers &= ~mask;
-            else if ((heldKeyboardTriggers & mask) != 0) keyboard = 0;
-            else freshTriggers |= mask;
+            if (keyboard != 0) freshTriggers |= mask;
             if ((slots[slot].uncapturedHostButtons & mask) != 0) keyboard = std::max(keyboard, controller);
         };
         merge(Pad::PadButton::L2, slots[slot].state.analogButtonsL2, state.analogButtonsL2);
@@ -963,10 +963,7 @@ void PadInput::publish(std::uint64_t frame, int slot) {
     const auto suppressed = slots[slot].heldThroughCapture & ~slots[slot].uncapturedHostButtons;
     if (slots[slot].touchFromButton && (suppressed & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0) controller.touch = {};
     if (slot == 0) {
-        controller.analogButtonsL2 = 0;
-        controller.analogButtonsR2 = 0;
-        const auto composed = port0.Connected() ? keyboardMouse.Compose(controller) : PadInputState{};
-        const auto state = handOff(0, composed);
+        const auto state = handOff(0, controller);
         PadPublishInput_nid_postfix(state);
         if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr) VideoOutTelemetry::EmitPadIfChanged(*telemetry, telemetryFilter, frame, state);
     } else {

@@ -115,6 +115,7 @@ std::uint8_t Pad::StickByte(double deflection) {
 Pad::KeyboardMouse::KeyboardMouse(InputConfiguration configuration)
     : configuration(std::move(configuration)),
       pressed(this->configuration.bindings.size()),
+      capturedTriggers(pressed.size()),
       pressedAt(this->configuration.bindings.size()),
       wheelReleaseTimes(this->configuration.bindings.size()),
       mouse(this->configuration.settings) {}
@@ -127,6 +128,7 @@ void Pad::KeyboardMouse::Replace(InputConfiguration next) {
     Release();
     configuration = std::move(next);
     pressed.assign(configuration.bindings.size(), false);
+    capturedTriggers.assign(pressed.size(), false);
     pressedAt.assign(configuration.bindings.size(), Clock::time_point{});
     wheelReleaseTimes.assign(configuration.bindings.size(), Clock::time_point{});
     mouse = MouseStick(configuration.settings);
@@ -219,7 +221,30 @@ bool Pad::KeyboardMouse::isToggleBinding(const InputBinding& binding) const {
     return keyOrMouse && binding.mode == InputMode::Hold && binding.control == InputControl::Button && (configuration.toggleButtons & static_cast<std::uint32_t>(binding.button)) != 0;
 }
 
+void Pad::KeyboardMouse::SetTriggerCapture(bool active) {
+    triggerCapture = active;
+    if (!active) return;
+    for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
+        const auto& binding = configuration.bindings[index];
+        if (binding.control != InputControl::Button || (binding.button != PadButton::L2 && binding.button != PadButton::R2)) continue;
+        capturedTriggers[index] = isToggleBinding(binding) ? bindingHeld(index) : pressed[index];
+    }
+    capturedRamps.fill(true);
+}
+
+void Pad::KeyboardMouse::pressTrigger(std::size_t index) {
+    const auto& binding = configuration.bindings[index];
+    if (binding.control != InputControl::Button || (binding.button != PadButton::L2 && binding.button != PadButton::R2)) return;
+    const auto axis = binding.button == PadButton::L2 ? 0u : 1u;
+    capturedTriggers[index] = false;
+    if (isToggleBinding(binding) && !bindingHeld(index)) return;
+    if (capturedRamps[axis] && rampOwners[axis] != index) triggerAxes[axis] = 0.0;
+    rampOwners[axis] = index;
+    capturedRamps[axis] = false;
+}
+
 bool Pad::KeyboardMouse::bindingHeld(std::size_t index) const {
+    if (!triggerCapture && capturedTriggers[index]) return false;
     const auto& binding = configuration.bindings[index];
     if (binding.mode == InputMode::Turbo) return turboOn(index);
     if (isToggleBinding(binding)) return toggles.Held(static_cast<std::uint32_t>(binding.button));
@@ -234,13 +259,16 @@ bool Pad::KeyboardMouse::turboOn(std::size_t index) const {
     return phase < 500'000'000;
 }
 
-std::array<double, 2> Pad::KeyboardMouse::triggerTargets() const {
+std::array<double, 2> Pad::KeyboardMouse::triggerTargets() {
     std::array<double, 2> targets{};
     for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
         const auto& binding = configuration.bindings[index];
         if (binding.control != InputControl::Button || !bindingHeld(index)) continue;
-        if (binding.button == PadButton::L2) targets[0] = 1.0;
-        if (binding.button == PadButton::R2) targets[1] = 1.0;
+        if (binding.button != PadButton::L2 && binding.button != PadButton::R2) continue;
+        const auto axis = binding.button == PadButton::L2 ? 0u : 1u;
+        targets[axis] = 1.0;
+        auto& owner = rampOwners[axis];
+        if (!owner || !bindingHeld(*owner)) owner = index;
     }
     return targets;
 }
@@ -342,6 +370,9 @@ void Pad::KeyboardMouse::Release() {
     std::fill(wheelReleaseTimes.begin(), wheelReleaseTimes.end(), Clock::time_point{});
     stickAxes = {};
     triggerAxes = {};
+    capturedRamps = {};
+    rampOwners = {};
+    std::fill(capturedTriggers.begin(), capturedTriggers.end(), false);
     clearMouseGyroMotion();
 }
 
@@ -414,6 +445,7 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
             if (binding.wheelDirection != 0 && direction != 0) pressed[index] = binding.wheelDirection == direction;
             else if (binding.wheelTilt != 0 && tilt != 0) pressed[index] = binding.wheelTilt == tilt;
             else continue;
+            if (pressed[index]) pressTrigger(index);
             wheelReleaseTimes[index] = pressed[index] ? releaseTime : Clock::time_point{};
         }
         return requests;
@@ -448,10 +480,7 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
         if (binding.control == InputControl::ReloadInputMapping && keyboard && down && !pressed[index]) requests.reloadInputMapping = true;
         if (down && !pressed[index]) {
             pressedAt[index] = now;
-            if (binding.control == InputControl::Button && (binding.button == PadButton::L2 || binding.button == PadButton::R2) &&
-                (!isToggleBinding(binding) || bindingHeld(index))) {
-                requests.pressedTriggers |= static_cast<std::uint32_t>(binding.button);
-            }
+            pressTrigger(index);
         }
         pressed[index] = down;
     }
@@ -535,8 +564,8 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
         state.sticks[offset + 1] = StickByte(deflection[1]);
     }
     if (configuration.settings.triggerRampMs > 0.0) {
-        state.analogButtonsL2 = std::max(state.analogButtonsL2, triggerByte(triggerAxes[0]));
-        state.analogButtonsR2 = std::max(state.analogButtonsR2, triggerByte(triggerAxes[1]));
+        if (triggerCapture || !capturedRamps[0]) state.analogButtonsL2 = std::max(state.analogButtonsL2, triggerByte(triggerAxes[0]));
+        if (triggerCapture || !capturedRamps[1]) state.analogButtonsR2 = std::max(state.analogButtonsR2, triggerByte(triggerAxes[1]));
     }
     if (mouseGyro && mouseMode && (gyroRate[0] != 0.0 || gyroRate[1] != 0.0)) {
         const bool measured = state.hasMotion && state.gyroSource != PadGyroSource::Simulated;

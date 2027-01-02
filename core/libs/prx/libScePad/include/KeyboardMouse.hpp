@@ -55,7 +55,6 @@ private:
 };
 
 struct InputRequests {
-    std::uint32_t pressedTriggers = 0;
     bool toggleFullscreen = false;
     bool toggleBorderless = false;
     bool togglePerformanceOverlay = false;
@@ -79,6 +78,7 @@ public:
     InputRequests PadChordRequests(std::uint32_t buttons);
     bool Advance(Clock::time_point now);
     void SetMouseMode(bool enabled, Clock::time_point now = Clock::now());
+    void SetTriggerCapture(bool active);
     void SetMouseTouchpad(bool enabled);
     bool HasPendingMouseTouch() const { return mouseTouchChanged && mouseTouch.has_value(); }
     void SetMouseGyro(bool enabled);
@@ -97,16 +97,21 @@ private:
     };
 
     StickInput stickInput() const;
-    std::array<double, 2> triggerTargets() const;
+    std::array<double, 2> triggerTargets();
     bool advanceAxes(Clock::time_point now);
     bool releaseMouseBindings(Clock::time_point now);
     void clearMouseGyroMotion();
     bool isToggleBinding(const InputBinding& binding) const;
+    void pressTrigger(std::size_t index);
     bool bindingHeld(std::size_t index) const;
     bool turboOn(std::size_t index) const;
 
     InputConfiguration configuration;
     std::vector<bool> pressed;
+    std::vector<bool> capturedTriggers;
+    bool triggerCapture = false;
+    std::array<bool, 2> capturedRamps{};
+    std::array<std::optional<std::size_t>, 2> rampOwners{};
     std::vector<Clock::time_point> pressedAt;
     std::vector<Clock::time_point> wheelReleaseTimes;
     ToggleLatch toggles;

@@ -655,6 +655,40 @@ void ControllerHotkeysAfterModal(PadInput& padInput, DisplayWindow& window, int 
     const auto ramp = Pad::ReadState(0).analog_buttons_l2;
     Require(ramp > 0 && ramp < 255);
     trigger(false);
+    const auto sendTrigger = [&](bool mouse, bool down) {
+        if (!mouse) return keyR(down);
+        SDL_Event event{};
+        event.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+        event.button.button = SDL_BUTTON_X1;
+        padInput.HandleEvent(event, window);
+    };
+    for (bool ramped : {false, true}) {
+        writeConfig(ramped ? "Circle\nTriggerRampMs = 20" : "Circle");
+        reloadMapping();
+        const auto expectTrigger = [&](bool down, std::source_location where = std::source_location::current()) {
+            if (ramped) SDL_Delay(25);
+            padInput.Update(window);
+            const auto state = Pad::ReadState(0);
+            Require(state.analog_buttons_l2 == (down ? 255 : 0), where);
+            Require(((state.buttons & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0) == down, where);
+        };
+        for (bool mouseFirst : {false, true}) {
+            sendTrigger(mouseFirst, true);
+            expectTrigger(true);
+            Require(ModalDialogOpen_nid_postfix(request));
+            padInput.Update(window);
+            ModalDialogClose_nid_postfix();
+            sendTrigger(!mouseFirst, true);
+            expectTrigger(true);
+            sendTrigger(!mouseFirst, false);
+            expectTrigger(false);
+            sendTrigger(mouseFirst, false);
+            sendTrigger(mouseFirst, true);
+            expectTrigger(true);
+            sendTrigger(mouseFirst, false);
+            expectTrigger(false);
+        }
+    }
     for (bool capture : {false, true}) {
         writeConfig("Circle");
         reloadMapping();
