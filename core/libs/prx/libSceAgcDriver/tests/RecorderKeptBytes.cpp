@@ -399,6 +399,9 @@ public:
         auto& batch = Open();
         if (!inFlight.empty()) {
             bytes = std::max(bytes, std::exchange(inFlight.back().charges[owner], 0));
+            for (auto& parked : inFlight.back().parked) {
+                if (const auto charge = parked.charges.find(owner); charge != parked.charges.end()) bytes = std::max(bytes, std::exchange(charge->second, 0));
+            }
             batch.moved.emplace_back(owner, inFlight.back().serial);
         }
         raise(batch, owner, bytes);
@@ -440,9 +443,10 @@ public:
             const auto charge = open->charges.find(owner);
             if (charge == open->charges.end() || inFlight.empty() || inFlight.back().serial != serial) continue;
             const auto standby = inFlight.back().charges.find(owner);
-            if (standby == inFlight.back().charges.end() || standby->second != 0) continue;
-            standby->second = std::exchange(charge->second, 0);
+            if (standby == inFlight.back().charges.end()) continue;
+            standby->second = std::max(standby->second, std::exchange(charge->second, 0));
         }
+        if (!inFlight.empty()) inFlight.back().parked.push_back(std::move(*open));
         open.reset();
         check("discarded Submit", -1);
     }
@@ -465,9 +469,11 @@ private:
         std::set<int> retained;
         std::map<int, std::size_t> charges;
         std::vector<std::pair<int, std::uint64_t>> moved;
+        std::vector<Batch> parked;
         std::size_t Bytes() const {
             std::size_t bytes = 0;
             for (const auto& [owner, charge] : charges) bytes += charge;
+            for (const auto& batch : parked) bytes += batch.Bytes();
             return bytes;
         }
     };
@@ -485,7 +491,10 @@ private:
     template<typename Visit>
     void each(Visit&& visit) {
         if (open) visit(*open);
-        for (auto& batch : inFlight) visit(batch);
+        for (auto& batch : inFlight) {
+            visit(batch);
+            for (auto& parked : batch.parked) visit(parked);
+        }
     }
     void check(const char* step, int owner) {
         std::size_t submitted = 0;
@@ -574,6 +583,23 @@ void MovedChargesStayBalanced() {
         model.ExpectCounts(100, 0);
         model.Complete();
         model.Discard();
+        model.ExpectCounts(0, 0);
+    }
+    {
+        KeptBytesModel model("a charge of a parked batch that the next batch takes over");
+        model.Retain(1);
+        model.Submit();
+        model.Retain(0);
+        model.Keep(0, 100);
+        model.Keep(2, 7);
+        model.Discard();
+        model.ExpectCounts(0, 107);
+        model.Retain(0);
+        model.KeepWithOutstanding(0, 80);
+        model.ExpectCounts(100, 7);
+        model.Discard();
+        model.ExpectCounts(0, 107);
+        model.Complete();
         model.ExpectCounts(0, 0);
     }
 }

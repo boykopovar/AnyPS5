@@ -3,6 +3,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PipelineLinkOptimization.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "Triangle_frag_spv.h"
@@ -24890,6 +24891,11 @@ private:
     static inline LibraryCreateFlags* active = nullptr;
 };
 
+AgcDriver::CompileMemory& ampleCompileMemory() {
+    static AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; });
+    return memory;
+}
+
 void pipelineLibraryLtoInfoTests(const Device& device) {
     std::lock_guard gpu(GpuMutex());
     const auto& context = device.GetContext();
@@ -24923,6 +24929,7 @@ void pipelineLibraryLtoInfoTests(const Device& device) {
     fast.pipelineLinkTimeOptimization = false;
     auto optimizing = fast;
     optimizing.pipelineLinkTimeOptimization = true;
+    optimizing.compileMemory = &ampleCompileMemory();
     const bool lto = std::getenv("APS5_NO_PIPELINE_LTO") == nullptr;
     const auto fastPipeline = CachedPipeline(fast, state, input, resources, shaders, VK_IMAGE_LAYOUT_GENERAL);
     const auto fastLibraries = created.Libraries();
@@ -24946,7 +24953,8 @@ void pipelineLibraryLtoInfoTests(const Device& device) {
 
 void pipelineLibraryTests(const Device& device) {
     std::lock_guard gpu(GpuMutex());
-    const auto& context = device.GetContext();
+    auto context = device.GetContext();
+    context.compileMemory = &ampleCompileMemory();
     struct Cleanup {
         VkDevice device;
         ~Cleanup() { ClearCachedPipelines(device); }

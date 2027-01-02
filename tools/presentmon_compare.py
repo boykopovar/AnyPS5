@@ -103,7 +103,8 @@ def presentmon_stream(raw, run, recording=None):
     if len(header) != len(set(header)) or not set(CSV_FIELDS).issubset(header):
         raise ValueError("expected distinct PresentMon v1 CSV columns: " + ", ".join(CSV_FIELDS))
     if recording is not None:
-        recording.update(json.dumps(header).encode())
+        recording_order = sorted(range(len(header)), key=header.__getitem__)
+        recording.update(json.dumps([header[index] for index in recording_order]).encode())
     columns = [header.index(field) for field in CSV_FIELDS]
     loss_columns = [(field, header.index(field)) for field in LOSS_FIELDS if field in header]
     pid = run["pid"]
@@ -115,7 +116,7 @@ def presentmon_stream(raw, run, recording=None):
         if len(row) != len(header):
             raise ValueError(f"CSV line {reader.line_num} has the wrong column count")
         if recording is not None:
-            recording.update(json.dumps(row).encode())
+            recording.update(json.dumps([row[index] for index in recording_order]).encode())
         for field, index in loss_columns:
             counter = row[index]
             if not re.fullmatch(r"[0-9]{1,10}", counter) or int(counter) > UINT32_MAX:

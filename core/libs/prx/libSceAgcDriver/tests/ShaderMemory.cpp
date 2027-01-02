@@ -10330,6 +10330,18 @@ void verifyLaneImageTable() {
     require(sampleColumn.laneKey && !sampleColumn.implicitDerivatives, "lane image table: a compute sample without a LOD was marked as using implicit derivatives");
     require(fault(CompileTable(sampled)) == Abi::PoisonReason::Count, "lane image table: different records under a compute sample without a LOD faulted");
 
+    const auto afterLoad = [](std::initializer_list<std::uint32_t> words) {
+        auto code = TableWaterfallCode;
+        const auto load = std::ranges::find(code, 0xf0000f08u);
+        code.insert(load + 2, words);
+        std::ranges::replace(code, 0xbf85ffe0u, 0xbf85ffe0u - static_cast<std::uint32_t>(words.size()));
+        return code;
+    };
+    for (const auto& changed : {afterLoad({0x4a141485u}), afterLoad({0x34141482u}), afterLoad({0x34141482u, 0x3a141485u})}) {
+        const auto changedPlan = GetResourcePlan(request(changed, 4u));
+        require(changedPlan->info.images.size() == 1u && changedPlan->info.images[0].table == 0u && changedPlan->descriptorSources.at(changedPlan->info.images[0].source).tableColumn->laneKey, "lane image table: a texel changed in its own register inside the waterfall lost the lane table");
+    }
+
     auto firstLaneCode = std::vector<std::uint32_t>(sampleCode.begin(), sampleCode.begin() + 4);
     firstLaneCode.insert(firstLaneCode.end(), {0x7e040280u, 0x7e060280u, 0x7e080280u, 0x7e0a0280u, 0x7e0c0280u, 0x7e0e0280u, 0x7e100280u, 0x7e120280u});
     firstLaneCode.insert(firstLaneCode.end(), {0xbf078010u, 0xbf840001u, 0x7daa0080u});
@@ -10645,13 +10657,11 @@ void verifyBindlessHeapLowering() {
     auto runtimeSamplerRequest = TableRequest(runtimeSamplerCode, nestedUserData);
     runtimeSamplerRequest.context.compute = nestedRequest.context.compute;
     runtimeSamplerRequest.target.bindlessImages = true;
-    std::string refusal;
-    try {
-        static_cast<void>(CompileTable(runtimeSamplerRequest));
-    } catch (const std::exception& error) {
-        refusal = error.what();
-    }
-    require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime S# address on a nested table was not refused by the resource analysis: " + refusal).c_str());
+    const auto runtimePair = [&](const RecompileRequest& request, const char* message) {
+        const auto compiled = CompileTable(request);
+        require(compiled.result && compiled.result->bindlessHeap && compiled.result->bindlessTables.empty() && TableBinding(*compiled.result, DescriptorRole::ImageTable) == nullptr && TableBinding(*compiled.result, DescriptorRole::SamplerTable) == nullptr, message);
+    };
+    runtimePair(runtimeSamplerRequest, "bindless heap lowering: a nested image table paired with a runtime S# address is not read from the bindless heap");
 
     for (std::uint32_t entry = 0; entry < 4u; ++entry) heap[entry] = TableT(textures[entry & 1u].bytes.data(), TableFormat8888UNorm, TableType2D);
     const std::array<std::uint32_t, 4> paletteSampler{0x92u, (4u * 256u) << 12u, 0u, 0u};
@@ -10683,13 +10693,7 @@ void verifyBindlessHeapLowering() {
     auto runtimeImageNestedSamplerRequest = TableRequest(runtimeImageNestedSamplerCode, nestedUserData);
     runtimeImageNestedSamplerRequest.context.compute = nestedRequest.context.compute;
     runtimeImageNestedSamplerRequest.target.bindlessImages = true;
-    refusal.clear();
-    try {
-        static_cast<void>(CompileTable(runtimeImageNestedSamplerRequest));
-    } catch (const std::exception& error) {
-        refusal = error.what();
-    }
-    require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
+    runtimePair(runtimeImageNestedSamplerRequest, "bindless heap lowering: a runtime T# address paired with a nested sampler table is not read from the bindless heap");
 }
 
 void* lowGcnMemory(std::size_t bytes) {

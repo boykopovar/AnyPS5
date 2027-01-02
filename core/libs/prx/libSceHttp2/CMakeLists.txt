@@ -210,6 +210,12 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test(NAME guest_http2_websocket_failures COMMAND guest_http2_transport_tests --websocket-failures)
+    set_tests_properties(guest_http2_websocket_failures PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_http2_websocket_failures PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp2>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp>")
+    endif()
     add_test(NAME guest_http2_dns_override COMMAND guest_http2_transport_tests --dns-override)
     add_test(NAME guest_http2_pending_lookups COMMAND guest_http2_transport_tests --pending-lookups)
     set_tests_properties(guest_http2_dns_override guest_http2_pending_lookups PROPERTIES TIMEOUT 30)

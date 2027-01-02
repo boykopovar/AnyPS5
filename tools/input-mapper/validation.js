@@ -202,7 +202,7 @@ export function validate(entries) {
     }
     for (const binding of effective) {
         const owners = sources.get(binding.source) || [];
-        owners.push(binding);
+        if (!owners.some(owner => owner.action === binding.action)) owners.push(binding);
         sources.set(binding.source, owners);
     }
     padChordConflicts(sources);

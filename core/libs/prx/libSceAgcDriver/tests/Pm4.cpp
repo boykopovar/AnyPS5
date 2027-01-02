@@ -421,8 +421,13 @@ void testValidationMessages() {
         }
     }
     check(validationMessage(makePacket(0x10, {0}), 0).empty() && validationMessage(makePacket(0x10, {0x1234, 5, 6}), 0x20).empty(), "a plain NOP was rejected");
-    check(validationMessage(makePacket(0x10, {0x68750000u}), 0) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed");
-    check(validationMessage(makePacket(0x10, {0x687500ffu, 1}), 0x20) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed on a compute queue");
+    for (const auto queue : {0u, 0x20u}) {
+        for (const auto payload : {0x68750000u, 0x687500ffu, 0x68755220u, 0x6875ffffu}) check(validationMessage(makePacket(0x10, {payload, 1}), queue).empty(), "a NOP whose payload starts with the typed user-data tag was rejected");
+        std::vector<std::uint32_t> padding(64, 0x68755220u);
+        padding[0] = 0xc03e1000u;
+        check(validationMessage(padding, queue).empty(), "a 64-dword NOP whose payload starts with the typed user-data tag was rejected");
+        for (const auto flip : {0x68750777u, 0x68750778u}) check(validationMessage(makePacket(0x10, {flip}), queue) == "legacy flip markers are not implemented", "the legacy flip marker message changed");
+    }
     check(validationMessage(makePacket(0x10, {0x68740000u}), 0).empty(), "a NOP close to the typed user-data tag was rejected");
     check(validationMessage(makePacket(0x10, {0}, 3), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
     check(validationMessage(makePacket(0x10, {0, 0, 0, 0, 0}, 0x5d), 0) == "unsupported NOP header flags", "a predicated flip was accepted as a NOP");
@@ -2168,12 +2173,23 @@ void testGcnReleaseMemSystemCounter() {
     check(stores.size() == 1 && stores[0].value == AgcDriver::Pm4::PacketStore::Value::RunTime && stores[0].bytes == 8, "a GCN DATA_SEL 4 RELEASE_MEM did not decode as an 8-byte run-time store");
 }
 
+void testNopWithUnwrittenPayload() {
+    alignas(8) static std::uint32_t target = 0;
+    for (const auto queue : {0u, 0x20u}) {
+        target = 0;
+        auto words = joinPackets({makePacket(0x10, {0x68755220u, 0x64202c65u}), writeWord(target, 1), makePacket(0x10, {0x6875ffffu})});
+        submitWords(words, queue);
+        AgcDriverWaitIdle_nid_postfix();
+        check(std::atomic_ref<std::uint32_t>(target).load() == 1, "a submission did not run past a NOP that holds text in its payload");
+    }
+}
+
 void testGcnCalledBufferPacketForms() {
     alignas(8) static std::uint32_t target = 0;
     const auto marker = [](std::uint32_t value) { return makePacket(0x10, {value, 0, 0, 0, 0}); };
     const auto release = [](std::uint32_t flags, std::uint32_t event = 0x0000062fu, std::uint32_t interrupt = 3u) { return makePacket(0x49, {event, (1u << 29u) | (interrupt << 24u), low(&target), high(&target), 0x150, 0}, flags); };
     const auto acquire = [](std::uint32_t control) { return makePacket(0x58, {control, 0, 0, 0, 0, 10}); };
-    expectFailure([&] { AgcDriver::Pm4::Validate(marker(0x68754000u), 0x20); }, "typed user-data and legacy flip markers are not implemented");
+    AgcDriver::Pm4::Validate(marker(0x68754000u), 0x20);
     expectFailure([&] { AgcDriver::Pm4::Validate(release(0), 0x20); }, "invalid packet size");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x49, {0x0000062f, 1u << 29u, low(&target), high(&target), 1, 0, 0}, 2u), 0x20); }, "PM4 header flags 0x2 are not implemented");
     expectFailure([&] { AgcDriver::Pm4::Validate(acquire(0x00c58000u), 0x20); }, "unsupported ACQUIRE_MEM control flags");
@@ -2830,8 +2846,8 @@ void testRejectionReportUsesTheSubmissionQueue() {
     std::string report;
     {
         CapturedStderr capture;
-        auto words = joinPackets({conditional(condition, 5, 3u << 25u), writeWord(written, 1), makePacket(0x10, {0x68750000u}), makePacket(0x12, {0})});
-        expectFailure([&] { submitWords(words, 0x20); }, "typed user-data and legacy flip markers are not implemented");
+        auto words = joinPackets({conditional(condition, 5, 3u << 25u), writeWord(written, 1), makePacket(0x10, {0x68750777u}), makePacket(0x12, {0})});
+        expectFailure([&] { submitWords(words, 0x20); }, "legacy flip markers are not implemented");
         AgcDriverWaitIdle_nid_postfix();
         report = capture.Text();
     }
@@ -4438,6 +4454,7 @@ int main(int argc, char** argv) {
         testEventWrite();
         testReleaseMemDataSelects();
         testGcnReleaseMemSystemCounter();
+        testNopWithUnwrittenPayload();
         testGcnCalledBufferPacketForms();
         testGcnIndirectDrawLocations();
         testGcnReachedBufferLowering();

@@ -246,6 +246,96 @@ void RequireImageBoundary(const std::vector<std::uint8_t>& jpeg, std::uint32_t w
     Require(sceJpegDecDelete(decoder.handle) == 0);
 }
 
+std::size_t FirstScanEnd(const std::vector<std::uint8_t>& jpeg) {
+    std::size_t at = 2;
+    while (at + 3 < jpeg.size()) {
+        if (jpeg[at] != 0xFF) return 0;
+        while (at < jpeg.size() && jpeg[at] == 0xFF) ++at;
+        if (at >= jpeg.size()) return 0;
+        const std::uint8_t marker = jpeg[at++];
+        if (marker == 0xD9) return at;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+        if (at + 1 >= jpeg.size()) return 0;
+        const std::size_t length = (static_cast<std::size_t>(jpeg[at]) << 8) | jpeg[at + 1];
+        if (length < 2 || at + length > jpeg.size()) return 0;
+        at += length;
+        if (marker == 0xDA) return at;
+    }
+    return 0;
+}
+
+std::vector<std::uint8_t> WithCommentPayload(std::vector<std::uint8_t> jpeg, std::size_t payload) {
+    std::vector<std::uint8_t> comment(payload + 4, 0x43);
+    comment[0] = 0xFF;
+    comment[1] = 0xFE;
+    const std::size_t length = payload + 2;
+    comment[2] = static_cast<std::uint8_t>(length >> 8);
+    comment[3] = static_cast<std::uint8_t>(length);
+    jpeg.insert(jpeg.begin() + 609, comment.begin(), comment.end());
+    return jpeg;
+}
+
+void RequireRefillBoundary(const std::vector<std::uint8_t>& jpeg, std::uint32_t width, std::uint32_t height, std::size_t chunkSize) {
+    const std::size_t scanEnd = FirstScanEnd(jpeg);
+    Require(scanEnd != 0 && scanEnd <= jpeg.size());
+    const std::size_t parseBytes = std::min(jpeg.size(), ((scanEnd + chunkSize - 1) / chunkSize) * chunkSize);
+    JpegHandle decoder(width);
+    Source source{jpeg, chunkSize};
+    source.failure = -123;
+    source.failureAt = parseBytes;
+    auto parse = StreamParam(0x10, source);
+    JpegDecImageInfo info{};
+    Require(sceJpegDecDecodeWithInputControl(decoder.handle, &parse, &info) == 0);
+    Require(info.image_width == width && info.image_height == height);
+    Require(source.offset == parseBytes && source.calls == (parseBytes + chunkSize - 1) / chunkSize);
+    const std::size_t remaining = source.offset - scanEnd;
+    Require(remaining < chunkSize);
+    if (remaining < 0x3F0) Require(source.offset >= scanEnd);
+    else Require(remaining >= 0x3F0);
+
+    Source rest{std::vector<std::uint8_t>(jpeg.begin() + static_cast<std::ptrdiff_t>(source.offset), jpeg.end()), chunkSize};
+    auto decode = StreamParam(0x20, rest);
+    std::int32_t expected = 0;
+    const auto reference = Reference(jpeg, width, height, 1, &expected);
+    std::vector<std::uint8_t> image(reference.size(), 0xCD);
+    decode.image_mem_addr = image.data();
+    decode.image_mem_size = static_cast<std::uint32_t>(image.size());
+    Require(sceJpegDecDecodeWithInputControl(decoder.handle, &decode, nullptr) == expected && expected > 0);
+    Require(image == reference);
+    if (!rest.bytes.empty()) {
+        const std::size_t decodeBytes = std::min(rest.bytes.size(), ((rest.bytes.size() + chunkSize - 1) / chunkSize) * chunkSize);
+        Require(rest.offset == decodeBytes);
+    } else {
+        Require(rest.calls == 0);
+    }
+    Require(sceJpegDecDelete(decoder.handle) == 0);
+}
+
+void CheckRefillThresholdBoundaries() {
+    std::ifstream file(JPEG_TEST_IMAGE, std::ios::binary);
+    Require(file.is_open());
+    const std::vector<std::uint8_t> base{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    Require(FirstScanEnd(base) == 623);
+    struct Case {
+        std::size_t scanTarget;
+        std::size_t chunkSize;
+    };
+    const Case cases[] = {
+        {623, 0x3EF}, {623, 0x3F0}, {623, 0x3F1},
+        {0x410, 0x3EF}, {0x410, 0x3F0}, {0x410, 0x3F1},
+        {0x800, 0x3EF}, {0x800, 0x3F0}, {0x800, 0x3F1},
+        {0x801, 1}, {0x801, 0x3F0}, {0x801, 0x800},
+        {0xC00, 0x3EF}, {0xC00, 0x3F0}, {0xC00, 0x3F1},
+    };
+    for (const Case& item : cases) {
+        std::vector<std::uint8_t> jpeg = base;
+        const std::size_t scanEnd = FirstScanEnd(jpeg);
+        if (item.scanTarget > scanEnd + 4) jpeg = WithCommentPayload(jpeg, item.scanTarget - scanEnd - 4);
+        Require(FirstScanEnd(jpeg) == item.scanTarget);
+        RequireRefillBoundary(jpeg, 227, 149, item.chunkSize);
+    }
+}
+
 void RequireHeaderBoundary(const std::vector<std::uint8_t>& jpeg, std::size_t chunkSize, std::size_t headerBytes) {
     constexpr std::uint32_t width = 227, height = 149;
     JpegHandle decoder(width);
@@ -606,6 +696,7 @@ void RequireFailedParseDropsStream(const std::vector<std::uint8_t>& jpeg, std::u
 
 int main() {
     CheckFirmwareHeaderFixture();
+    CheckRefillThresholdBoundaries();
     constexpr std::int32_t invalidAddr = static_cast<std::int32_t>(0x80650001);
     constexpr std::int32_t invalidSize = static_cast<std::int32_t>(0x80650002);
     constexpr std::int32_t invalidParam = static_cast<std::int32_t>(0x80650003);

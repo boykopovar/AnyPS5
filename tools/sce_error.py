@@ -265,6 +265,50 @@ def find_conflicts(definitions):
     return {"name_conflicts": name_conflicts, "code_conflicts": code_conflicts}
 
 
+def load_conflict_baseline(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read conflict baseline {path}: {error}") from error
+    if not isinstance(value, dict) or not isinstance(value.get("name_conflicts"), list):
+        raise ValueError(f"conflict baseline {path}: expected a JSON conflict report with name_conflicts")
+    baseline = {}
+    for index, conflict in enumerate(value["name_conflicts"]):
+        location = f"{path}.name_conflicts[{index}]"
+        if not isinstance(conflict, dict) or not isinstance(conflict.get("name"), str):
+            raise ValueError(f"{location}: expected a conflict object with a name")
+        library = conflict.get("library")
+        codes = conflict.get("codes")
+        if library is not None and not isinstance(library, str):
+            raise ValueError(f"{location}.library: expected a string or null")
+        if not isinstance(codes, list) or not all(isinstance(code, str) for code in codes):
+            raise ValueError(f"{location}.codes: expected an array of code strings")
+        baseline.setdefault((library, conflict["name"]), set()).update(codes)
+    return baseline
+
+
+def new_name_conflicts(report, baseline):
+    added = []
+    for conflict in report["name_conflicts"]:
+        key = (conflict.get("library"), conflict["name"])
+        new_codes = sorted(set(conflict["codes"]) - baseline.get(key, set()))
+        if new_codes:
+            added.append({**conflict, "new_codes": new_codes})
+    return added
+
+
+def render_new_name_conflicts(conflicts):
+    if not conflicts:
+        return "No new name conflicts since baseline."
+    lines = [f"New name conflicts since baseline ({len(conflicts)}):"]
+    for item in conflicts:
+        lines.append(f"  {item['name']} -> {', '.join(item['codes'])} (new: {', '.join(item['new_codes'])})")
+        for definition in item["definitions"]:
+            lines.append(f"    {definition['code']}  [{definition['library']}]  "
+                         f"{definition['path']}:{definition['line']}")
+    return "\n".join(lines)
+
+
 def filter_definitions(definitions, *, library=None, facility=None):
     result = definitions
     if library is not None:
@@ -428,6 +472,8 @@ def main(argv=None):
     parser.add_argument("--facility", help="filter by hex facility or prefix (0x002, 0x8002), or a full hex or decimal code")
     parser.add_argument("--facilities", action="store_true", help="list all discovered error facilities")
     parser.add_argument("--conflicts", action="store_true", help="report conflicting names or same-library code aliases")
+    parser.add_argument("--baseline", type=Path,
+                        help="with --conflicts, compare name conflicts against a saved --conflicts --json report")
     parser.add_argument("--root", type=Path, default=PRX_DIR, help="PRX directory to scan (default: core/libs/prx)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     parser.add_argument("--exact-name", action="store_true", help="match name queries exactly and case-sensitively; write hex codes with 0x")
@@ -439,6 +485,13 @@ def main(argv=None):
     else:
         args.queries.extend(argv[end_of_options + 1:])
 
+    if args.facilities and args.conflicts:
+        parser.error("--facilities cannot be combined with --conflicts")
+    if args.facilities and args.queries:
+        parser.error("--facilities cannot be combined with positional queries")
+    if args.conflicts and args.queries:
+        parser.error("--conflicts cannot be combined with positional queries")
+
     facility_filter = None
     if args.facility is not None:
         try:
@@ -448,6 +501,8 @@ def main(argv=None):
 
     if not args.root.is_dir():
         parser.error(f"scan root must be an existing directory: {args.root}")
+    if args.baseline is not None and not args.conflicts:
+        parser.error("--baseline requires --conflicts")
     repo_root = ROOT if args.root.resolve() == PRX_DIR.resolve() else args.root
     definitions = filter_definitions(
         scan_definitions(args.root, repo_root),
@@ -465,6 +520,16 @@ def main(argv=None):
 
     if args.conflicts:
         report = find_conflicts(definitions)
+        if args.baseline is not None:
+            try:
+                added = new_name_conflicts(report, load_conflict_baseline(args.baseline))
+            except ValueError as error:
+                parser.error(str(error))
+            if args.json:
+                write_stdout(json.dumps({**report, "new_name_conflicts": added}, indent=2) + "\n")
+            else:
+                write_stdout(render_conflicts(report) + "\n\n" + render_new_name_conflicts(added) + "\n")
+            return 1 if added else 0
         if args.json:
             write_stdout(json.dumps(report, indent=2) + "\n")
         else:

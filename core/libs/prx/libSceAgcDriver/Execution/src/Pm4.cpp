@@ -391,8 +391,7 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
         switch ((header >> 2u) & 0x3fu) {
             case 0:
                 if ((packet[1] & 0xffff0000u) == 0x68750000u) {
-                    require(ShaderRecompiler::GcnGuestShaders(), "typed user-data and legacy flip markers are not implemented");
-                    require(packet.size() != GcnFlipReservationWords, "a GCN flip reservation in a command buffer is not implemented");
+                    require(!ShaderRecompiler::GcnGuestShaders() || packet.size() != GcnFlipReservationWords, "a GCN flip reservation in a command buffer is not implemented");
                     require(packet[1] != GcnPrepareFlipMarker && packet[1] != GcnPrepareFlipLabelMarker, "legacy flip markers are not implemented");
                 }
                 break;

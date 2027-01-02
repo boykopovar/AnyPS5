@@ -1083,6 +1083,17 @@ void CheckAmmMapperCalls() {
     param[0] = 0x38;
     Require(sceKernelMapperGetParam(param.data()) == 0 && param[5] == 0 && param[6] == 0);
 
+    void* mapped = nullptr;
+    Require(sceKernelMapFlexibleMemory(&mapped, page, 3, 0) == 0);
+    auto* const readOnly = static_cast<std::uint64_t*>(mapped);
+    readOnly[0] = 0x38;
+    readOnly[1] = 0xAAAAAAAAAAAAAAAAull;
+    Require(sceKernelMprotect(mapped, page, 1) == 0);
+    *__error_nid_postfix() = 71;
+    Require(CommandFaults("sceKernelMapperGetParam", [&] { sceKernelMapperGetParam(readOnly); }));
+    Require(Error() == 71 && readOnly[0] == 0x38 && readOnly[1] == 0xAAAAAAAAAAAAAAAAull);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), page) == 0);
+
     std::array<std::uint8_t, 64> commands{};
     std::uint64_t bytes = 0;
     const std::uint64_t first = start + 0x800000;

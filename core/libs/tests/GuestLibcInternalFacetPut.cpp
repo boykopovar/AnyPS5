@@ -857,6 +857,8 @@ void CheckCharNumPutConstructorPointers() {
         std::memset(object, 0xa5, sizeof(*object));
         entry.construct(object, &info, 5);
         Require(object->vtable == numPutVtable && object->references == 5 && object->reserved == 0, "num_put<char> _Locinfo constructor writes a mapped object");
+        RequireGuestFault([&] { entry.construct(object, nullptr, 1); }, entry.name, "num_put<char> _Locinfo constructor faults on a null _Locinfo");
+        Require(object->references == 5, "num_put<char> _Locinfo constructor leaves the object unchanged without a _Locinfo");
         std::memset(object, 0xa5, sizeof(*object));
         pages.ReadOnly();
         unsigned char before[sizeof(GuestLocale::Facet)];

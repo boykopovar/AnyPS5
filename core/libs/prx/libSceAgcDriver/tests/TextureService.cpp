@@ -1480,7 +1480,7 @@ void backingDiscardTests(const Device& device) {
     }
     Recorder::FailNextSubmitsForTest(0u);
     Require(failed, "the injected submit failure did not discard the batch that retired the owner");
-    Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == published + TextureService::PageBytes, "discarding the retiring batch dropped the backing charge while the batch in flight still holds the backing");
+    Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == published + retiring + TextureService::PageBytes, "discarding the retiring batch dropped or repeated the backing charge while the batch in flight still holds the backing");
     Require(!owner.expired() && !backing.expired(), "the batch in flight did not keep the retired owner and its backing");
     recorder.Sync();
     recorder.FlushDeferredReleases();

@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -405,6 +405,22 @@ class SceErrorScanAndCliTests(unittest.TestCase):
         self.assertEqual(rows[0]["libraries"], ["libSceAlpha"])
         self.assertEqual(rows[0]["unique_codes"], 3)
 
+    def test_cli_rejects_conflicting_inventory_modes_and_queries(self):
+        for options, message in ((["--facilities", "--conflicts"], "cannot be combined"),
+                                 (["--facilities", "0x80020016"], "positional queries"),
+                                 (["--conflicts", "0x80020016"], "positional queries")):
+            with self.subTest(options=options):
+                errors = io.StringIO()
+                output = io.StringIO()
+                with redirect_stderr(errors), redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+                    sce_error.main(["--root", str(self.root), *options])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertEqual(output.getvalue(), "")
+                self.assertIn(message, errors.getvalue())
+        report = self.run_cli("--conflicts", "--library", "Alpha")
+        self.assertIn("Same-library code aliases", report)
+        self.assertNotIn("libSceBeta", report)
+
     def test_cli_conflicts_detects_name_and_same_library_code_conflicts(self):
         report = json.loads(self.run_cli("--conflicts", "--json"))
         self.assertEqual(len(report["name_conflicts"]), 1)
@@ -413,6 +429,44 @@ class SceErrorScanAndCliTests(unittest.TestCase):
         self.assertEqual(len(report["code_conflicts"]), 1)
         self.assertEqual(report["code_conflicts"][0]["code"], "0x80AA0002")
         self.assertEqual(report["code_conflicts"][0]["names"], ["SCE_ALPHA_ERROR_BUSY", "kErrorDuplicate"])
+
+    def test_conflict_baseline_ignores_line_moves_and_removed_conflicts(self):
+        baseline_path = self.root / "conflicts.json"
+        baseline_path.write_text(json.dumps(sce_error.find_conflicts(sce_error.scan_definitions(self.root))),
+                                 encoding="utf-8")
+        beta = self.root / "libSceBeta" / "Errors.hpp"
+        beta.write_text("enum BetaErrors {\n    SCE_BETA_ERROR_NOT_READY = 0x80BB0010,\n\n\n"
+                        "    SCE_SHARED_ERROR_MISMATCH = 0x80BB0099,\n};\n", encoding="utf-8")
+        moved = json.loads(self.run_cli("--conflicts", "--baseline", str(baseline_path), "--json"))
+        self.assertEqual(moved["new_name_conflicts"], [])
+
+        beta.write_text("enum BetaErrors {\n    SCE_BETA_ERROR_NOT_READY = 0x80BB0010,\n};\n", encoding="utf-8")
+        removed = json.loads(self.run_cli("--conflicts", "--baseline", str(baseline_path), "--json"))
+        self.assertEqual(removed["new_name_conflicts"], [])
+
+    def test_conflict_baseline_fails_and_reports_all_definitions_for_new_conflicts(self):
+        baseline_path = self.root / "conflicts.json"
+        baseline = sce_error.find_conflicts(sce_error.scan_definitions(self.root))
+        baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
+        extra = self.root / "libSceAlpha" / "NewError.hpp"
+        extra.write_text("#define SCE_SHARED_ERROR_MISMATCH 0x80AA000A\n", encoding="utf-8")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = sce_error.main(["--root", str(self.root), "--conflicts", "--baseline", str(baseline_path), "--json"])
+        self.assertEqual(code, 1)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["new_name_conflicts"][0]["new_codes"], ["0x80AA000A"])
+        definitions = result["new_name_conflicts"][0]["definitions"]
+        self.assertTrue(any(item["path"].endswith("libSceBeta/Errors.hpp") for item in definitions))
+        self.assertTrue(any(item["path"].endswith("libSceAlpha/NewError.hpp") for item in definitions))
+
+    def test_conflict_baseline_keeps_same_code_aliases_informational(self):
+        definitions = [sce_error.ErrorDefinition(0x80AA0001, "SCE_ALPHA_ERROR_A", "libSceAlpha", "a.hpp", 1),
+                       sce_error.ErrorDefinition(0x80AA0001, "SCE_ALPHA_ERROR_B", "libSceAlpha", "b.hpp", 2)]
+        report = sce_error.find_conflicts(definitions)
+        self.assertEqual(report["name_conflicts"], [])
+        self.assertEqual(len(report["code_conflicts"]), 1)
+        self.assertEqual(sce_error.new_name_conflicts(report, {}), [])
 
 
 if __name__ == "__main__":

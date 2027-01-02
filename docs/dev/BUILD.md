@@ -63,6 +63,18 @@ of regular files. Subdirectories and symbolic links are rejected.
 git submodule update --init --recursive
 ```
 
+### The linux job in a container
+
+`python3 tools/linux-job/run.py <commit>` builds and tests a commit of the local repository in the setup of the `linux` job: Ubuntu 24.04 with GCC 13, the same CMake options, lavapipe, no display, the same test settings and [`tools/check_skips.py`](../../tools/check_skips.py). The commit does not have to be on GitHub or checked out. Run the script from a checkout of `main`, not from the tested changes, because it runs on the host; `--repo` names the repository that has the commit. It needs Docker or Podman (`--engine podman`) on x86-64 Linux, about 30 GB of free disk space and `/dev/udmabuf`, which the dma-buf tests open (`sudo modprobe udmabuf` if it is missing; with rootless Podman your user needs access to it, usually through the `kvm` group).
+
+It exits 0 when the commit passes, 1 when it fails and 2 when it could not be tested, for example because a download failed. Logs, the test reports and `summary.json` go to `linux-job-<commit>`.
+
+- A test that times out runs once more alone. If it then passes, the commit passes and the summary names the test. A test that fails is not run again.
+- `--save-cache` keeps the compiler cache for later runs. Use it only for commits that are already on `main`: every other run reads the cache and cannot change it.
+- The container has no credentials, no extra privileges and a read-only copy of the commit without the local Git configuration, but it has network access and uses the host's kernel. It is not a sandbox for hostile code.
+- The checks the script calls come from the tested commit.
+- The runner has the same GCC but newer versions of other tools than Ubuntu 24.04, among them Python (3.14) and CTest (4.2), so the two can still disagree about a commit that depends on those.
+
 ### Self-hosted Linux checkout recovery
 
 The self-hosted Linux `Build` job in [`.github/workflows/build.yml`](../../.github/workflows/build.yml) is designed to recover from an interrupted recursive checkout. Before checkout it removes stale Git lock files. If `actions/checkout` fails, it removes only submodules that have a worktree but no valid `HEAD` (and their matching `.git/modules` directories), then retries the recursive checkout. If no specific broken submodule can be identified safely, it empties the workspace and retries instead.
