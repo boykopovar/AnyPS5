@@ -1143,7 +1143,6 @@ constexpr int FileAccessInformationClass = 8;
 constexpr int FilePipeLocalInformationClass = 24;
 constexpr ULONG PipeClosingState = 4;
 constexpr ULONG PipeAtomicBytes = 512;
-constexpr int PipeQueryAttempts = 8;
 bool QueryPipeHandle(HANDLE handle, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
     static const auto query = reinterpret_cast<QueryInformationFile>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
@@ -1152,14 +1151,35 @@ bool QueryPipeHandle(HANDLE handle, const char* function, ACCESS_MASK& access, P
     return query(handle, &status, &access, sizeof(access), FileAccessInformationClass) >= 0 &&
         query(handle, &status, &pipe, sizeof(pipe), FilePipeLocalInformationClass) >= 0;
 }
+struct HandleCloser {
+    void operator()(void* handle) const { CloseHandle(handle); }
+};
+using HeldHandle = std::unique_ptr<void, HandleCloser>;
+bool DescriptorNamesObject(int descriptor, HANDLE object, const char* function) {
+    static const auto compare = reinterpret_cast<BOOL(WINAPI*)(HANDLE, HANDLE)>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"KernelBase.dll"), "CompareObjectHandles")));
+    if (!compare) throw std::runtime_error(std::string(function) + ": CompareObjectHandles is unavailable");
+    return compare(object, WindowsDescriptorHandle_nid_no_patch(descriptor)) != FALSE;
+}
+HeldHandle HoldObject(HANDLE handle, int descriptor, const char* function) {
+    HANDLE held = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &held, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        const DWORD error = GetLastError();
+        const bool closing = error == ERROR_INVALID_HANDLE || error == ERROR_GEN_FAILURE;
+        if (!closing) throw std::runtime_error(std::string(function) + ": holding pipe descriptor " + std::to_string(descriptor) + " failed, error " + std::to_string(error));
+    }
+    return HeldHandle(held);
+}
 bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
-    for (int attempt = 0; attempt < PipeQueryAttempts; ++attempt) {
+    for (;;) {
         const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
         if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
         if (QueryPipeHandle(handle, function, access, pipe)) return true;
-        if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+        const auto held = HoldObject(handle, descriptor, function);
+        if (!held || !DescriptorNamesObject(descriptor, held.get(), function)) continue;
+        if (QueryPipeHandle(held.get(), function, access, pipe)) return true;
+        throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
     }
-    throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
 }
 bool PipeReadiness(int descriptor, short events, short& revents) {
     ACCESS_MASK access = 0;

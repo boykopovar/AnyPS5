@@ -5,8 +5,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <io.h>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
+#include <windows.h>
 #include "prx/libSceNet/include/Net.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/libkernel.hpp"
@@ -76,9 +81,34 @@ static void Reuse(int (*open)(), void (*watch)(int)) {
     Require(close_nid_postfix(current.load()) == 0, "last close");
 }
 
+static void PollDisconnectedPipe() {
+    const std::string name = "\\\\.\\pipe\\anyps5-descriptor-reuse-" + std::to_string(GetCurrentProcessId());
+    const HANDLE server = CreateNamedPipeA(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+    Require(server != INVALID_HANDLE_VALUE, "named pipe");
+    const HANDLE client = CreateFileA(name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    Require(client != INVALID_HANDLE_VALUE, "named pipe client");
+    const int descriptor = _open_osfhandle(reinterpret_cast<std::intptr_t>(client), _O_BINARY);
+    Require(descriptor > 2, "descriptor of the client");
+    Poll(descriptor);
+    Require(DisconnectNamedPipe(server) != 0, "disconnect");
+    bool refused = false;
+    try {
+        Poll(descriptor);
+    } catch (const std::runtime_error& error) {
+        refused = std::strstr(error.what(), "querying pipe descriptor") != nullptr;
+    }
+    Require(refused, "poll on a pipe that its server disconnected");
+    Require(close_nid_postfix(descriptor) == 0, "close of the client");
+    CloseHandle(server);
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2, "a descriptor kind");
     const char* const kind = argv[1];
+    if (std::strcmp(kind, "disconnected") == 0) {
+        PollDisconnectedPipe();
+        std::_Exit(0);
+    }
     int (*const open)() = std::strcmp(kind, "socket") == 0 ? OpenSocket : std::strcmp(kind, "net") == 0 ? OpenNetSocket
         : std::strcmp(kind, "pipe") == 0 ? OpenPipe : OpenKqueue;
     Reuse(open, Select);
