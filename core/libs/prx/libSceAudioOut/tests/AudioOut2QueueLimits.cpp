@@ -2,6 +2,7 @@
 #include "SDL.h"
 #include "prx/libSceAudioOut/include/AudioOutSdl.hpp"
 #include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -54,6 +55,44 @@ void CheckNonBlockingPushWithoutARenderedGrain() {
     }
     Require(sceAudioOut2ContextPush(context, 0) == SCE_AUDIO_OUT2_ERROR_QUEUE_FULL, "a non-blocking push without a rendered grain on a full queue was accepted");
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context for pushes without a grain was not destroyed");
+}
+
+void CheckSharedBufferAcrossContexts() {
+    constexpr std::uint32_t frames = 256;
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0, "the context parameters were not reset");
+    params.num_grains = frames;
+    params.queue_depth = 2;
+    AudioOut2PortParam stereo{};
+    stereo.data_format = 2u << 8;
+    stereo.sampling_freq = 48000;
+    AudioOut2ContextHandle contexts[2]{};
+    outputPresent = false;
+    std::array<float, frames * 2> samples{};
+    const void* data = samples.data();
+    const AudioOut2Attribute attribute{0, 0, &data, sizeof(data)};
+    for (unsigned i = 0; i < 2; ++i) {
+        Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &contexts[i]) == 0, "could not create a playback context");
+        AudioOut2PortHandle port = 0;
+        Require(sceAudioOut2PortCreate(contexts[i], &stereo, &port) == 0, "could not create a stereo port");
+        samples.fill(i == 0 ? 0.25f : -0.5f);
+        Require(sceAudioOut2PortSetAttributes(port, &attribute, 1) == 0, "could not queue the shared buffer");
+    }
+    const auto push = [](AudioOut2ContextHandle context, float expected) {
+        Require(sceAudioOut2ContextPush(context, 0) == 0, "could not push the shared buffer");
+        constexpr float masterGain = 0.5f;
+        auto& state = *reinterpret_cast<AudioOut2Context*>(context);
+        std::lock_guard lock(state.lock);
+        Require(state.mix.size() == frames * 2, "the context did not mix one stereo grain");
+        for (float sample : state.mix) Require(sample == expected * masterGain, "a context played the wrong samples from a shared buffer");
+    };
+    push(contexts[0], 0.25f);
+    samples.fill(0.75f);
+    push(contexts[1], -0.5f);
+    push(contexts[0], 0.25f);
+    push(contexts[1], 0.75f);
+    for (auto context : contexts) Require(sceAudioOut2ContextDestroy(context) == 0, "could not destroy a playback context");
+    outputPresent = true;
 }
 
 void CheckPadQueueLimitOfAnExtremeDepth() {
@@ -114,6 +153,7 @@ int main() {
         Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
         CheckNonBlockingPushWithoutARenderedGrain();
         CheckPadQueueLimitOfAnExtremeDepth();
+        CheckSharedBufferAcrossContexts();
         std::puts("AudioOut2 queue limit tests passed");
         return 0;
     } catch (const std::exception& error) {
