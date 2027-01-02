@@ -1976,10 +1976,51 @@ def saved_smoke_title(title):
             "groups": {cache: saved_smoke_group(runs) for cache, runs in groups.items() if runs}}
 
 
-def render_saved_smoke_comparison(titles):
-    lines = ["FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
+def mixed_smoke_outcomes(titles):
+    mixed = []
+    for title_id, title in titles.items():
+        for side in ("baseline", "candidate"):
+            entry = title[side]
+            if entry is None:
+                continue
+            for cache, group in entry["groups"].items():
+                counts = dict(sorted(Counter(group["outcomes"]).items()))
+                if len(counts) > 1:
+                    mixed.append({"title": title["name"], "id": title_id, "side": side,
+                                  "cache": cache, "outcomes": counts})
+    return mixed
+
+
+def saved_smoke_provenance(document):
+    build = document.get("build")
+    if not isinstance(build, dict):
+        build = {}
+    commit = build.get("commit")
+    dirty = build.get("dirty")
+    driver_cache = document.get("driver_cache")
+    return {"commit": commit if isinstance(commit, str) and commit else None,
+            "dirty": dirty if type(dirty) is bool else None,
+            "driver_cache": driver_cache if isinstance(driver_cache, str) and driver_cache else None}
+
+
+def render_saved_smoke_comparison(titles, provenance):
+    baseline, candidate = provenance["baseline"], provenance["candidate"]
+    display_value = lambda value: "unknown" if value is None else str(value)
+    lines = ["Build and cache provenance:", "",
+             "| Side | Commit | Dirty | Driver cache |",
+             "| --- | --- | --- | --- |"]
+    for side, details in (("baseline", baseline), ("candidate", candidate)):
+        dirty = "unknown" if details["dirty"] is None else "yes" if details["dirty"] else "no"
+        row = [side.capitalize(), display_value(details["commit"]), dirty,
+               display_value(details["driver_cache"])]
+        lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+    if baseline["driver_cache"] != candidate["driver_cache"]:
+        lines.extend(["", "Warning: driver-cache isolation differs between baseline "
+                      f"({display_value(baseline['driver_cache'])}) and candidate "
+                      f"({display_value(candidate['driver_cache'])})."])
+    lines.extend(["", "FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
              "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range |",
-             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |"]
+             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |"])
     for title_id, title in titles.items():
         for side in ("baseline", "candidate"):
             heading = [title["name"], title_id, side.capitalize()]
@@ -1995,6 +2036,15 @@ def render_saved_smoke_comparison(titles):
                 row = heading + [entry["version"] or "-", cache, outcomes,
                                  f"{fps['count']}/{len(group['outcomes'])}", display(fps["median"]), bounds]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+    mixed = mixed_smoke_outcomes(titles)
+    if mixed:
+        lines.extend(["", "Mixed outcomes within cache groups:", "",
+                      "| Title | ID | Side | Cache | Outcomes |",
+                      "| --- | --- | --- | --- | --- |"])
+        for entry in mixed:
+            outcomes = ", ".join(f"{name} {count}" for name, count in entry["outcomes"].items())
+            row = [entry["title"], entry["id"], entry["side"].capitalize(), entry["cache"], outcomes]
+            lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
     return "\n".join(lines)
 
 
@@ -2004,7 +2054,7 @@ def compare_saved_smoke_runs(argv):
     parser.add_argument("candidate", type=Path, help="candidate summary.json")
     parser.add_argument("--json", action="store_true", help="print the comparison as JSON")
     args = parser.parse_args(argv)
-    summaries = []
+    documents = []
     for path in (args.baseline, args.candidate):
         try:
             document = load_json(path.read_text(encoding="utf-8-sig"), path)
@@ -2013,17 +2063,28 @@ def compare_saved_smoke_runs(argv):
             validate_comparison(document)
         except (OSError, ValueError) as error:
             parser.error(f"{path}: {error}")
-        summaries.append(document["titles"])
-    baseline, candidate = summaries
+        documents.append(document)
+    baseline, candidate = (document["titles"] for document in documents)
+    provenance = {"baseline": saved_smoke_provenance(documents[0]),
+                  "candidate": saved_smoke_provenance(documents[1])}
+    warnings = []
+    if provenance["baseline"]["driver_cache"] != provenance["candidate"]["driver_cache"]:
+        baseline_cache = provenance["baseline"]["driver_cache"] or "unknown"
+        candidate_cache = provenance["candidate"]["driver_cache"] or "unknown"
+        warnings.append(f"Driver-cache isolation differs: baseline {baseline_cache}, "
+                        f"candidate {candidate_cache}.")
     titles = {}
     for title_id in sorted(baseline.keys() | candidate.keys()):
         before, after = baseline.get(title_id), candidate.get(title_id)
         titles[title_id] = {"name": (after or before)["name"], "baseline": saved_smoke_title(before),
                             "candidate": saved_smoke_title(after)}
     if args.json:
-        print(json.dumps({"format": "title-run-repeatability", "version": 1, "titles": titles}, indent=2, allow_nan=False))
+        result = {"format": "title-run-repeatability", "version": 1, "provenance": provenance,
+                  "warnings": warnings, "titles": titles,
+                  "mixed_outcomes": mixed_smoke_outcomes(titles)}
+        print(json.dumps(result, indent=2, allow_nan=False))
     else:
-        print(render_saved_smoke_comparison(titles))
+        print(render_saved_smoke_comparison(titles, provenance))
     return 0
 
 
