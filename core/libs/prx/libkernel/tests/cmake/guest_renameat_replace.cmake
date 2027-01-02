@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_renameat_replace_tests ${LIBS_INCLUDE_DIR}/tests/GuestRenameatReplace.cpp)
+    target_include_directories(guest_renameat_replace_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_renameat_replace_tests PRIVATE libkernel_sys libkernel libc)
+    configure_windows_unwind(guest_renameat_replace_tests)
+    add_test(NAME guest_renameat_replace COMMAND guest_renameat_replace_tests)
+    set_tests_properties(guest_renameat_replace PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_renameat_replace PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
+    endif()
+endif()

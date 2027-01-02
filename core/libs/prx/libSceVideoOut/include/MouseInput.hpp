@@ -6,6 +6,7 @@
 
 class MouseInput {
 public:
+    void UpdateDialogCapture();
     void HandleEvent(const SDL_Event& event, unsigned windowId);
     void SetPresentation(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t presentedWidth, std::uint32_t presentedHeight);
     bool CaptureWanted(bool allowed, bool windowFocused) const;
@@ -13,16 +14,21 @@ public:
     void SetPadOwnsMouse(bool owns);
 
 private:
-    std::int32_t scaled(std::int32_t delta, double scale, double& remainder);
+    struct Axis {
+        std::uint32_t source = 1;
+        std::uint32_t presented = 1;
+        std::int64_t remainder = 0;
+
+        bool Matches(std::uint32_t src, std::uint32_t dst) const;
+        std::int32_t Scale(std::int32_t delta);
+    };
 
     bool focused = true;
     bool captured = false;
     bool suspended = false;
     bool padOwnsMouse = false;
-    double scaleX = 1.0;
-    double scaleY = 1.0;
-    double remainderX = 0.0;
-    double remainderY = 0.0;
+    Axis xAxis;
+    Axis yAxis;
 };
 
 #endif

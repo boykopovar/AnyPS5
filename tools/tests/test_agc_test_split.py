@@ -184,6 +184,16 @@ class SplitTextTests(unittest.TestCase):
 
 
 class ArgumentTests(unittest.TestCase):
+    def test_split_preserves_blank_lines_inside_a_retained_multiline_literal(self):
+        text = ("add_test_executable(agc_alpha_tests tests/Alpha.cpp)\n"
+                "set(NOTE [=[first\n\n\nlast]=])\n"
+                "\n\n"
+                "add_test(NAME agc_alpha COMMAND agc_alpha_tests)\n")
+        residual, _fragments = agc_test_split.split_text(text)
+        self.assertIn("set(NOTE [=[first\n\n\nlast]=])", residual)
+        self.assertNotIn("\n\n\n\n", residual)
+        self.assertTrue(residual.endswith("\n"))
+
     def test_long_bracket_delimiters(self):
         equals = "=" * 40
         for prefix, expected in (("", ["A", "x y", "tail"]), ("#", ["A", "tail"])):
@@ -314,6 +324,16 @@ class ResolveTests(unittest.TestCase):
         if before_resolve:
             before_resolve()
         return self.tool("resolve")
+
+    def test_non_utf8_registration_file_is_reported_without_traceback(self):
+        (self.root / LISTS).write_bytes(b"\xff\xfe")
+        for command in ("split", "refactor"):
+            with self.subTest(command=command):
+                result = self.tool(command)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(LISTS, result.stderr)
+                self.assertIn("utf-8", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
     @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
     def test_split_runs_in_a_checkout_whose_path_ends_in_a_space(self):

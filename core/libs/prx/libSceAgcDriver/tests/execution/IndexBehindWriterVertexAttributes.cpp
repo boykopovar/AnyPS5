@@ -58,7 +58,7 @@ constexpr std::uint32_t Height = 32;
 constexpr std::uint32_t Records = 16;
 constexpr std::uint32_t Stride = 32;
 constexpr std::uint32_t Format = 77;
-constexpr std::uint32_t OutOfBoundsSelect = 2;
+constexpr auto FormatBytes = static_cast<std::uint32_t>(4u * sizeof(float));
 constexpr std::uint32_t Unwritten = 0xdeadbeefu;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::size_t IndexOffset = 4096;
@@ -85,9 +85,9 @@ std::array<std::uint32_t, 4> Pattern(const std::array<std::uint16_t, 8>& indices
     return pattern;
 }
 
-std::array<std::uint32_t, 4> VertexBufferDescriptor() {
+std::array<std::uint32_t, 4> VertexBufferDescriptor(std::uint32_t select, std::uint32_t records) {
     const auto address = reinterpret_cast<std::uintptr_t>(Elements.front().data());
-    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (Stride << 16u), Records, (0x0104dfacu & ~0x7ffffu) | (Format << 12u) | 0xfacu | (OutOfBoundsSelect << 28u)};
+    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (Stride << 16u), records, (0x0104dfacu & ~0x7ffffu) | (Format << 12u) | 0xfacu | (select << 28u)};
 }
 
 std::array<std::uint32_t, 4> OutputDescriptor() {
@@ -101,7 +101,7 @@ struct Program {
     std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{};
 };
 
-std::unique_ptr<Program> Compile(AgcDriver::VulkanDevice& device) {
+std::unique_ptr<Program> Compile(AgcDriver::VulkanDevice& device, std::uint32_t select, std::uint32_t records) {
     std::vector<std::uint32_t> userData(12, 0u);
     userData[0] = 0x10000000u;
     userData[1] = 0x00000001u;
@@ -109,7 +109,7 @@ std::unique_ptr<Program> Compile(AgcDriver::VulkanDevice& device) {
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     ShaderRecompiler::ShaderVertexStageInfo info{};
     info.resourcesNum = 1;
-    info.resources[0].fields = VertexBufferDescriptor();
+    info.resources[0].fields = VertexBufferDescriptor(select, records);
     info.resourcesDst[0] = {8, 4, 0, 0};
     info.fetchAttribReg = 8;
     info.fetchBufferReg = 10;
@@ -216,8 +216,8 @@ void CommitBehindHeldIndexWriter(const std::shared_ptr<AgcDriver::VulkanDevice>&
     Require(AgcDriver::Graphics::Recorder::Active() == &recorder, "the indexed draw did not retain its recorder");
 }
 
-std::array<std::uint32_t, Records * 4u> Run(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Program& program, std::uint64_t indices, bool behindWriter, const std::string& what, bool resume = false) {
-    RuntimeSwitches::Assign(RuntimeSwitch::IndexInPlaceBehindWriter, behindWriter);
+std::array<std::uint32_t, Records * 4u> Run(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Program& program, std::uint64_t indices, bool requestInPlace, bool expectInPlace, const std::string& what, bool resume = false) {
+    RuntimeSwitches::Assign(RuntimeSwitch::IndexInPlaceBehindWriter, requestInPlace);
     std::memcpy(reinterpret_cast<void*>(indices), StaleIndices.data(), sizeof(StaleIndices));
     Pixels.fill(std::byte{0x40});
     Output.fill(Unwritten);
@@ -236,7 +236,7 @@ std::array<std::uint32_t, Records * 4u> Run(const std::shared_ptr<AgcDriver::Vul
     const auto after = AgcDriver::Graphics::IndexBehindWriterCounts();
     device->WaitIdle();
     for (std::size_t outcome = 0; outcome < after.size(); ++outcome) {
-        const auto expected = behindWriter && outcome == static_cast<std::size_t>(IndexBehindWriter::Taken) ? 1u : 0u;
+        const auto expected = expectInPlace && outcome == static_cast<std::size_t>(IndexBehindWriter::Taken) ? 1u : 0u;
         Require(after[outcome] - before[outcome] == expected, what + ": index behind writer outcome " + std::to_string(outcome) + " counted " + std::to_string(after[outcome] - before[outcome]) + ", expected " + std::to_string(expected));
     }
     Require(std::memcmp(reinterpret_cast<const void*>(indices), GpuIndices.data(), sizeof(GpuIndices)) == 0, what + ": guest memory does not hold the indices the GPU wrote");
@@ -298,15 +298,24 @@ int Test(const std::shared_ptr<AgcDriver::VulkanDevice>& device, bool resume) {
         const auto value = static_cast<float>(record);
         Elements[record] = {value * 0.125f - 1.0f, 0.75f - value * 0.0625f, 0.5f, 1.0f + value, 0.0f, 0.0f, 0.0f, 0.0f};
     }
-    const auto program = Compile(*device);
     const auto indices = reinterpret_cast<std::uint64_t>(block) + IndexOffset;
     if (resume) {
-        Run(device, *program, indices, false, "indexed draw resumed after the unlocked wait", true);
+        const auto program = Compile(*device, 0, Records);
+        Run(device, *program, indices, false, false, "indexed draw resumed after the unlocked wait", true);
         return 0;
     }
-    const auto behind = Run(device, *program, indices, true, "indices bound behind their GPU writer");
-    const auto copied = Run(device, *program, indices, false, "indices read after their GPU writer");
-    Require(behind == copied, "the draw behind the GPU writer of its indices fetched other vertex attributes than the draw after it");
+    struct Case {
+        std::uint32_t select;
+        std::uint32_t records;
+        bool expectInPlace;
+    };
+    for (const auto& test : {Case{0, Records, true}, Case{2, 1, false}, Case{3, FormatBytes, false}}) {
+        const auto program = Compile(*device, test.select, test.records);
+        const auto name = "OOB_SELECT " + std::to_string(test.select);
+        const auto behind = Run(device, *program, indices, true, test.expectInPlace, name + ", index in-place enabled");
+        const auto copied = Run(device, *program, indices, false, false, name + ", index in-place disabled");
+        Require(behind == copied, name + ": the in-place switch changed fetched vertex attributes");
+    }
     return 0;
 }
 

@@ -9,7 +9,7 @@ if(BUILD_TESTING)
         ${CMAKE_SOURCE_DIR}/core/shader/recompiler/RdnaDecoder/include
         ${CMAKE_SOURCE_DIR}/core/shader/recompiler/IntermediateRepresentation/include
         ${CMAKE_SOURCE_DIR}/core/shader/recompiler/ControlFlow/include)
-    target_link_libraries(sampler_parameter_bounds_tests PRIVATE libc)
+    target_link_libraries(sampler_parameter_bounds_tests PRIVATE shader_recompiler_agc_driver libc)
     configure_windows_unwind(sampler_parameter_bounds_tests)
     add_test(NAME sampler_parameter_bounds COMMAND sampler_parameter_bounds_tests)
     set_tests_properties(sampler_parameter_bounds PROPERTIES TIMEOUT 20)

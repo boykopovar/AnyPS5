@@ -1,10 +1,13 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libpng16/libpng16.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #ifndef PNGCBAPI
 #define PNGCBAPI APS5_VABI
 #endif
@@ -12,8 +15,18 @@
 #define PNGCBAPI APS5_VABI
 #endif
 #include <png.h>
+#include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -55,6 +68,19 @@ void Require(bool condition, const char* what) {
         std::fprintf(stderr, "failed: %s\n", what);
         std::exit(1);
     }
+}
+
+template<typename TCall>
+void RequireGuestFault(TCall call, const char* name, const char* message) {
+    *__error_nid_postfix() = 71;
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        const std::string text = error.what();
+        Require(text.starts_with(name) && text.find("faults on") != std::string::npos && *__error_nid_postfix() == 71, message);
+        return;
+    }
+    Require(false, message);
 }
 
 void APS5_VABI RecordWarning(png_structp png, png_const_charp message) {
@@ -590,6 +616,158 @@ void BuildGrayscalePalette() {
     png_build_grayscale_palette_nid_postfix(8, nullptr);
 }
 
+void ConvertFromTimes() {
+    std::tm civil{};
+    civil.tm_year = 124;
+    civil.tm_mon = 1;
+    civil.tm_mday = 29;
+    civil.tm_hour = 12;
+    civil.tm_min = 34;
+    civil.tm_sec = 56;
+    png_time converted{};
+    png_convert_from_struct_tm_nid_postfix(&converted, &civil);
+    Require(converted.year == 2024 && converted.month == 2 && converted.day == 29 && converted.hour == 12 && converted.minute == 34 && converted.second == 56, "convert from struct tm");
+
+    png_time epoch{};
+    png_convert_from_time_t_nid_postfix(&epoch, 0);
+    Require(epoch.year == 1970 && epoch.month == 1 && epoch.day == 1 && epoch.hour == 0 && epoch.minute == 0 && epoch.second == 0, "convert from time_t");
+
+    auto* unmappedTime = reinterpret_cast<png_timep>(std::uintptr_t{0x10});
+    const auto* unmappedTm = reinterpret_cast<const std::tm*>(std::uintptr_t{0x10});
+    RequireGuestFault([&] { png_convert_from_struct_tm_nid_postfix(nullptr, &civil); }, "png_convert_from_struct_tm_nid_postfix", "png_convert_from_struct_tm did not fault on a null output");
+    RequireGuestFault([&] { png_convert_from_struct_tm_nid_postfix(&converted, nullptr); }, "png_convert_from_struct_tm_nid_postfix", "png_convert_from_struct_tm did not fault on a null input");
+    RequireGuestFault([&] { png_convert_from_struct_tm_nid_postfix(unmappedTime, &civil); }, "png_convert_from_struct_tm_nid_postfix", "png_convert_from_struct_tm did not fault on an unmapped output");
+    RequireGuestFault([&] { png_convert_from_struct_tm_nid_postfix(&converted, unmappedTm); }, "png_convert_from_struct_tm_nid_postfix", "png_convert_from_struct_tm did not fault on an unmapped input");
+    RequireGuestFault([&] { png_convert_from_time_t_nid_postfix(nullptr, 0); }, "png_convert_from_time_t_nid_postfix", "png_convert_from_time_t did not fault on a null output");
+    RequireGuestFault([&] { png_convert_from_time_t_nid_postfix(unmappedTime, 0); }, "png_convert_from_time_t_nid_postfix", "png_convert_from_time_t did not fault on an unmapped output");
+
+    struct ConvertCase {
+        const char* exportName;
+        bool fromStructTm;
+        const char* readOnlyMessage;
+        const char* straddlingMessage;
+        const char* intactMessage;
+    };
+    const std::array<ConvertCase, 2> convertCases{{
+        {"png_convert_from_struct_tm_nid_postfix", true,
+            "png_convert_from_struct_tm did not fault on a read-only output",
+            "png_convert_from_struct_tm did not fault on a straddling output",
+            "png_convert_from_struct_tm wrote a rejected output"},
+        {"png_convert_from_time_t_nid_postfix", false,
+            "png_convert_from_time_t did not fault on a read-only output",
+            "png_convert_from_time_t did not fault on a straddling output",
+            "png_convert_from_time_t wrote a rejected output"},
+    }};
+    for (const ConvertCase& item : convertCases) {
+        const auto convert = [&](png_timep out) {
+            if (item.fromStructTm) png_convert_from_struct_tm_nid_postfix(out, &civil);
+            else png_convert_from_time_t_nid_postfix(out, 0);
+        };
+        GuardedBuffer readOnly;
+        std::memset(readOnly.Front(), 0xa5, sizeof(png_time));
+        readOnly.ReadOnly();
+        RequireGuestFault([&] { convert(reinterpret_cast<png_timep>(readOnly.Front())); }, item.exportName, item.readOnlyMessage);
+        bool intact = true;
+        for (std::size_t i = 0; i < sizeof(png_time); ++i) intact = intact && readOnly.Front()[i] == 0xa5;
+        Require(intact, item.intactMessage);
+
+        GuardedBuffer straddling;
+        auto* straddlingOut = reinterpret_cast<png_timep>(straddling.At(sizeof(png_time)) + 1);
+        std::memset(straddlingOut, 0xa5, sizeof(png_time) - 1);
+        RequireGuestFault([&] { convert(straddlingOut); }, item.exportName, item.straddlingMessage);
+        intact = true;
+        const auto* straddlingBytes = reinterpret_cast<const unsigned char*>(straddlingOut);
+        for (std::size_t i = 0; i < sizeof(png_time) - 1; ++i) intact = intact && straddlingBytes[i] == 0xa5;
+        Require(intact, item.intactMessage);
+    }
+
+    GuardedBuffer straddlingTm;
+    auto* straddlingCivil = reinterpret_cast<std::tm*>(straddlingTm.At(sizeof(std::tm)) + 1);
+    std::memset(straddlingCivil, 0, sizeof(std::tm) - 1);
+    RequireGuestFault([&] { png_convert_from_struct_tm_nid_postfix(&converted, straddlingCivil); }, "png_convert_from_struct_tm_nid_postfix", "png_convert_from_struct_tm did not fault on a straddling input");
+}
+
+void SignatureCompare() {
+    const std::array<png_byte, 8> signature{137, 80, 78, 71, 13, 10, 26, 10};
+    Require(png_sig_cmp_nid_postfix(signature.data(), 0, 8) == 0, "matching signature");
+    Require(png_sig_cmp_nid_postfix(signature.data(), 4, 4) == 0, "matching signature tail");
+    Require(png_sig_cmp_nid_postfix(signature.data(), 8, 1) == -1, "signature start past the end");
+    Require(png_sig_cmp_nid_postfix(signature.data(), 0, 0) == -1, "empty signature check");
+
+    const auto* unmapped = reinterpret_cast<png_const_bytep>(std::uintptr_t{0x10});
+    RequireGuestFault([&] { png_sig_cmp_nid_postfix(nullptr, 0, 8); }, "png_sig_cmp_nid_postfix", "png_sig_cmp did not fault on a null buffer");
+    RequireGuestFault([&] { png_sig_cmp_nid_postfix(unmapped, 0, 8); }, "png_sig_cmp_nid_postfix", "png_sig_cmp did not fault on an unmapped buffer");
+
+    GuardedBuffer straddling;
+    auto* straddlingSig = straddling.At(8) + 1;
+    std::memcpy(straddlingSig, signature.data(), 7);
+    RequireGuestFault([&] { png_sig_cmp_nid_postfix(straddlingSig, 0, 8); }, "png_sig_cmp_nid_postfix", "png_sig_cmp did not fault on a straddling buffer");
+
+    GuardedBuffer crossing;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    DWORD previous = 0;
+    Require(VirtualProtect(crossing.Front() + info.dwPageSize, info.dwPageSize, PAGE_READWRITE, &previous) != 0, "png_sig_cmp crossing page");
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0 && mprotect(crossing.Front() + pageSize, static_cast<std::size_t>(pageSize), PROT_READ | PROT_WRITE) == 0, "png_sig_cmp crossing page");
+#endif
+    auto* crossingSig = crossing.At(8) + 1;
+    std::memcpy(crossingSig, signature.data(), signature.size());
+    Require(png_sig_cmp_nid_postfix(crossingSig, 0, 8) == 0, "png_sig_cmp failed on a mapped page boundary");
+}
+
+void DestroyGuestPointers() {
+    png_destroy_read_struct_nid_postfix(nullptr, nullptr, nullptr);
+    png_destroy_write_struct_nid_postfix(nullptr, nullptr);
+
+    png_structp liveRead = png_create_read_struct_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning);
+    png_infop liveInfo = png_create_info_struct_nid_postfix(liveRead);
+    Require(liveRead != nullptr && liveInfo != nullptr, "destroy pointer fixtures");
+
+    const auto* unmappedPng = reinterpret_cast<png_structpp>(std::uintptr_t{0x10});
+    const auto* unmappedInfo = reinterpret_cast<png_infopp>(std::uintptr_t{0x10});
+    RequireGuestFault([&] { png_destroy_read_struct_nid_postfix(const_cast<png_structpp>(unmappedPng), nullptr, nullptr); }, "png_destroy_read_struct_nid_postfix", "png_destroy_read_struct did not fault on an unmapped png pointer");
+    RequireGuestFault([&] { png_destroy_write_struct_nid_postfix(const_cast<png_structpp>(unmappedPng), nullptr); }, "png_destroy_write_struct_nid_postfix", "png_destroy_write_struct did not fault on an unmapped png pointer");
+    RequireGuestFault([&] { png_destroy_read_struct_nid_postfix(&liveRead, const_cast<png_infopp>(unmappedInfo), nullptr); }, "png_destroy_read_struct_nid_postfix", "png_destroy_read_struct did not fault on an unmapped info pointer");
+    Require(liveRead != nullptr && liveInfo != nullptr, "unmapped info destroy kept the live objects");
+    png_structp liveWriteEarly = png_create_write_struct_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning);
+    png_infop liveWriteInfoEarly = png_create_info_struct_nid_postfix(liveWriteEarly);
+    Require(liveWriteEarly != nullptr && liveWriteInfoEarly != nullptr, "write destroy pointer fixtures");
+    RequireGuestFault([&] { png_destroy_write_struct_nid_postfix(&liveWriteEarly, const_cast<png_infopp>(unmappedInfo)); }, "png_destroy_write_struct_nid_postfix", "png_destroy_write_struct did not fault on an unmapped info pointer");
+    Require(liveWriteEarly != nullptr && liveWriteInfoEarly != nullptr, "unmapped write info destroy kept the live objects");
+    png_destroy_write_struct_nid_postfix(&liveWriteEarly, &liveWriteInfoEarly);
+
+    GuardedBuffer readOnlyPng;
+    auto* readOnlyRead = readOnlyPng.Front<png_structp>();
+    *readOnlyRead = liveRead;
+    readOnlyPng.ReadOnly();
+    RequireGuestFault([&] { png_destroy_read_struct_nid_postfix(readOnlyRead, &liveInfo, nullptr); }, "png_destroy_read_struct_nid_postfix", "png_destroy_read_struct did not fault on a read-only png pointer");
+    Require(*readOnlyRead == liveRead && liveInfo != nullptr, "read-only png destroy left the pointers intact");
+
+    GuardedBuffer straddlingPng;
+    auto* straddlingRead = reinterpret_cast<png_structpp>(straddlingPng.At(sizeof(png_structp)) + 1);
+    png_structp straddlingValue = liveRead;
+    std::memcpy(straddlingRead, &straddlingValue, sizeof(straddlingValue) - 1);
+    RequireGuestFault([&] { png_destroy_read_struct_nid_postfix(straddlingRead, &liveInfo, nullptr); }, "png_destroy_read_struct_nid_postfix", "png_destroy_read_struct did not fault on a straddling png pointer");
+    Require(liveRead != nullptr && liveInfo != nullptr, "straddling png destroy kept the live objects");
+
+    png_destroy_read_struct_nid_postfix(&liveRead, &liveInfo, nullptr);
+    Require(liveRead == nullptr && liveInfo == nullptr, "destroy after rejected pointers");
+
+    png_structp liveWrite = png_create_write_struct_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning);
+    png_infop liveWriteInfo = png_create_info_struct_nid_postfix(liveWrite);
+    GuardedBuffer readOnlyWrite;
+    auto* readOnlyWritePtr = readOnlyWrite.Front<png_structp>();
+    *readOnlyWritePtr = liveWrite;
+    readOnlyWrite.ReadOnly();
+    RequireGuestFault([&] { png_destroy_write_struct_nid_postfix(readOnlyWritePtr, &liveWriteInfo); }, "png_destroy_write_struct_nid_postfix", "png_destroy_write_struct did not fault on a read-only png pointer");
+    Require(*readOnlyWritePtr == liveWrite && liveWriteInfo != nullptr, "read-only write destroy left the pointers intact");
+    png_destroy_write_struct_nid_postfix(&liveWrite, &liveWriteInfo);
+    Require(liveWrite == nullptr && liveWriteInfo == nullptr, "write destroy after rejected pointers");
+}
+
 }
 
 int main() {
@@ -612,5 +790,8 @@ int main() {
     BenignError();
     ConvertToRfc1123Buffer();
     BuildGrayscalePalette();
+    ConvertFromTimes();
+    SignatureCompare();
+    DestroyGuestPointers();
     return 0;
 }

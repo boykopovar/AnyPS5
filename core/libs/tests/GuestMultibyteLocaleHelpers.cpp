@@ -39,7 +39,9 @@ int main() {
     other.join();
     REQUIRE(otherMultibyte != nullptr && otherWide != nullptr && otherMultibyte != multibyte && otherWide != wide && otherMultibyte != otherWide);
 
-    REQUIRE(___mb_cur_max_nid_postfix() == 1 && __mb_cur_max_nid_postfix == 1);
+    REQUIRE(___mb_cur_max_nid_postfix() == 3 && __mb_cur_max_nid_postfix == 1);
+    char longest[4]{};
+    REQUIRE(wctomb_nid_postfix(longest, 0x20ac) == ___mb_cur_max_nid_postfix());
     std::puts("multibyte locale helpers passed");
     return 0;
 }

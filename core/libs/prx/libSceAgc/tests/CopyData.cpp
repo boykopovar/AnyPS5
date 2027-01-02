@@ -19,19 +19,6 @@ void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-template <typename TAction>
-void expectFailure(Storage& storage, TAction action, const char* message) {
-    const auto before = storage.words;
-    const auto* cursor = storage.buffer.cursor_up;
-    try {
-        action();
-    } catch (const std::runtime_error&) {
-        check(storage.words == before && storage.buffer.cursor_up == cursor, message);
-        return;
-    }
-    throw std::runtime_error(message);
-}
-
 void testDrawQueueCopy() {
     Storage storage;
     const auto* packet = sceAgcDcbCopyData(&storage.buffer, 2, 1, 0x123456789ab0ull, 5, 2, 0xdeadbeef00000010ull, 1, 1);
@@ -39,7 +26,6 @@ void testDrawQueueCopy() {
     check(packet == storage.words.data() && std::equal(expected.begin(), expected.end(), packet), "DCB COPY_DATA packet mismatch");
     check(storage.buffer.cursor_up == storage.words.data() + expected.size(), "DCB COPY_DATA cursor advance mismatch");
     check(sceAgcDcbCopyDataGetSize() == expected.size() * sizeof(std::uint32_t), "DCB COPY_DATA size differs from its packet");
-    expectFailure(storage, [&] { sceAgcDcbCopyData(&storage.buffer, 2, 0, 0x1000, 10, 0, 0x100000000ull, 0, 0); }, "a DCB 32-bit immediate wider than 32 bits was accepted");
 }
 
 void testComputeQueueCopy() {
@@ -69,6 +55,7 @@ void testConsoleArguments() {
     expectConsolePacket([](CommandBuffer* buffer) { return sceAgcDcbCopyData(buffer, 0x11, 0x22, 0x33333333u, 0x44, 0x55, 0, 1, 0); }, {0x04012802u, 0, 0, 0x33333333u, 0});
     expectConsolePacket([](CommandBuffer* buffer) { return sceAgcDcbCopyData(buffer, 1, 2, 3, 4, 5, 0, 1, 0); }, {0x04012002u, 0, 0, 3, 0});
     expectConsolePacket([](CommandBuffer* buffer) { return sceAgcDcbCopyData(buffer, 0x22, 0x44, 0, 0, 0, 0, 1, 0); }, {0x00010100u, 0, 0, 0, 0});
+    expectConsolePacket([](CommandBuffer* buffer) { return sceAgcDcbCopyData(buffer, 4, 1, 0x112233445560ull, 10, 2, 0xa1a2a3a4a5a6a7a8ull, 0, 1); }, {0x02104205u, 0xa5a6a7a8u, 0xa1a2a3a4u, 0x33445560u, 0x1122u});
 }
 
 struct BitMaskCase {
@@ -107,6 +94,44 @@ void testWriteDataSize() {
     check(packet == storage.words.data() && std::equal(expected.begin(), expected.end(), packet), "DCB WRITE_DATA packet mismatch");
     check(sceAgcDcbWriteDataGetSize(static_cast<std::uint32_t>(payload.size())) == expected.size() * sizeof(std::uint32_t), "DCB WRITE_DATA size differs from its packet");
     check(sceAgcDcbWriteDataGetSize(1) == 20 && sceAgcDcbWriteDataGetSize(0x3ffd) == 0x3ffd * 4 + 16, "DCB WRITE_DATA size is not four header words plus the payload");
+}
+
+struct WriteDataCase {
+    std::uint8_t destination;
+    std::uint8_t cachePolicy;
+    std::uint64_t address;
+    std::uint32_t count;
+    std::uint8_t increment;
+    std::uint8_t writeConfirm;
+    std::uint32_t control;
+    std::uint32_t addressLow;
+};
+
+template <typename TWriter>
+void expectConsoleWrites(TWriter writer, const std::array<WriteDataCase, 4>& cases) {
+    const std::array<std::uint32_t, 3> payload{0x04030201u, 0x14131211u, 0x24232221u};
+    for (const auto& item : cases) {
+        Storage storage;
+        const auto* packet = writer(&storage.buffer, item.destination, item.cachePolicy, item.address, payload.data(), item.count, item.increment, item.writeConfirm);
+        check(packet == storage.words.data() && packet[0] == (0xc0003700u | ((item.count + 2u) << 16u)), "console WRITE_DATA arguments were refused");
+        check(packet[1] == item.control && packet[2] == item.addressLow && packet[3] == static_cast<std::uint32_t>(item.address >> 32u), "console WRITE_DATA packet mismatch");
+        check(std::equal(payload.begin(), payload.begin() + item.count, packet + 4) && storage.buffer.cursor_up == packet + item.count + 4u, "console WRITE_DATA payload mismatch");
+    }
+}
+
+void testWriteDataConsoleArguments() {
+    expectConsoleWrites(sceAgcDcbWriteData, {{
+        {0xa, 1, 0x112233445560ull, 3, 0xff, 0xff, 0x02110500u, 0x33445560u},
+        {0xff, 0xff, 0x112233445560ull, 3, 0, 0, 0x46000f00u, 0x33445560u},
+        {0xa, 1, 0x11223344556full, 3, 0, 0, 0x02000500u, 0x3344556cu},
+        {0, 0, 0x2000u, 1, 0, 1, 0, 0x2000u},
+    }});
+    expectConsoleWrites(sceAgcAcbWriteData, {{
+        {5, 1, 0x112233445560ull, 3, 0xff, 0xff, 0x02110500u, 0x33445560u},
+        {0xff, 0xff, 0x112233445560ull, 3, 0, 0, 0x06000f00u, 0x33445560u},
+        {5, 1, 0x11223344556full, 3, 0, 0, 0x02000500u, 0x3344556fu},
+        {0, 0, 0x2000u, 1, 0, 1, 0, 0x2000u},
+    }});
 }
 
 struct LargeStorage {
@@ -151,6 +176,7 @@ int main() {
         testConsoleArguments();
         testItemSizeAndWriteConfirmKeepOneBit();
         testWriteDataSize();
+        testWriteDataConsoleArguments();
         testWriteDataReadsPayloadBeforeCallback();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

@@ -1,4 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -164,6 +167,55 @@ void CheckNullStatusThrows() {
     Require(false, "a null status did not throw");
 }
 
+template <typename TCall>
+void CheckFault(TCall call, const char* message) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError&) {
+        Require(errno == 71, message);
+        return;
+    }
+    Require(false, message);
+}
+
+void CheckInaccessibleMemory() {
+    auto* const unmapped = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    auto* const unmappedStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    char buffer[16];
+    std::int32_t status = ZeroError;
+    CheckFault([&] { uprv_convertToPosix_nid_postfix(0x0409, buffer, sizeof(buffer), unmappedStatus); }, "uprv_convertToPosix: unmapped status");
+    CheckFault([&] { uprv_convertToPosix_nid_postfix(0x0409, unmapped, 16, &status); }, "uprv_convertToPosix: unmapped output");
+    CheckFault([&] { uloc_getLocaleForLCID_nid_postfix(0x0409, unmapped, 16, &status); }, "uloc_getLocaleForLCID: unmapped output");
+    CheckFault([&] { uprv_convertToLCIDPlatform_nid_postfix("en_US", unmappedStatus); }, "uprv_convertToLCIDPlatform: unmapped status");
+    CheckFault([&] { uprv_convertToLCID_nid_postfix("en", "en_US", unmappedStatus); }, "uprv_convertToLCID: unmapped status");
+    CheckFault([&] { uprv_convertToLCID_nid_postfix(unmapped, "en_US", &status); }, "uprv_convertToLCID: unmapped language");
+    CheckFault([&] { uprv_convertToLCID_nid_postfix("en", unmapped, &status); }, "uprv_convertToLCID: unmapped locale");
+    CheckFault([&] { uloc_getLCID_nid_postfix(unmapped); }, "uloc_getLCID: unmapped locale");
+    Require(status == ZeroError, "a fault must not change the status");
+    Require(uprv_convertToLCID_nid_postfix("x", unmapped, &status) == 0 && status == ZeroError, "a short language is refused before the locale is read");
+    status = IllegalArgument;
+    Require(uprv_convertToLCID_nid_postfix(unmapped, unmapped, &status) == 0 && status == IllegalArgument, "a failed status is returned before the names are read");
+
+    GuardedBuffer pages;
+    char* const edge = pages.At<char>(6);
+    status = ZeroError;
+    Require(uprv_convertToPosix_nid_postfix(0x0409, edge, 64, &status) == 5 && status == ZeroError && std::strcmp(edge, "en_US") == 0,
+            "a locale that fits before a guard page needs no more of the declared capacity");
+    Require(uloc_getLCID_nid_postfix(edge) == 0x0409 && uprv_convertToLCID_nid_postfix("en", edge, &status) == 0x0409,
+            "names that end at a guard page are read");
+    CheckFault([&] { uprv_convertToPosix_nid_postfix(0x0409, edge + 1, 64, &status); }, "a locale that runs into a guard page");
+    edge[5] = 'x';
+    CheckFault([&] { uloc_getLCID_nid_postfix(edge); }, "an unterminated name before a guard page");
+
+    GuardedBuffer readOnly;
+    auto* const fixedStatus = readOnly.At<std::int32_t>(1);
+    *fixedStatus = ZeroError;
+    readOnly.ReadOnly();
+    Require(uprv_convertToPosix_nid_postfix(0x0409, buffer, sizeof(buffer), fixedStatus) == 5, "an unchanged status is not written");
+    CheckFault([&] { uprv_convertToPosix_nid_postfix(0x0409, buffer, 2, fixedStatus); }, "a changed status in a read-only page");
+}
+
 }
 
 int main() {
@@ -219,6 +271,7 @@ int main() {
     CheckLocaleForLcid();
     CheckLocaleForLcidNullStatusThrows();
     CheckNullStatusThrows();
+    CheckInaccessibleMemory();
     std::puts("ICU locale map tests passed");
     return 0;
 }

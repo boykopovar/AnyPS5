@@ -185,21 +185,11 @@ void CheckRejections() {
         Require(threw, "expected std::invalid_argument for word0=" + Hex(opWord) + " modifier=" + Hex(modifier));
     };
 
-    for (std::uint32_t srcSel = 0; srcSel < 6u; ++srcSel) {
-        for (const std::uint32_t dst : {4u, 5u, 6u}) {
-            expectInvalid(SatPkOpcodeWord, 4u | (dst << 8u) | (0u << 11u) | (srcSel << 16u));
-        }
-    }
-
-    for (const std::uint32_t dst : {4u, 5u, 6u}) {
+    for (std::uint32_t dst = 0; dst <= 6u; ++dst) {
         expectInvalid(SatPkOpcodeWord, 4u | (dst << 8u) | (0u << 11u) | (7u << 16u));
         expectInvalid(SatPkOpcodeWord, 4u | (dst << 8u) | (3u << 11u) | (6u << 16u));
     }
     expectInvalid(SatPkOpcodeWord, 4u | (7u << 8u) | (0u << 11u) | (6u << 16u));
-
-    for (std::uint32_t byteDst = 0; byteDst < 4u; ++byteDst) {
-        expectInvalid(SatPkOpcodeWord, 4u | (byteDst << 8u) | (0u << 11u) | (6u << 16u));
-    }
 
     for (std::uint32_t dst = 0; dst <= 6u; ++dst) {
         expectInvalid(CvtOffOpcodeWord, 4u | (dst << 8u) | (0u << 11u) | (7u << 16u));

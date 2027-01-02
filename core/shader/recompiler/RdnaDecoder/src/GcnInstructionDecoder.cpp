@@ -1,6 +1,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "GcnOpcodeTables.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "prx/libc/include/HostThreadSlot.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -25,6 +26,8 @@ constexpr std::uint32_t LinkedCallSopk = 0x16u;
 constexpr std::uint32_t CodeEndSopp = 0x1fu;
 constexpr std::uint32_t SetRegImmSopk = 0x15u;
 constexpr std::uint32_t DppSource = 0xfau;
+constexpr std::uint32_t CvtPkaccumVop2 = 0x2cu;
+constexpr std::uint32_t CvtPkaccumVop3 = 0x12cu;
 
 template <std::size_t N>
 std::optional<std::uint32_t> mapOpcode(const std::array<std::pair<std::uint16_t, std::uint16_t>, N>& table, std::uint32_t opcode) {
@@ -60,6 +63,7 @@ struct Encoded {
     std::uint32_t rdnaWords = 0;
     std::uint32_t gcnWords = 0;
     std::optional<std::uint32_t> compareDestination;
+    bool addr64 = false;
 };
 
 std::uint32_t literalAt(std::span<const std::uint32_t> code, std::uint32_t index, std::uint32_t programCounter) {
@@ -204,7 +208,8 @@ Encoded encodeVop3(std::span<const std::uint32_t> code, std::uint32_t index, std
     const auto mapped = opcode < 0x40u ? mapOpcode(GcnTables::Vopc, opcode) : mapOpcode(GcnTables::Vop3, opcode);
     if (!mapped) unsupported("VOP3", opcode, programCounter);
     if (opcode >= 0x200u && ((word0 >> 12u) & 0xfu) != 0u) throw UnsupportedInstructionError("GCN VOP3 opcode " + std::to_string(opcode) + " at program counter " + std::to_string(programCounter) + " sets OP_SEL bits 15:12, which are not implemented", "VOP3", opcode, __FILE__, __LINE__);
-    auto out = encodeVop3Words(word0, code[index + 1], *mapped, gcnVop3bCarryOut(opcode));
+    const auto word1 = opcode == CvtPkaccumVop3 ? replaceBits(code[index + 1], 18, 9, 0x100u + (word0 & 0xffu)) : code[index + 1];
+    auto out = encodeVop3Words(word0, word1, *mapped, gcnVop3bCarryOut(opcode));
     if (compareWritesExec(opcode)) out.compareDestination = word0 & 0xffu;
     return out;
 }
@@ -248,7 +253,7 @@ Encoded encodeVop2(std::span<const std::uint32_t> code, std::uint32_t index, std
     const auto vsrc1 = (word >> 9u) & 0xffu;
     const bool laneSelect = opcode == 0x01u || opcode == 0x02u;
     const bool carryOut = opcode == 0x25u || opcode == 0x26u || opcode == 0x27u;
-    return promoteToVop3(0x100u + opcode, vdst, src0, laneSelect ? vsrc1 : 0x100u + vsrc1, 0, carryOut, code, index, programCounter);
+    return promoteToVop3(0x100u + opcode, vdst, src0, laneSelect ? vsrc1 : 0x100u + vsrc1, opcode == CvtPkaccumVop2 ? 0x100u + vdst : 0u, carryOut, code, index, programCounter);
 }
 
 Encoded encodeVop1(std::span<const std::uint32_t> code, std::uint32_t index, std::uint32_t programCounter) {
@@ -304,15 +309,26 @@ Encoded encodeDs(std::span<const std::uint32_t> code, std::uint32_t index, std::
     return out;
 }
 
+bool untypedBufferAccess(std::uint32_t opcode) {
+    const bool load = opcode >= 0x08u && opcode <= 0x0fu;
+    const bool store = opcode == 0x18u || opcode == 0x1au || (opcode >= 0x1cu && opcode <= 0x1fu);
+    return load || store;
+}
+
 Encoded encodeMubuf(std::span<const std::uint32_t> code, std::uint32_t index, std::uint32_t programCounter) {
     if (index + 1 >= code.size()) throw std::out_of_range("truncated GCN MUBUF instruction");
     const auto word0 = code[index];
     const auto opcode = (word0 >> 18u) & 0x7fu;
     const auto mapped = mapOpcode(GcnTables::Mubuf, opcode);
     if (!mapped) unsupported("MUBUF", opcode, programCounter);
-    if (((word0 >> 15u) & 1u) != 0) unsupported("MUBUF addr64", opcode, programCounter, "MUBUF_ADDR64");
     Encoded out;
-    out.words[0] = replaceBits(replaceBits(word0, 18, 7, *mapped & 0x7fu), 25, 1, *mapped >> 7u);
+    if (((word0 >> 15u) & 1u) != 0) {
+        constexpr std::uint32_t OffenIdxenLds = (3u << 12u) | (1u << 16u);
+        constexpr std::uint32_t Tfe = 1u << 23u;
+        if (!untypedBufferAccess(opcode) || (word0 & OffenIdxenLds) != 0u || (code[index + 1] & Tfe) != 0u) unsupported("MUBUF addr64", opcode, programCounter, "MUBUF_ADDR64");
+        out.addr64 = true;
+    }
+    out.words[0] = replaceBits(replaceBits(replaceBits(word0, 18, 7, *mapped & 0x7fu), 25, 1, *mapped >> 7u), 15, 1, 0);
     out.words[1] = code[index + 1];
     out.rdnaWords = out.gcnWords = 2;
     return out;
@@ -389,22 +405,44 @@ Encoded encodeGcn(std::span<const std::uint32_t> code, std::uint32_t index, std:
     throw std::invalid_argument("unknown GCN instruction family at program counter " + std::to_string(programCounter) + " raw word " + std::to_string(word));
 }
 
+std::optional<RdnaOpcode> gcnOnlyOpcode(std::uint32_t word) {
+    std::uint32_t vop3 = 0;
+    if ((word >> 26u) == 0x34u) vop3 = vop3Opcode(word);
+    else if ((word >> 25u) == 0x3fu) vop3 = 0x180u + ((word >> 9u) & 0xffu);
+    else if ((word >> 31u) == 0) vop3 = 0x100u + (word >> 25u);
+    switch (vop3) {
+        case 0x10du: return RdnaOpcode::VMinLegacyF32;
+        case 0x10eu: return RdnaOpcode::VMaxLegacyF32;
+        case 0x1a6u: return RdnaOpcode::VLogClampF32;
+        case 0x1a8u: return RdnaOpcode::VRcpClampF32;
+        case 0x1a9u: return RdnaOpcode::VRcpLegacyF32;
+        case 0x1acu: return RdnaOpcode::VRsqClampF32;
+        case 0x1adu: return RdnaOpcode::VRsqLegacyF32;
+        case 0x1b0u: return RdnaOpcode::VRcpClampF64;
+        case 0x1b2u: return RdnaOpcode::VRsqClampF64;
+        default: return std::nullopt;
+    }
 }
 
-thread_local int t_gcnGuestShadersOverride = -1;
+}
+
+enum class GcnGuestShadersOverride : std::uint8_t { None, Disabled, Enabled };
+
+using ThreadGcnGuestShadersOverride = HostThreadSlot<GcnGuestShadersOverride, GcnGuestShadersOverride>;
 
 void SetGcnGuestShaders(bool enabled) {
     g_gcnGuestShaders.store(enabled, std::memory_order_release);
 }
 
 std::optional<bool> ExchangeThreadGcnGuestShadersOverride(std::optional<bool> value) {
-    const std::optional<bool> previous = t_gcnGuestShadersOverride < 0 ? std::nullopt : std::optional<bool>(t_gcnGuestShadersOverride != 0);
-    t_gcnGuestShadersOverride = value ? (*value ? 1 : 0) : -1;
-    return previous;
+    const auto previous = ThreadGcnGuestShadersOverride::Get();
+    ThreadGcnGuestShadersOverride::Set(!value ? GcnGuestShadersOverride::None : *value ? GcnGuestShadersOverride::Enabled : GcnGuestShadersOverride::Disabled);
+    if (previous == GcnGuestShadersOverride::None) return std::nullopt;
+    return previous == GcnGuestShadersOverride::Enabled;
 }
 
 bool GcnGuestShaders() {
-    if (t_gcnGuestShadersOverride >= 0) return t_gcnGuestShadersOverride != 0;
+    if (const auto overridden = ThreadGcnGuestShadersOverride::Get(); overridden != GcnGuestShadersOverride::None) return overridden == GcnGuestShadersOverride::Enabled;
     return g_gcnGuestShaders.load(std::memory_order_acquire);
 }
 
@@ -413,10 +451,8 @@ RdnaInstruction DecodeGcnInstruction(std::uint32_t programCounter, std::span<con
     const auto encoded = encodeGcn(code, wordIndex, programCounter);
     auto instruction = DecodeRdnaEncodedInstruction(programCounter, std::span<const std::uint32_t>(encoded.words.data(), encoded.rdnaWords), 0);
     instruction.wordCount = encoded.gcnWords;
-    const auto word = code[wordIndex];
-    const bool vop1RsqClamp = (word >> 25u) == 0x3fu && ((word >> 9u) & 0xffu) == 0x2cu;
-    const bool vop3RsqClamp = (word >> 26u) == 0x34u && ((word >> 17u) & 0x1ffu) == 0x1acu;
-    if (vop1RsqClamp || vop3RsqClamp) instruction.op = RdnaOpcode::VRsqClampF32;
+    instruction.addr64 = encoded.addr64;
+    if (const auto op = gcnOnlyOpcode(code[wordIndex])) instruction.op = *op;
     if (encoded.compareDestination) instruction.destination2 = DecodeRdnaScalarDestination(*encoded.compareDestination, programCounter);
     return instruction;
 }

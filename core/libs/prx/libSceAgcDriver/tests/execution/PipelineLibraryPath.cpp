@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -36,12 +37,12 @@ Paths PathsOf(VkDevice device) {
     return PipelineLibraryCountersOf(device).paths;
 }
 
-void ExpectPath(AgcDriver::VulkanDevice& device, const Shaders& shaders, const DrawOptions& options, PipelineLibraryPath expected, std::uint32_t covered, std::string_view what) {
+void ExpectPath(AgcDriver::VulkanDevice& device, const Shaders& shaders, const DrawOptions& options, PipelineLibraryPath expected, std::optional<std::uint32_t> covered, std::string_view what) {
     const auto before = PathsOf(device.Device());
     Depth.fill(1.0f);
     const Surface surface{reinterpret_cast<std::uintptr_t>(Depth.data()), 0, 0, false, VK_FORMAT_D32_SFLOAT};
     const auto drawn = DepthFastClearHarness::Draw(device, shaders, surface, options);
-    Require(drawn == covered, std::string(what) + ": covered " + std::to_string(drawn) + " of " + std::to_string(covered) + " pixels");
+    Require(!covered || drawn == *covered, std::string(what) + ": covered " + std::to_string(drawn) + " of " + std::to_string(covered.value_or(0u)) + " pixels");
     const auto after = PathsOf(device.Device());
     for (std::size_t path = 0; path < after.size(); ++path) {
         const auto created = after[path] - before[path];
@@ -84,6 +85,8 @@ int main() {
             const auto compiled = DepthFastClearHarness::Compile(*device);
             ExpectPath(*device, compiled, {}, refused(PipelineLibraryPath::Library), Covered, "a plain draw");
             ExpectPath(*device, compiled, {.rasterizerDiscard = true}, refused(PipelineLibraryPath::RasterizerDiscard), 0u, "a draw with the rasterizer discarded");
+            ExpectPath(*device, compiled, {.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST}, refused(PipelineLibraryPath::LinePrimitives), std::nullopt, "a line list");
+            ExpectPath(*device, compiled, {.topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP}, refused(PipelineLibraryPath::LinePrimitives), std::nullopt, "a line strip");
             if (!device->BindlessImagesEnabled()) {
                 std::printf("pipeline library path tests passed (%s, the device has no bindless heap)\n", libraries ? "pipeline libraries" : "no pipeline libraries");
                 return 0;

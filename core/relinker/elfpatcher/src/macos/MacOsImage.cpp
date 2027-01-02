@@ -154,6 +154,7 @@ struct Segment {
     std::vector<std::uint8_t> Data;
     std::vector<Section> Sections;
     std::uint64_t FileOffset = 0;
+    bool PatchedAtStartup = false;
 };
 
 std::uint64_t AlignUp(const std::uint64_t value, const std::uint64_t alignment) {
@@ -457,11 +458,11 @@ struct TlsScan {
     std::vector<GsTrap> GsTraps;
 };
 
-TlsScan ScanTls(const std::vector<std::uint8_t>& source, const std::vector<Domain::ProgramHeader>& headers, const Windows::WindowsLoadImage& image, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots) {
+TlsScan ScanTls(const std::vector<std::uint8_t>& source, const std::vector<Domain::ProgramHeader>& headers, const Windows::WindowsLoadImage& image, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots, const std::optional<std::vector<Domain::VirtualAddress>>& tailEntries) {
     TlsScan scan;
     const Codegen::X64InstructionDecoder decoder;
-    std::set<Domain::VirtualAddress> entryRoots;
-    const auto instructions = Relinker::CodeInstructionCollector().Collect(source, headers, {}, &entryRoots, message, functionSymbolRoots);
+    std::vector<Domain::VirtualAddress> entryRoots;
+    const auto instructions = Relinker::CodeInstructionCollector().Collect(source, headers, {}, &entryRoots, message, functionSymbolRoots, tailEntries);
     for (const auto& header : headers) {
         if (header.Type == 7) {
             if (scan.Tls != nullptr) throw Domain::RelinkerException("Multiple ELF TLS segments");
@@ -483,7 +484,7 @@ TlsScan ScanTls(const std::vector<std::uint8_t>& source, const std::vector<Domai
             if (info.SegmentPrefix == 0 || (insidePrevious && info.SegmentPrefix != 0x64)) continue;
             if (info.SegmentPrefix == 0x65) {
                 if (info.HasMemoryOperand) {
-                    const auto entry = entryRoots.upper_bound(*instruction);
+                    const auto entry = std::upper_bound(entryRoots.begin(), entryRoots.end(), *instruction);
                     scan.GsTraps.push_back({rva, info.Length, entry != entryRoots.end() && *entry - *instruction < info.Length ? std::optional<Domain::FileByteOffset>(header.Offset + *entry - header.MappedAddress) : std::nullopt, PlanGsRewrite(bytes, info)});
                 }
                 continue;
@@ -501,13 +502,14 @@ TlsScan ScanTls(const std::vector<std::uint8_t>& source, const std::vector<Domai
             const bool storeImmediate = supportedPrefixes && !hasOperandSizePrefix && (info.RexPrefix == 0 || info.RexPrefix == 0x40) && info.Length - position == 11 && bytes[position] == 0xc7 && bytes[position + 1] == 0x04 && bytes[position + 2] == 0x25 && Io::ReadU32(source, header.Offset + offset + position + 3) == 0x28;
             const bool aluRead = supportedPrefixes && (info.RexPrefix == 0x48 || info.RexPrefix == 0x4c) && loadRegister != 4 && IsAluReadOpcode(bytes[position]) && (bytes[position + 1] & 0xc7) == 0x04 && bytes[position + 2] == 0x25;
             if (!loadValue && !storeImmediate && !aluRead) {
+                if (insidePrevious) continue;
                 std::ostringstream message;
                 message << "Unsupported macOS guest TLS instruction (bytes:" << std::hex << std::setfill('0');
                 for (std::size_t index = 0; index < info.Length; ++index) message << ' ' << std::setw(2) << static_cast<unsigned int>(bytes[index]);
                 message << ')';
                 throw Domain::RelinkerException(message.str(), header.Offset + offset);
             }
-            const auto entry = entryRoots.upper_bound(*instruction);
+            const auto entry = std::upper_bound(entryRoots.begin(), entryRoots.end(), *instruction);
             if (entry != entryRoots.end() && *entry - *instruction < info.Length)
                 throw Domain::RelinkerException("TLS rewrite would overwrite an executable entry point", header.Offset + *entry - header.MappedAddress);
             scan.Accesses.push_back({rva, info.Length, storeImmediate, storeImmediate ? Io::ReadU32(source, header.Offset + offset + position + 7) : 0, storeImmediate ? std::uint8_t{0} : loadRegister, storeImmediate ? 0 : Io::ReadU32(source, header.Offset + offset + position + 3), aluRead ? bytes[position] : std::uint8_t{0}});
@@ -612,6 +614,32 @@ private:
     }
 };
 
+struct RvaRange {
+    std::uint64_t Begin;
+    std::uint64_t End;
+};
+
+std::vector<RvaRange> TrampolineRanges(const std::vector<Codegen::TrampolineSite>& sites, const Windows::WindowsLoadImage& image) {
+    std::vector<RvaRange> ranges;
+    ranges.reserve(sites.size());
+    for (const auto& site : sites) {
+        const std::uint64_t begin = image.GetRva(site.Address, site.Length);
+        ranges.push_back({begin, begin + site.Length});
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const auto& left, const auto& right) { return left.Begin < right.Begin; });
+    std::vector<RvaRange> ascending;
+    ascending.reserve(ranges.size());
+    for (const auto& range : ranges)
+        if (ascending.empty() || range.End > ascending.back().End) ascending.push_back(range);
+    return ascending;
+}
+
+std::optional<std::uint64_t> FirstOverlap(const std::vector<RvaRange>& ranges, const std::uint64_t begin, const std::uint64_t length) {
+    const auto range = std::upper_bound(ranges.begin(), ranges.end(), begin, [](const std::uint64_t value, const auto& candidate) { return value < candidate.End; });
+    if (range == ranges.end() || range->Begin >= begin + length) return std::nullopt;
+    return range->Begin;
+}
+
 }
 
 std::uint64_t GuestTlsBlockSize(const Domain::ProgramHeader& tls) {
@@ -625,7 +653,7 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     auto& image = *input.Image;
     const auto& headers = *input.Headers;
     const auto imageBase = image.GetImageBase();
-    const auto tls = ScanTls(*input.Source, headers, image, input.Message, input.FunctionSymbolRoots);
+    const auto tls = ScanTls(*input.Source, headers, image, input.Message, input.FunctionSymbolRoots, input.TailEntries);
     const bool hasTls = tls.Tls != nullptr && (tls.Tls->MemorySize != 0 || !tls.Accesses.empty());
     if (!hasTls && !tls.Accesses.empty()) throw Domain::RelinkerException("Guest TLS access without a non-empty PT_TLS");
     if (!hasTls && !input.TlsModuleSlots.empty()) throw Domain::RelinkerException("Guest TLS module relocation without a non-empty PT_TLS");
@@ -634,20 +662,16 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     if (input.Executable) segments.push_back({"__PAGEZERO", 0, 0, 0, {}, {}});
     segments.push_back({"__TEXT", 0, LoadRva, VmProtRead | VmProtExecute, {}, {}});
     const auto guestSegments = segments.size();
-    auto sections = image.BuildSections();
+    auto sections = image.TakeSections();
+    const auto trampolineRanges = input.Trampolines != nullptr ? TrampolineRanges(*input.Trampolines, image) : std::vector<RvaRange>{};
     for (const auto& trap : tls.GsTraps) {
         const auto target = tls.BranchTargets.upper_bound(trap.Rva);
         if (target != tls.BranchTargets.end() && *target < trap.Rva + trap.Length)
             throw Domain::RelinkerException("Branch enters a guest GS instruction", *target);
         if (trap.Entry)
             throw Domain::RelinkerException("GS trap would overwrite an executable entry point", *trap.Entry);
-        if (input.Trampolines != nullptr) {
-            for (const auto& site : *input.Trampolines) {
-                const auto siteRva = image.GetRva(site.Address, site.Length);
-                if (siteRva < trap.Rva + trap.Length && trap.Rva < siteRva + site.Length)
-                    throw Domain::RelinkerException("AMD-only instruction is also a guest GS access", siteRva);
-            }
-        }
+        if (const auto siteRva = FirstOverlap(trampolineRanges, trap.Rva, trap.Length))
+            throw Domain::RelinkerException("AMD-only instruction is also a guest GS access", *siteRva);
         const auto section = std::find_if(sections.begin(), sections.end(), [&](const auto& candidate) {
             return trap.Rva >= candidate.Rva && trap.Rva - candidate.Rva < candidate.Data.size();
         });
@@ -660,11 +684,8 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     }
     if (input.Trampolines != nullptr && !input.Trampolines->empty()) {
         for (const auto& access : tls.Accesses) {
-            for (const auto& site : *input.Trampolines) {
-                const auto siteRva = image.GetRva(site.Address, site.Length);
-                if (siteRva < access.Rva + access.Length && access.Rva < siteRva + site.Length)
-                    throw Domain::RelinkerException("AMD-only instruction is also a guest TLS access", siteRva);
-            }
+            if (const auto siteRva = FirstOverlap(trampolineRanges, access.Rva, access.Length))
+                throw Domain::RelinkerException("AMD-only instruction is also a guest TLS access", *siteRva);
         }
         auto stubRva = Windows::AlignRva(image.GetEndRva());
         Windows::WindowsTrampolineBuilder().Build(*input.Trampolines, image, sections, stubRva);
@@ -689,6 +710,45 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
             if (segment == segments.end() || (segment->Protection & VmProtWrite) == 0)
                 throw Domain::RelinkerException("PT_SCE_RELRO page is not in a writable Mach-O segment", page);
         }
+    }
+
+    std::map<std::uint64_t, std::uint32_t> startupPages;
+    const auto patchAtStartup = [&](const std::uint32_t rva) {
+        for (auto index = guestSegments; index < segments.size(); ++index) {
+            auto& segment = segments[index];
+            if (rva < segment.Rva || rva - segment.Rva >= segment.MemorySize || segment.MemorySize - (rva - segment.Rva) < 8) continue;
+            if ((segment.Protection & (VmProtWrite | VmProtExecute)) != (VmProtWrite | VmProtExecute)) return false;
+            if (!segment.PatchedAtStartup) {
+                segment.PatchedAtStartup = true;
+                for (std::uint64_t page = segment.Rva & ~(PageSize - 1); page < segment.Rva + AlignUp(segment.MemorySize, PageSize); page += PageSize)
+                    startupPages[page] = segment.Protection;
+            }
+            return true;
+        }
+        return false;
+    };
+    std::set<std::uint32_t> startupRebases;
+    std::erase_if(input.Rebases, [&](const std::uint32_t rva) {
+        if (!patchAtStartup(rva)) return false;
+        startupRebases.insert(rva);
+        return true;
+    });
+    if (hasTls)
+        for (const auto slot : input.TlsModuleSlots)
+            if (patchAtStartup(slot)) startupRebases.insert(slot);
+    std::vector<MacOsBind> startupBinds;
+    std::erase_if(input.Binds, [&](const MacOsBind& item) {
+        if (!patchAtStartup(item.Rva)) return false;
+        startupBinds.push_back(item);
+        return true;
+    });
+    for (const auto& import : input.TlsImports) patchAtStartup(import.Rva);
+    std::vector<ProtectedRange> startupRanges;
+    for (const auto& [page, protection] : startupPages) {
+        if (!startupRanges.empty() && startupRanges.back().Rva + startupRanges.back().Size == page && startupPages.at(startupRanges.back().Rva) == protection)
+            startupRanges.back().Size += static_cast<std::uint32_t>(PageSize);
+        else
+            startupRanges.push_back({static_cast<std::uint32_t>(page), static_cast<std::uint32_t>(PageSize)});
     }
 
     const auto metaRva = static_cast<std::uint32_t>(AlignUp(guestEnd, PageSize));
@@ -742,10 +802,15 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
         input.Binds.push_back({"___aps5_set_module_init_result_nid_no_patch", metaRva + static_cast<std::uint32_t>(moduleResultSlot)});
     }
     std::uint64_t mprotectSlot = 0;
-    if (!relro.empty()) {
+    if (!relro.empty() || !startupRanges.empty()) {
         mprotectSlot = metaEnd;
         metaEnd += 8;
         input.Binds.push_back({"_mprotect", metaRva + static_cast<std::uint32_t>(mprotectSlot)});
+    }
+    const auto startupBindSlots = metaEnd;
+    for (const auto& item : startupBinds) {
+        input.Binds.push_back({item.Symbol, metaRva + static_cast<std::uint32_t>(metaEnd), item.Addend, item.Weak});
+        metaEnd += 8;
     }
     meta.resize(metaEnd, 0);
     for (std::size_t index = 0; index < input.TlsExports.size(); ++index) {
@@ -759,15 +824,17 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     }
     const auto codeRva = static_cast<std::uint32_t>(AlignUp(metaRva + metaEnd, PageSize));
     Windows::WindowsStubEmitter code(codeRva);
+    const auto protect = [&](const ProtectedRange& range, const std::uint32_t protection) {
+        code.Rip({0x48, 0x8d, 0x3d}, range.Rva);
+        code.Emit({0xbe});
+        code.U32(range.Size);
+        code.Emit({0xba});
+        code.U32(protection);
+        code.Rip({0xff, 0x15}, metaRva + static_cast<std::uint32_t>(mprotectSlot));
+        code.Emit({0x85, 0xc0, 0x74, 0x02, 0x0f, 0x0b});
+    };
     const auto protectRelro = [&] {
-        for (const auto& range : relro) {
-            code.Rip({0x48, 0x8d, 0x3d}, range.Rva);
-            code.Emit({0xbe});
-            code.U32(range.Size);
-            code.Emit({0xba, 0x01, 0x00, 0x00, 0x00});
-            code.Rip({0xff, 0x15}, metaRva + static_cast<std::uint32_t>(mprotectSlot));
-            code.Emit({0x85, 0xc0, 0x74, 0x02, 0x0f, 0x0b});
-        }
+        for (const auto& range : relro) protect(range, VmProtRead);
     };
 
     if (hasTls) {
@@ -793,7 +860,7 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
         for (const auto slot : input.TlsModuleSlots) {
             auto& segment = SegmentAt(segments, slot, 8);
             Io::WriteU64(segment.Data, slot - segment.Rva, imageBase + descriptor);
-            input.Rebases.push_back(slot);
+            if (!startupRebases.contains(slot)) input.Rebases.push_back(slot);
         }
 
         for (const auto& access : tls.Accesses) {
@@ -885,11 +952,23 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
     }
 
     const bool protectInInit = !input.Executable && !relro.empty();
-    const bool hasInit = hasTls || !input.TlsImports.empty() || input.InitRva != 0 || !input.InitArrayRvas.empty() || hasFini || protectInInit;
+    const bool hasInit = hasTls || !input.TlsImports.empty() || input.InitRva != 0 || !input.InitArrayRvas.empty() || hasFini || protectInInit || !startupRanges.empty();
     std::vector<Section> dataSections{{"__meta", 0, metaSize, 0, 3}};
     if (hasInit) {
         const auto initStub = code.GetRva();
         code.Emit({0x55, 0x48, 0x89, 0xe5});
+        for (const auto& range : startupRanges) protect(range, VmProtRead | VmProtWrite);
+        if (!startupRebases.empty()) {
+            code.Rip({0x48, 0x8d, 0x05}, metaRva);
+            code.Emit({0x48, 0xb9});
+            code.U64(imageBase + metaRva);
+            code.Emit({0x48, 0x29, 0xc8});
+            for (const auto rva : startupRebases) code.Rip({0x48, 0x01, 0x05}, rva);
+        }
+        for (std::size_t index = 0; index < startupBinds.size(); ++index) {
+            code.Rip({0x48, 0x8b, 0x05}, metaRva + static_cast<std::uint32_t>(startupBindSlots + index * 8));
+            code.Rip({0x48, 0x89, 0x05}, startupBinds[index].Rva);
+        }
         if (hasTls) {
             code.Rip({0x48, 0x8d, 0x3d}, descriptor);
             code.Rip({0xff, 0x15}, metaRva + static_cast<std::uint32_t>(MetaRegisterSlot));
@@ -905,6 +984,7 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
             }
             code.Rip({0x48, 0x89, 0x05}, import.Rva);
         }
+        for (const auto& range : startupRanges) protect(range, startupPages.at(range.Rva));
         if (protectInInit) protectRelro();
         if (input.InitRva != 0) {
             code.Rip({0xff, 0x15}, metaRva + static_cast<std::uint32_t>(moduleArgsSlot));
@@ -1040,7 +1120,7 @@ std::vector<std::uint8_t> WriteMacOsImage(MacOsImageInput& input) {
         for (int field = 0; field < 4; ++field) Io::AppendU64(commands, 0);
         const bool guestLoad = segment.Name.starts_with("__ELF") && segment.Protection != 0;
         Io::AppendU32(commands, guestLoad ? VmProtRead | VmProtWrite | VmProtExecute : segment.Protection);
-        Io::AppendU32(commands, segment.Protection);
+        Io::AppendU32(commands, segment.PatchedAtStartup ? segment.Protection & ~VmProtWrite : segment.Protection);
         Io::AppendU32(commands, static_cast<std::uint32_t>(segment.Sections.size()));
         Io::AppendU32(commands, 0);
         for (const auto& section : segment.Sections) {

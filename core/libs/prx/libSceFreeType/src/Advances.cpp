@@ -141,12 +141,20 @@ int GetAdvances(GuestFaceRec* face, std::uint32_t start, std::uint32_t count, st
 
 extern "C" {
 
-int APS5_VABI FT_Get_Advance_nid_postfix(GuestFaceRec* face, std::uint32_t glyphIndex, std::int32_t flags, std::int64_t* advance) {
+int APS5_VABI FreeTypeGetAdvance_nid_no_patch(GuestFaceRec* face, std::uint32_t glyphIndex, std::int32_t flags, std::int64_t* advance) {
     return GetAdvances(face, glyphIndex, 1, flags, advance, true);
 }
 
-int APS5_VABI FT_Get_Advances_nid_postfix(GuestFaceRec* face, std::uint32_t start, std::uint32_t count, std::int32_t flags, std::int64_t* advances) {
+int APS5_VABI FT_Get_Advance_nid_postfix(GuestFaceRec* face, std::uint32_t glyphIndex, std::int32_t flags, std::int64_t* advance) {
+    return FreeTypeGetAdvance_nid_no_patch(face, glyphIndex, flags, advance);
+}
+
+int APS5_VABI FreeTypeGetAdvances_nid_no_patch(GuestFaceRec* face, std::uint32_t start, std::uint32_t count, std::int32_t flags, std::int64_t* advances) {
     return GetAdvances(face, start, count, flags, advances, false);
+}
+
+int APS5_VABI FT_Get_Advances_nid_postfix(GuestFaceRec* face, std::uint32_t start, std::uint32_t count, std::int32_t flags, std::int64_t* advances) {
+    return FreeTypeGetAdvances_nid_no_patch(face, start, count, flags, advances);
 }
 
 }

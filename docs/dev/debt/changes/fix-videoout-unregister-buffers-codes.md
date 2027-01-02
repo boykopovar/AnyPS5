@@ -1,0 +1,5 @@
+# libSceVideoOut
+
+## change [sceVideoOutUnregisterBuffers, sceVideoOutRegisterBuffers2 on a bad handle or set]
+
+- [sceVideoOutUnregisterBuffers, sceVideoOutRegisterBuffers2 on a bad handle or set](../../../core/libs/prx/libSceVideoOut/src/Buffer.cpp) (libSceVideoOut) - a PS5 on system software 12.40 returned `INVALID_HANDLE` (0x8029000B) for handle -1 from both calls, and `INVALID_VALUE` (0x80290001) from `sceVideoOutUnregisterBuffers` for set -1 and for a set never registered on its main-bus port. A single run on firmware 11.60 (payload process) agreed, returned `INVALID_VALUE` for the sets 0, 1, 7, 8, 15, 16, 31, 32, 100 and 0x7fffffff on an open port without buffers, and `INVALID_HANDLE` for 0x7fffff00 and for its closed handle with set 0 and -1. `sceVideoOutUnregisterBuffers` returns these here for every handle that is not open, a port being closed included, and every set past the four here. Not measured: a port being closed and how many sets the console keeps. `sceVideoOutRegisterBuffers2` still throws for a handle from 1 to `VIDEO_OUT_NUM_MAX - 1` that is not open, which is not measured

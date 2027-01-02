@@ -109,7 +109,6 @@ std::uint32_t APS5_VABI _ZNK7WebCore25DropShadowFilterOperation1xEv(const void* 
 std::uint32_t APS5_VABI _ZNK7WebCore25DropShadowFilterOperation1yEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase20previousFailureCountEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7WebCore4Page20renderingUpdateCountEv(const void* self);
-std::uint32_t APS5_VABI _ZNK7WebCore8Document16styleRecalcCountEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7bmalloc11IsoTLSEntry4sizeEv(const void* self);
 std::uint32_t APS5_VABI _ZNK7bmalloc11IsoTLSEntry6offsetEv(const void* self);
 std::uint32_t APS5_VABI _ZNK9Inspector14ConsoleMessage4lineEv(const void* self);
@@ -124,15 +123,6 @@ std::uint32_t APS5_VABI _ZNK9Inspector24RemoteControllableTarget16targetIdentifi
 std::uint64_t APS5_VABI _ZNK7WebCore10ScrollView12contentsSizeEv(const void* self);
 std::uint64_t APS5_VABI WKAXObjectFrame(const void* self);
 std::uint64_t APS5_VABI WKBundlePageGetMainFrame(const void* self);
-std::uint64_t APS5_VABI WKFrameGetCertificateInfo(const void* self);
-std::uint64_t APS5_VABI WKInspectorGetPage(const void* self);
 std::uint64_t APS5_VABI WKNotificationGetSecurityOrigin(const void* self);
-std::uint64_t APS5_VABI WKPageGetBackForwardList(const void* self);
-std::uint64_t APS5_VABI WKPageGetFocusedFrame(const void* self);
-std::uint64_t APS5_VABI WKPageGetMainFrame(const void* self);
-std::uint32_t APS5_VABI WKPageGetPageCount(const void* self);
-std::uint64_t APS5_VABI WKPageGetPageGroup(const void* self);
-std::uint64_t APS5_VABI WKPageGetRenderTreeSize(const void* self);
-std::uint64_t APS5_VABI WKViewGetPage(const void* self);
 std::uint64_t APS5_VABI _ZThn64_NK7WebCore10ScrollView12contentsSizeEv(const void* self);
 }

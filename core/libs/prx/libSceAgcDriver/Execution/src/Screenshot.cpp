@@ -20,6 +20,10 @@
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -37,7 +41,7 @@ std::filesystem::path directory() {
 #endif
     if (configured != nullptr && configured[0] != 0) return configured;
     const std::unique_ptr<char, decltype(&SDL_free)> basePath(SDL_GetBasePath(), SDL_free);
-    if (!basePath) throw std::runtime_error(std::string("Screenshot: cannot locate the executable: ") + SDL_GetError());
+    if (!basePath) throw AgcDriver::Screenshot::WriteError(std::string("Screenshot: cannot locate the executable: ") + SDL_GetError());
     return std::filesystem::path(reinterpret_cast<const char8_t*>(basePath.get())) / "anyps5-screenshots";
 }
 
@@ -111,22 +115,65 @@ bool closeFile(int descriptor) {
 #endif
 }
 
+#ifdef _WIN32
+bool copyPngToClipboard(std::span<const std::uint8_t> png) {
+    const UINT format = RegisterClipboardFormatW(L"PNG");
+    if (format == 0) return false;
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, png.size());
+    if (data == nullptr) return false;
+    if (void* bytes = GlobalLock(data)) {
+        std::memcpy(bytes, png.data(), png.size());
+        GlobalUnlock(data);
+    } else {
+        GlobalFree(data);
+        return false;
+    }
+
+    const HWND owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    bool copied = false;
+    if (owner != nullptr) {
+        if (OpenClipboard(owner)) {
+            copied = EmptyClipboard() && SetClipboardData(format, data) != nullptr;
+            CloseClipboard();
+        }
+        DestroyWindow(owner);
+    }
+    if (!copied) GlobalFree(data);
+    return copied;
+}
+#endif
+
+void copyScreenshotIfRequested(std::span<const std::uint8_t> png) {
+#ifdef _WIN32
+    const char* clipboard = std::getenv("ANYPS5_SCREENSHOT_CLIPBOARD");
+    if (clipboard != nullptr && std::string_view(clipboard) == "1") {
+        const bool copied = copyPngToClipboard(png);
+        std::fprintf(stderr, "%s\n", copied ? "[gpu] screenshot copied to the clipboard" : "[gpu] screenshot could not be copied to the clipboard");
+    }
+#else
+    static_cast<void>(png);
+#endif
+}
+
 std::filesystem::path writeUnusedPng(const std::filesystem::path& folder, const std::string& stem, const std::vector<std::uint8_t>& png) {
     for (int index = 0; index < 1000; ++index) {
         const auto path = folder / (index == 0 ? stem + ".png" : stem + "-" + std::to_string(index) + ".png");
         const int descriptor = createExclusive(path);
         if (descriptor < 0) {
             if (errno == EEXIST) continue;
-            throw std::runtime_error("Screenshot: cannot create output file");
+            throw AgcDriver::Screenshot::WriteError("Screenshot: cannot create output file");
         }
         const bool written = writeAll(descriptor, png.data(), png.size());
         const bool closed = closeFile(descriptor);
-        if (written && closed) return path;
+        if (written && closed) {
+            copyScreenshotIfRequested(png);
+            return path;
+        }
         std::error_code error;
         std::filesystem::remove(path, error);
-        throw std::runtime_error("Screenshot: cannot write output file");
+        throw AgcDriver::Screenshot::WriteError("Screenshot: cannot write output file");
     }
-    throw std::runtime_error("Screenshot: no unused file name for " + stem + " in " + folder.string());
+    throw AgcDriver::Screenshot::WriteError("Screenshot: no unused file name for " + stem);
 }
 
 }
@@ -181,6 +228,8 @@ std::filesystem::path AgcDriver::Screenshot::Write(std::string_view titleId, std
     }
     const auto png = Decoder::Png::Encode(rgb, width, height, 3, options);
     const auto folder = directory();
-    std::filesystem::create_directories(folder);
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    if (error) throw WriteError("Screenshot: cannot create output directory: " + error.message());
     return writeUnusedPng(folder, std::string(titleId) + "-" + localTimestamp(), png);
 }

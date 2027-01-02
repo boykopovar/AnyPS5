@@ -164,6 +164,7 @@ int APS5_VABI sceKernelMemoryPoolReserve(void* addr_in, size_t len, size_t align
  void* reserved = addr_in;
  const int ret = Guarded([&] { return DoReserveVirtual(&reserved, len, flags, alignment); });
  if (ret != 0) return ret;
+ ReleaseFlexibleMappingRange(reinterpret_cast<std::uintptr_t>(reserved), len);
  const bool copied = GuestCopyOut_nid_no_patch(addr_out, &reserved, sizeof(reserved));
  if (!copied) {
   munmap_nid_postfix(reserved, len);

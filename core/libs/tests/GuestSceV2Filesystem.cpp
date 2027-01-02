@@ -1,4 +1,6 @@
 #include "AppArchiveFixture.hpp"
+#include "GuardedBuffer.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
@@ -90,6 +92,38 @@ void TestArchivedStat() {
     Require(stat_nid_postfix("/app0/Data", &status) == 0 && perms == (status.st_mode & 07777), "archived directory permissions");
 }
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const GuestFaultError&) {
+        return true;
+    }
+    return false;
+}
+
+void TestInaccessibleDirectoryOutputs() {
+    std::filesystem::create_directory(At("faulting"));
+    Write(At("faulting/abc"), 1);
+    auto* const unmappedName = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    auto* const unmappedInteger = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    char name[260];
+    int error = -1;
+    int type = -1;
+    const auto path = At("faulting");
+    Require(Faults([&] { _ZNSt8__sce_v210filesystem9_Open_dirERA260_cPKcRiRNS0_9file_typeE_nid_postfix(name, At("missing").c_str(), unmappedInteger, &type); }), "a missing directory with an unwritable error");
+    Require(Faults([&] { _ZNSt8__sce_v210filesystem9_Open_dirERA260_cPKcRiRNS0_9file_typeE_nid_postfix(name, path.c_str(), unmappedInteger, &type); }), "open a directory with an unwritable error");
+    Require(Faults([&] { _ZNSt8__sce_v210filesystem9_Open_dirERA260_cPKcRiRNS0_9file_typeE_nid_postfix(name, path.c_str(), &error, unmappedInteger); }), "open a directory with an unwritable type");
+    Require(Faults([&] { _ZNSt8__sce_v210filesystem9_Open_dirERA260_cPKcRiRNS0_9file_typeE_nid_postfix(unmappedName, path.c_str(), &error, &type); }), "open a directory with an unwritable name");
+    GuardedBuffer pages;
+    char* const edge = pages.At<char>(4);
+    void* handle = _ZNSt8__sce_v210filesystem9_Open_dirERA260_cPKcRiRNS0_9file_typeE_nid_postfix(edge, path.c_str(), &error, &type);
+    Require(handle != nullptr && std::strcmp(edge, "abc") == 0, "a name that fits before a guard page");
+    Require(Faults([&] { _ZNSt8__sce_v210filesystem9_Read_dirERA260_cPvRNS0_9file_typeE_nid_postfix(name, handle, unmappedInteger); }), "read a directory with an unwritable type");
+    Require(Faults([&] { _ZNSt8__sce_v210filesystem9_Read_dirERA260_cPvRNS0_9file_typeE_nid_postfix(unmappedName, handle, &type); }), "read a directory with an unwritable name");
+    Require(_ZNSt8__sce_v210filesystem10_Close_dirEPv_nid_postfix(handle) == 0, "close the directory after the faults");
+}
+
 void TestDirectories() {
     std::filesystem::create_directory(At("made"));
     char name[260];
@@ -130,6 +164,7 @@ int main() {
     TestStatError();
     TestArchivedStat();
     TestDirectories();
+    TestInaccessibleDirectoryOutputs();
     TestCurrent();
     std::error_code ignored;
     std::filesystem::current_path(std::filesystem::temp_directory_path(), ignored);

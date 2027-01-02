@@ -49,6 +49,20 @@ void ExecuteMonitorxDirect() {
         : "rax", "rcx", "rdx", "cc");
 }
 
+bool ExecutesMonitorxNatively() {
+    static bool faulted = false;
+    void* handler = AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* info) -> LONG {
+        if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
+        faulted = true;
+        info->ContextRecord->Rip += 3;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    });
+    if (handler == nullptr) return false;
+    ExecuteMonitorxDirect();
+    RemoveVectoredExceptionHandler(handler);
+    return !faulted;
+}
+
 void ExecuteIllegalPrefixMonitorx() {
     alignas(64) std::uint8_t line[64]{};
     asm volatile(
@@ -232,8 +246,8 @@ int main(int argc, char** argv) {
     const std::string mode = argv[2];
     if (mode == "emulate") return RunEmulate(argv[1]);
     if (mode == "disabled") {
-        if (HasNativeMwaitx()) {
-            std::puts("host CPU natively supports MWAITX");
+        if (HasNativeMwaitx() || ExecutesMonitorxNatively()) {
+            std::puts("host CPU executes MONITORX natively");
             return 77;
         }
         return RunChildExpectFault(argv[1], "child-disabled", true);

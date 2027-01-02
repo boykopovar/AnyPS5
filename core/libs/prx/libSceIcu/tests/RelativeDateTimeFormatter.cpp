@@ -74,8 +74,10 @@ void Run() {
     }
 
     std::int32_t status = 0;
-    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status) == nullptr);
-    Require(status == MissingResource);
+    auto* opened = ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status);
+    Require(opened != nullptr && status <= 0);
+    ureldatefmt_close_nid_postfix(opened);
+    RequireInvalidHandle([&] { ureldatefmt_close_nid_postfix(opened); });
 }
 
 }
@@ -141,12 +143,14 @@ void Run() {
             (status == IllegalArgument || status == MissingResource));
 
     status = 0;
-    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 301, &status) == nullptr &&
-            (status == IllegalArgument || status == MissingResource));
+    auto* unknownContext = ureldatefmt_open_nid_postfix("en", nullptr, 0, 301, &status);
+    Require(unknownContext != nullptr && status <= 0);
+    ureldatefmt_close_nid_postfix(unknownContext);
 
     status = 0;
-    Require(ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, CapitalizationBeginningOfSentence, &status) == nullptr);
-    Require(status == MissingResource);
+    auto* sentence = ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, CapitalizationBeginningOfSentence, &status);
+    Require(sentence != nullptr && status <= 0);
+    ureldatefmt_close_nid_postfix(sentence);
 
     char oversizedLocale[300]{};
     std::memset(oversizedLocale, 'a', sizeof(oversizedLocale) - 1);

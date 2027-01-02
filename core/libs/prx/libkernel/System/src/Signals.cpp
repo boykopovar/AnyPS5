@@ -33,6 +33,7 @@
 #include <thread>
 #include <unordered_map>
 #ifdef __APPLE__
+#include <pthread/introspection.h>
 #include <typeinfo>
 #endif
 #ifndef _WIN32
@@ -91,6 +92,21 @@ ThreadSignals& CurrentSignals() {
     if (currentSignals == nullptr) currentSignals = CreateThreadSignals();
     return *currentSignals;
 }
+#ifdef __APPLE__
+void AllocateThreadLocals() {
+    __asm__ __volatile__("" : : "r"(&currentSignals) : "memory");
+}
+std::atomic<pthread_introspection_hook_t> previousThreadHook{nullptr};
+void OnThreadEvent(unsigned int event, pthread_t thread, void* address, std::size_t size) {
+    if (event == PTHREAD_INTROSPECTION_THREAD_START) AllocateThreadLocals();
+    if (const auto previous = previousThreadHook.load()) previous(event, thread, address, size);
+}
+[[maybe_unused]] const bool threadHookInstalled = [] {
+    AllocateThreadLocals();
+    previousThreadHook.store(pthread_introspection_hook_install(OnThreadEvent));
+    return true;
+}();
+#endif
 constexpr std::uint64_t HoldCount = 0xffffffffu;
 thread_local std::uint32_t holdReleases[MaxSignal + 1]{};
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
@@ -586,6 +602,9 @@ bool Install(int guest, const GuestSigaction& action) {
         static_cast<void>(CurrentSignals());
     }
 #endif
+#ifdef __linux__
+    if (hostHandler == Dispatch && native == SIGSEGV) InstallPastObjectDelivery();
+#endif
     if (std::signal(native, hostHandler) == SIG_ERR) {
         handlers[guest].store(previous);
         return false;
@@ -702,7 +721,7 @@ bool FillSiginfo(GuestSiginfo* info, int guest, const QueuedSignal& entry) {
     return GuestCopyOut_nid_no_patch(info, &local, sizeof(local));
 }
 
-void WaitForDeliverableSignal(const GuestSignalSet* returnMask = nullptr, std::optional<GuestSignalSet>* contextMask = nullptr) {
+void WaitForDeliverableSignal(bool cancellable, const GuestSignalSet* returnMask = nullptr, std::optional<GuestSignalSet>* contextMask = nullptr) {
     auto& pending = Pending();
     for (;;) {
         int guest = 0;
@@ -713,7 +732,9 @@ void WaitForDeliverableSignal(const GuestSignalSet* returnMask = nullptr, std::o
             const bool taken = TakePendingUnblockedLocked(&guest, &entry);
             registered.unlock();
             if (!taken) {
-                pending.changed.Wait(lock);
+                if (cancellable && ThreadCancel::Requested()) return;
+                if (cancellable) ThreadCancel::Wait(pending.changed, lock, std::nullopt);
+                else pending.changed.Wait(lock);
                 continue;
             }
         }
@@ -1162,7 +1183,7 @@ bool RemoveValueSignalLocked(int guest, std::uint64_t ticket) {
     const auto found = std::find_if(queued.begin(), queued.end(), [ticket](const QueuedSignal& entry) { return entry.ticket == ticket; });
     if (found == queued.end()) return false;
     queued.erase(found);
-    if (queued.empty()) pending.words[SignalWord(guest)].fetch_and(~SignalBit(guest), std::memory_order_relaxed);
+    ClearPendingBitIfDrainedLocked(guest);
     return true;
 }
 
@@ -1283,6 +1304,10 @@ void RaiseBrokenPipeSignal_nid_no_patch() {
 
 bool SiginfoFaultHandlerInstalled(int guest) {
     return guest >= 1 && guest <= MaxSignal && siginfoHandlers[guest].load() > 1 && !SignalBlocked(guest);
+}
+
+bool PlainFaultHandlerInstalled(int guest) {
+    return guest >= 1 && guest <= MaxSignal && reinterpret_cast<std::uintptr_t>(handlers[guest].load()) > 1 && !SignalBlocked(guest);
 }
 
 void RunSiginfoFaultHandler(int guest, std::int32_t code, std::uintptr_t address, std::uint32_t trap, void* ucontext) {
@@ -1531,12 +1556,14 @@ int APS5_VABI sigwait_nid_postfix(const GuestSignalSet* set, int* received) {
 }
 
 int APS5_VABI pause_nid_postfix(void) {
-    WaitForDeliverableSignal();
+    ThreadCancel::Check();
+    WaitForDeliverableSignal(true);
+    ThreadCancel::Check();
     *__error_nid_postfix() = GuestEintr;
     return -1;
 }
 
-int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
+static int SuspendWithMask(const GuestSignalSet* set, bool cancellable) {
     GuestSignalSet requested{};
     if (set == nullptr || !GuestCopyIn_nid_no_patch(&requested, set, sizeof(requested))) {
         *__error_nid_postfix() = 14;
@@ -1554,7 +1581,7 @@ int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
     }
     std::optional<GuestSignalSet> contextMask;
     try {
-        if (!DeliverHeldRaise(self)) WaitForDeliverableSignal(&interrupted, &contextMask);
+        if (!DeliverHeldRaise(self)) WaitForDeliverableSignal(cancellable, &interrupted, &contextMask);
     } catch (...) {
         std::lock_guard lock(registration);
         for (int word = 0; word < 4; ++word) self.blocked[word].store(previous.bits[word]);
@@ -1567,8 +1594,16 @@ int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
     return -1;
 }
 
+int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
+    ThreadCancel::Check();
+    if (set == nullptr) GuestFault_nid_no_patch(__func__);
+    const int result = SuspendWithMask(set, true);
+    ThreadCancel::Check();
+    return result;
+}
+
 int APS5_VABI _sigsuspend_nid_postfix(const GuestSignalSet* set) {
-    return sigsuspend_nid_postfix(set);
+    return SuspendWithMask(set, false);
 }
 
 constexpr std::uintptr_t GuestSigHold = 3;

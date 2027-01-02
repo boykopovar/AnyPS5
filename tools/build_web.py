@@ -15,7 +15,7 @@ import time
 import urllib.request
 import zipfile
 
-from package_release import WEB_FILES
+from package_release import MAX_WEB_ARCHIVE_BYTES, MAX_WEB_EXPANDED_BYTES, WEB_FILES
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_EXPANDED_BYTES = 512 * 1024 * 1024
@@ -137,7 +137,7 @@ def publish_libraries(output, release=None):
             release = load_release(response)
     release = release_metadata(release)
     tag = release["tag_name"]
-    if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", tag):
+    if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", tag) or tag.endswith("."):
         raise ValueError("Invalid release tag")
     manifest = {"tag": tag, "url": release["html_url"], "platforms": {}}
     assets = library_assets(release)
@@ -176,8 +176,8 @@ def publish_libraries(output, release=None):
                     parts = file.filename.removesuffix("/").split("/")
                     if (file.orig_filename != file.filename or not file.filename.startswith("libs/")
                             or any(ord(char) < 32 or char in '\\<>:"|?*' for char in file.filename)
-                            or any(part in ("..", ".", "") or part.endswith((".", " "))
-                                   or re.match(r"(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(?:\.|$)", part, re.IGNORECASE)
+                            or any(part in ("..", ".", "") or len(part.encode("utf-8")) > 255 or part.endswith((".", " "))
+                                   or re.match(r"(?:con|conin\$|conout\$|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]) *(?:\.|$)", part, re.IGNORECASE)
                                    for part in parts)):
                         raise ValueError("Invalid library archive layout")
                     name = file.filename.rstrip("/").lower()
@@ -230,7 +230,7 @@ def publish_release(output):
     matches = [asset for asset in release["assets"] if asset["name"] == name]
     if len(matches) != 1:
         raise ValueError(f"Missing or ambiguous release asset: {name}; publish a release with the web converter")
-    asset = asset_metadata(matches[0], 128 * 1024 * 1024)
+    asset = asset_metadata(matches[0], MAX_WEB_ARCHIVE_BYTES)
     library_assets(release)
     with request(asset["browser_download_url"]) as response:
         data = response.read(asset["size"] + 1)
@@ -252,7 +252,7 @@ def publish_release(output):
             files = archive.infolist()
             if any(file.flag_bits & 1 for file in files):
                 raise ValueError(f"Encrypted release archive {asset['name']} is not supported")
-            if any(file.file_size == 0 for file in files) or sum(file.file_size for file in files) > 128 * 1024 * 1024:
+            if any(file.file_size == 0 for file in files) or sum(file.file_size for file in files) > MAX_WEB_EXPANDED_BYTES:
                 raise ValueError("Invalid expanded web release archive size")
             filenames = {file.filename for file in files}
             if len(files) != len(filenames) or "web-release.json" not in filenames:

@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceKernelGetPageTableStats]
+
+- [sceKernelGetPageTableStats](../../../core/libs/prx/libkernel/DirectMemory/Export.cpp) (libkernel) reports 8192 entries on each side and counts them as a PS5 (firmware 13.60) counted them for a payload process: a cpu entry for each 2 MiB granule that holds a committed mapping, whatever its protection, and a gpu entry for each 1 GiB region that holds a GPU-accessible mapping, plus one for each 2 MiB granule of such a mapping that is not a whole granule of direct memory at a 2 MiB-aligned address. A shared granule or region counts once, reservations do not count. The first GPU mapping also takes three gpu entries and one cpu entry that stay after it is unmapped; a protection change that gives GPU access counts as one here, not measured. Entries that console holds before the first call are not modelled, and only ranges whose protection is recorded here count. A null or unwritable output calls `GuestFault_nid_no_patch`, as the console faults. PPSA30601 calls it at start-up (#4067)

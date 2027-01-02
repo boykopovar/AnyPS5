@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <functional>
 #include <iostream>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -61,6 +62,9 @@ constexpr const char* Names[Checked] = {
 std::uint64_t WorkgroupBytes(std::span<const std::uint32_t> words) {
     std::unordered_map<std::uint32_t, std::span<const std::uint32_t>> types;
     std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    std::unordered_map<std::uint32_t, std::uint32_t> arrayStrides;
+    std::unordered_map<std::uint64_t, std::uint32_t> memberOffsets;
+    std::set<std::uint32_t> blocks;
     std::vector<std::uint32_t> pointers;
     for (std::size_t at = 5; at < words.size();) {
         const auto count = words[at] >> 16u;
@@ -69,6 +73,11 @@ std::uint64_t WorkgroupBytes(std::span<const std::uint32_t> words) {
         const auto opcode = instruction[0] & 0xffffu;
         if (opcode == OpTypeInt || opcode == OpTypeFloat || opcode == OpTypeVector || opcode == OpTypeArray || opcode == OpTypeStruct || opcode == OpTypePointer) types[instruction[1]] = instruction;
         if (opcode == OpConstant) constants[instruction[2]] = instruction[3];
+        if (opcode == spv::OpDecorate && count >= 3u && instruction[2] == spv::DecorationBlock) blocks.insert(instruction[1]);
+        if (opcode == spv::OpDecorate && count >= 4u && instruction[2] == spv::DecorationArrayStride) arrayStrides[instruction[1]] = instruction[3];
+        if (opcode == spv::OpMemberDecorate && count >= 5u && instruction[3] == spv::DecorationOffset) {
+            memberOffsets[(static_cast<std::uint64_t>(instruction[1]) << 32u) | instruction[2]] = instruction[4];
+        }
         if (opcode == OpVariable && instruction[3] == StorageClassWorkgroup) pointers.push_back(instruction[1]);
         at += count;
     }
@@ -85,9 +94,19 @@ std::uint64_t WorkgroupBytes(std::span<const std::uint32_t> words) {
         case OpTypeArray: {
             const auto length = constants.find(definition[3]);
             Require(length != constants.end(), "lds beyond the device limit: a Workgroup array has a length that is not a constant");
-            return size(definition[2]) * length->second;
+            const auto stride = arrayStrides.contains(id) ? static_cast<std::uint64_t>(arrayStrides.at(id)) : size(definition[2]);
+            return stride * length->second;
         }
         case OpTypeStruct: {
+            if (blocks.contains(id)) {
+                std::uint64_t maxEnd = 0;
+                for (std::uint32_t member = 0; member < definition.size() - 2u; ++member) {
+                    const auto key = (static_cast<std::uint64_t>(id) << 32u) | member;
+                    const auto offset = memberOffsets.contains(key) ? static_cast<std::uint64_t>(memberOffsets.at(key)) : std::uint64_t{0};
+                    maxEnd = std::max(maxEnd, offset + size(definition[2u + member]));
+                }
+                return maxEnd;
+            }
             std::uint64_t bytes = 0;
             for (const auto member : definition.subspan(2)) bytes += size(member);
             return bytes;
@@ -96,13 +115,21 @@ std::uint64_t WorkgroupBytes(std::span<const std::uint32_t> words) {
             throw std::runtime_error("lds beyond the device limit: a Workgroup variable has a type the test does not size");
         }
     };
+    bool hasBlock = false;
     std::uint64_t total = 0;
+    std::uint64_t maxEnd = 0;
     for (const auto pointer : pointers) {
         const auto type = types.find(pointer);
         Require(type != types.end() && (type->second[0] & 0xffffu) == OpTypePointer, "lds beyond the device limit: a Workgroup variable is not a pointer");
-        total += size(type->second[3]);
+        const auto pointeeId = type->second[3];
+        if (blocks.contains(pointeeId)) {
+            hasBlock = true;
+            maxEnd = std::max(maxEnd, size(pointeeId));
+        } else {
+            total += size(pointeeId);
+        }
     }
-    return total;
+    return hasBlock ? maxEnd : total;
 }
 
 ShaderRecompiler::RecompileResult Compile(std::uint32_t waveSize, std::uint32_t ldsBytes, const ShaderRecompiler::SpirvTarget& target) {
@@ -138,7 +165,9 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
     Require(within.workgroupMemoryDwords == 0u, "lds beyond the device limit " + run + ": LDS below the device limit left workgroup memory");
     fits(within, "LDS below the device limit");
     const auto atLimit = Compile(waveSize, limit, target);
-    Require(atLimit.workgroupMemoryDwords == limit / 4u + 2u, "lds beyond the device limit " + run + ": LDS at the device limit gave " + std::to_string(atLimit.workgroupMemoryDwords) + " device memory dwords per workgroup");
+    const bool narrowSubgroupReserve = target.subgroupSize > 1u && target.subgroupSize < 32u && Threads > target.subgroupSize && Threads <= waveSize;
+    const auto expectedAtLimit = target.sharedInt64Atomics && !narrowSubgroupReserve ? 0u : limit / 4u + 2u;
+    Require(atLimit.workgroupMemoryDwords == expectedAtLimit, "lds beyond the device limit " + run + ": LDS at the device limit gave " + std::to_string(atLimit.workgroupMemoryDwords) + " device memory dwords per workgroup");
     fits(atLimit, "LDS at the device limit");
     const auto bytes = limit + AboveLimitBytes;
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {

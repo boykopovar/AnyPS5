@@ -2,7 +2,7 @@
 
 ## change [Wide-character conversions]
 
-- [Wide-character conversions](../../../core/libs/prx/libc/src/Multibyte.cpp) (libc) - The wide `wcsto*` functions parse the ASCII prefix of the guest string, as the C locale accepts only ASCII white space and digits. The multibyte conversions follow the C locale of the console's `libSceLibcInternal.sprx`: UTF-8 of at most three bytes, so `_Getmbcurmax` returns 3, overlong forms and encoded surrogates decode, and four-byte forms are invalid. `__mb_cur_max` stays 1 like the console's variable, 1 in PS5 firmware 13.60's module. `___mb_cur_max`, which no 13.60 system module exports, also returns 1, unverified: it is FreeBSD's `MB_CUR_MAX`, which C requires to be at least the longest multibyte character of the locale, but `wctomb` and `wcrtomb` write up to three bytes here, so 1 disagrees with them and with `_Getmbcurmax`. Other locales are not supported. Closes when: a separate change makes `___mb_cur_max` return `LocaleMaxLength`, as `_Getmbcurmax` does
+- [Wide-character conversions](../../../core/libs/prx/libc/src/Multibyte.cpp) (libc) - The wide `wcsto*` functions parse the ASCII prefix of the guest string, as the C locale accepts only ASCII white space and digits. The multibyte conversions follow the C locale of the console's `libSceLibcInternal.sprx`: UTF-8 of at most three bytes, so `_Getmbcurmax` returns 3, overlong forms and encoded surrogates decode, and four-byte forms are invalid. `__mb_cur_max` stays 1 like the console's variable, 1 in PS5 firmware 13.60's module. `___mb_cur_max`, FreeBSD's `MB_CUR_MAX`, returns 3 as `_Getmbcurmax` does; no 13.60 system module exports it, so its value is unverified. Other locales are not supported.
 
 ## add Functional
 

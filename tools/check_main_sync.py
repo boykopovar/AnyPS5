@@ -11,7 +11,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import base_ref
 
-PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
+MERGE_PULL_REQUEST = re.compile(r"^Merge pull request #(\d+)(?:\s|$)")
+SQUASH_PULL_REQUEST = re.compile(r"\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
 PATHSPEC_CHUNK = 200
 PATHSPEC_CHARS = 24000
@@ -46,6 +47,15 @@ def git(repo, *args, check=True):
 
 def lines(repo, *args):
     return [line for line in git(repo, *args).stdout.splitlines() if line]
+
+
+def log_records(repo, *args):
+    fields = git(repo, *args).stdout.split("\0")
+    if fields and not fields[-1]:
+        fields.pop()
+    if len(fields) % 3:
+        raise RuntimeError(f"{repo}: malformed NUL-delimited git log output")
+    return [tuple(fields[index:index + 3]) for index in range(0, len(fields), 3)]
 
 
 def names(repo, *args):
@@ -118,18 +128,21 @@ def merged_pull_requests(repo, mergebase, base, paths):
     found = {}
     if not paths:
         return found
-    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--")
+    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "-z", "--first-parent", "--no-renames",
+           "--format=%H%x00%h%x00%s", f"{mergebase}..{base}", "--")
     touched = set()
     for chunk in pathspec_chunks(paths, ["git", "-C", str(repo), *log]):
-        touched.update(lines(repo, *log, *chunk))
-    for line in lines(repo, *log):
-        match = PULL_REQUEST.search(line)
-        if match and line in touched:
-            found[int(match.group(1) or match.group(2))] = line.split(" ", 1)[0]
+        touched.update(revision for revision, _, _ in log_records(repo, *log, *chunk))
+    for revision, commit, subject in log_records(repo, *log):
+        if revision not in touched:
+            continue
+        match = MERGE_PULL_REQUEST.match(subject) or SQUASH_PULL_REQUEST.search(subject)
+        if match:
+            found[int(match.group(1))] = commit
     return found
 
 
-def report(repo, base, head):
+def report(repo, base, head, base_name=None):
     repo = git(repo, "rev-parse", "--show-toplevel").stdout.removesuffix("\n")
     found = git(repo, "merge-base", base, head, check=False)
     if found.returncode == 1:
@@ -143,7 +156,7 @@ def report(repo, base, head):
     theirs = set(names(repo, "diff", "-z", "--name-only", "--no-renames", mergebase, base, "--"))
     shared = sorted(mine & theirs)
     return {
-        "base": base,
+        "base": base_name or base,
         "head": head,
         "mergebase": mergebase,
         "behind": behind,
@@ -215,11 +228,12 @@ def main(argv=None):
                 parser.error("--fetch needs a remote-tracking base such as upstream/main")
             git(args.repo, "fetch", "--quiet", "--no-recurse-submodules", "--refmap=", "--", remote,
                 f"+refs/heads/{branch}:refs/remotes/{ref}")
+            return f"refs/remotes/{ref}"
 
         fetched_base = None
         if args.fetch:
             if args.base:
-                fetch(args.base)
+                fetched_base = fetch(args.base)
             else:
                 remotes = set(lines(args.repo, "remote"))
                 target_remote = "upstream" if "upstream" in remotes else ("origin" if "origin" in remotes else None)
@@ -239,8 +253,8 @@ def main(argv=None):
                                 last_error = f"{args.repo}: git fetch --quiet failed: {result.stderr.strip()}"
                     if fetched_base is None:
                         raise RuntimeError(last_error or f"{args.repo}: cannot fetch default base branch from {target_remote}")
-        base = resolve_base(args.repo, args.base or fetched_base)
-        data = report(args.repo, base, args.head)
+        base = resolve_base(args.repo, fetched_base if args.fetch else (args.base or fetched_base))
+        data = report(args.repo, base, args.head, args.base or fetched_base)
     except (RuntimeError, OSError) as error:
         parser.error(str(error))
     write_stdout((json.dumps(data, ensure_ascii=True) if args.json else render(data)) + "\n")

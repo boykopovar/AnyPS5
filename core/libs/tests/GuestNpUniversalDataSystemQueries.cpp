@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <atomic>
 #include <thread>
@@ -254,8 +255,49 @@ int main() {
     errno = EBUSY;
     CHECK(sceNpUniversalDataSystemCreateHandle(reinterpret_cast<int*>(std::uintptr_t{0x10})) == invalidArgument);
     CHECK(errno == EBUSY);
+    int secondHandle = -1;
+    CHECK(sceNpUniversalDataSystemCreateHandle(&secondHandle) == 0 && secondHandle != -1 && secondHandle != udsHandle);
+    constexpr int invalidHandle = static_cast<int>(0x80553106u);
     CHECK(sceNpUniversalDataSystemDestroyHandle(udsHandle) == 0);
+    CHECK(sceNpUniversalDataSystemDestroyHandle(udsHandle) == invalidHandle);
     CHECK(sceNpUniversalDataSystemAbortHandle(udsHandle) == 0);
+    int thirdHandle = -1;
+    CHECK(sceNpUniversalDataSystemCreateHandle(&thirdHandle) == 0 && thirdHandle != udsHandle && thirdHandle != secondHandle);
+    CHECK(sceNpUniversalDataSystemDestroyHandle(udsHandle) == invalidHandle);
+    CHECK(sceNpUniversalDataSystemDestroyHandle(secondHandle) == 0);
+    CHECK(sceNpUniversalDataSystemDestroyHandle(thirdHandle) == 0);
+    CHECK(sceNpUniversalDataSystemDestroyHandle(thirdHandle) == invalidHandle);
+    for (const int neverCreated : {-1, 0, 0x7FFFFFFF}) {
+        CHECK(sceNpUniversalDataSystemDestroyHandle(neverCreated) == invalidHandle);
+    }
+    {
+        constexpr std::size_t threadCount = 4;
+        constexpr std::size_t handlesPerThread = 64;
+        std::vector<int> created(threadCount * handlesPerThread, -1);
+        std::atomic<int> destroyed{0};
+        std::vector<std::thread> workers;
+        for (std::size_t worker = 0; worker < threadCount; ++worker) {
+            workers.emplace_back([&created, worker] {
+                for (std::size_t index = 0; index < handlesPerThread; ++index) {
+                    CHECK(sceNpUniversalDataSystemCreateHandle(&created[worker * handlesPerThread + index]) == 0);
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        CHECK(std::set<int>(created.begin(), created.end()).size() == created.size());
+        workers.clear();
+        for (std::size_t worker = 0; worker < threadCount; ++worker) {
+            workers.emplace_back([&created, &destroyed, invalidHandle] {
+                for (const int handle : created) {
+                    const int result = sceNpUniversalDataSystemDestroyHandle(handle);
+                    CHECK(result == 0 || result == invalidHandle);
+                    if (result == 0) ++destroyed;
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        CHECK(destroyed.load() == static_cast<int>(created.size()));
+    }
 
     NpUniversalDataSystemEventPropertyArray* array = nullptr;
     CHECK(sceNpUniversalDataSystemCreateEventPropertyArray(&array) == 0 && array != nullptr);

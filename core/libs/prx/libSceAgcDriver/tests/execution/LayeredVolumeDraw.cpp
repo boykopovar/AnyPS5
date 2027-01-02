@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "LayeredMeshProgram.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -27,18 +28,12 @@
 #include <string>
 #include <vector>
 
-namespace AgcDriver {
-
-struct VulkanDeviceTestAccess {
-    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
-};
-
-}
-
 namespace {
 
 using AgcDriver::Graphics::ColorTileMode;
 using AgcDriver::Graphics::Require;
+using LayeredMeshProgram::GeometryCode;
+using LayeredMeshProgram::Subgroup;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Width = 99;
@@ -53,23 +48,6 @@ constexpr std::uint32_t ShaderViewportIndexLayerCapability = 5254;
 
 alignas(256) constexpr std::array<std::uint32_t, 10> VertexCode{
     0xe0382000, 0x80000005, 0xe030201c, 0x80000405, 0xbf8c3f70, 0xf80000cf, 0x03020100, 0xf80008d4, 0x00040000, 0xbf810000,
-};
-
-alignas(256) constexpr std::array<std::uint32_t, 106> GeometryCode{
-    0x8f6a9003, 0x94fe6ac1, 0xbf88000b, 0xd7650006, 0x000100c1, 0xd7660006, 0x00020cc1, 0x93ebff03,
-    0x00040018, 0xd7460006, 0x04190c6b, 0x340c0c82, 0xd8340000, 0x00000506, 0xbf8cc07f, 0xbefe04c1,
-    0xbf8a0000, 0x938dff02, 0x00090016, 0x9382ff03, 0x00040018, 0x938cff03, 0x00080008, 0xd7650009,
-    0x000100c1, 0xd7660009, 0x000212c1, 0xd746000a, 0x04250c02, 0x7da8120c, 0xbf88002e, 0x361600ff,
-    0x0000ffff, 0x2c180090, 0x361a02ff, 0x0000ffff, 0xd8d80000, 0x0b00000b, 0xd8d80000, 0x0c00000c,
-    0xd8d80000, 0x0d00000d, 0xbf8cc07f, 0xe0382000, 0x8002100b, 0xe0382010, 0x8002140b, 0xe0382000,
-    0x8002180c, 0xe0382010, 0x80021c0c, 0xe0382000, 0x8002200d, 0xe0382010, 0x8002240d, 0x161c1483,
-    0x161e14ff, 0x00000060, 0xbf8c3f70, 0xdb7c0400, 0x0000100f, 0xdb7c0410, 0x0000140f, 0xdb7c0420,
-    0x0000180f, 0xdb7c0430, 0x00001c0f, 0xdb7c0440, 0x0000200f, 0xdb7c0450, 0x0000240f, 0x4a501c81,
-    0x4a521c82, 0x3450508a, 0x34525294, 0xd772002a, 0x04a6510e, 0xbf8cc07f, 0xbefe04c1, 0xbf8a0000,
-    0x930e830d, 0xbf078002, 0xbf850003, 0x8f0f8c0d, 0x887c0f0e, 0xbf900009, 0x7da8140d, 0xbf880002,
-    0xf8000941, 0x0000002a, 0xbefe04c1, 0x7da8140e, 0xbf88000c, 0x34561485, 0xdbfc0400, 0x2c00002b,
-    0xdbfc0410, 0x3000002b, 0xbf8cc07f, 0xf80000cf, 0x2f2e2d2c, 0xf80008d4, 0x00330000, 0xf800020f,
-    0x33323130, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 4> PixelCode{
@@ -102,8 +80,6 @@ struct Vertex {
 };
 
 alignas(256) std::array<Vertex, 6 * Layers> Vertices{};
-
-constexpr ShaderRecompiler::MeshConfiguration Subgroup{4u, 4u, 12u, 12u, 4u, 64u, 1024u, 0u, 4u};
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
@@ -195,9 +171,10 @@ void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget
     if (mesh) {
         for (const auto required : {ShaderRecompiler::PipelineSpecialization::MeshLayerBase, ShaderRecompiler::PipelineSpecialization::MeshLayerCount}) {
             bool found = false;
-            for (std::size_t at = 5; at < geometryResult.spirv.size();) {
-                const auto length = geometryResult.spirv[at] >> 16u;
-                if ((geometryResult.spirv[at] & 0xffffu) == 71u && length == 4u && geometryResult.spirv[at + 2u] == 1u && geometryResult.spirv[at + 3u] == required) found = true;
+            const auto words = geometryResult.spirv.Words();
+            for (std::size_t at = 5; at < words.size();) {
+                const auto length = words[at] >> 16u;
+                if ((words[at] & 0xffffu) == 71u && length == 4u && words[at + 2u] == 1u && words[at + 3u] == required) found = true;
                 at += length;
             }
             Require(found, "mesh layer specialization was frozen: " + std::to_string(required));
@@ -221,8 +198,17 @@ void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget
         target,
         PixelPushLayout(geometryPush, target)
     };
+    if (mesh) fragment.graphics = geometry.graphics;
     fragment.useCache = false;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    if (mesh) {
+        Require((pixelResult.meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) == layerField, "a pixel shader behind a mesh program takes Layer from a location exactly when it reads Layer");
+        if (layerField) {
+            geometry.graphics->meshLayerLocation = pixelResult.meshLayerLocation;
+            geometryResult = ShaderRecompiler::Recompile(geometry);
+            Require(geometryResult.meshLayerLocation == pixelResult.meshLayerLocation && geometryResult.pushConstants.size() == geometryPush, "pairing the mesh program with its pixel shader's Layer location changed it");
+        }
+    }
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {stage, &geometryResult, 0},
         {ShaderStage::Fragment, &pixelResult, PixelPushOffset(geometryPush, target)}
@@ -247,7 +233,7 @@ void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget
     state.blends = {state.blend};
     state.blendConstants = {};
     if (mesh) {
-        Require(DeclaresLayer(geometryResult.spirv), "the mesh program declares no Layer output");
+        Require(DeclaresLayer(geometryResult.spirv.Words()), "the mesh program declares no Layer output");
         if (!executeMesh) return;
     }
     if (mesh) {
@@ -426,8 +412,8 @@ int main(int argc, char** argv) {
             MipTargets(*device);
             return 0;
         }
-        if (meshExecution && (!target.mesh.has_value() || (target.subgroupSize != 32u && target.subgroupSize != 64u))) {
-            std::puts("skipped, mesh execution requires a supported 32- or 64-lane host subgroup layout");
+        if (meshExecution && !target.mesh.has_value()) {
+            std::puts("skipped, the device has no usable mesh shader support");
             return VulkanTestSkipped;
         }
         std::printf("graphics pipeline libraries: %s\n", device->GraphicsPipelineLibraries() ? "enabled" : "disabled");

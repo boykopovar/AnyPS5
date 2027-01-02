@@ -2,6 +2,7 @@
 #include "Optimization/SrtWalker/SrtDescriptorEvaluation.hpp"
 #include "Optimization/SrtWalker/SrtAddressArithmetic.hpp"
 #include "Optimization/SrtWalker/SrtEvaluator.hpp"
+#include "Optimization/SrtWalker/SrtFloatArithmetic.hpp"
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -190,6 +191,14 @@ private:
                 }
                 return fail();
             }
+            case IrOpcode::CompositeExtractU32x4: {
+                if (value.ArgumentCount() < 2) return malformedFail();
+                const TNode index = value.Argument(1);
+                const TNode source = value.Argument(0);
+                if (!index.Valid() || !index.HasImmediate() || index.Type() != IrType::U32 || index.ImmediateBits() >= 4u) return fail();
+                if (!source.Valid() || source.Opcode() != IrOpcode::CompositeConstructU32x4 || source.ArgumentCount() != 4u) return fail();
+                return compile(source.Argument(static_cast<std::uint32_t>(index.ImmediateBits())), context, depth + 1);
+            }
             case IrOpcode::CompositeConstructU64: return operation(Op::ConstructU64, value, context, depth, 2);
             case IrOpcode::ReadConst: {
                 if (value.ArgumentCount() < 2) return malformedFail();
@@ -243,6 +252,8 @@ private:
             case IrOpcode::IMul64: return operation(Op::IMul64, value, context, depth, 2);
             case IrOpcode::SMin32: return operation(Op::SMin32, value, context, depth, 2);
             case IrOpcode::UMin32: return operation(Op::UMin32, value, context, depth, 2);
+            case IrOpcode::SMax32: return operation(Op::SMax32, value, context, depth, 2);
+            case IrOpcode::UMax32: return operation(Op::UMax32, value, context, depth, 2);
             case IrOpcode::ConvertF32U32: return operation(Op::ConvertF32U32, value, context, depth, 1);
             case IrOpcode::ConvertU32F32: return operation(Op::ConvertU32F32, value, context, depth, 1);
             case IrOpcode::ConvertS32F32: return operation(Op::ConvertS32F32, value, context, depth, 1);
@@ -253,11 +264,15 @@ private:
             case IrOpcode::FPOrdGreaterThanEqual32: return operation(Op::FPOrdGreaterThanEqual32, value, context, depth, 2);
             case IrOpcode::FPUnordLessThanEqual32: return operation(Op::FPUnordLessThanEqual32, value, context, depth, 2);
             case IrOpcode::FPUnordGreaterThanEqual32: return operation(Op::FPUnordGreaterThanEqual32, value, context, depth, 2);
+            case IrOpcode::NanPropagateF32: return operation(Op::NanPropagateF32, value, context, depth, 6);
             case IrOpcode::BitwiseAnd32: return operation(Op::BitwiseAnd32, value, context, depth, 2);
             case IrOpcode::BitwiseAnd64: return operation(Op::BitwiseAnd64, value, context, depth, 2);
             case IrOpcode::BitwiseOr32: return operation(Op::BitwiseOr32, value, context, depth, 2);
             case IrOpcode::BitwiseXor32: return operation(Op::BitwiseXor32, value, context, depth, 2);
             case IrOpcode::BitwiseNot32: return operation(Op::BitwiseNot32, value, context, depth, 1);
+            case IrOpcode::BitCount32: return operation(Op::BitCount32, value, context, depth, 1);
+            case IrOpcode::FindILsb32: return operation(Op::FindILsb32, value, context, depth, 1);
+            case IrOpcode::FindUMsb32: return operation(Op::FindUMsb32, value, context, depth, 1);
             case IrOpcode::ShiftLeftLogical32: return operation(Op::ShiftLeftLogical32, value, context, depth, 2);
             case IrOpcode::ShiftLeftLogical64: return operation(Op::ShiftLeftLogical64, value, context, depth, 2);
             case IrOpcode::ShiftRightLogical32: return operation(Op::ShiftRightLogical32, value, context, depth, 2);
@@ -275,6 +290,7 @@ private:
             case IrOpcode::SLessThan32: return operation(Op::SLessThan32, value, context, depth, 2);
             case IrOpcode::ULessThan32: return operation(Op::ULessThan32, value, context, depth, 2);
             case IrOpcode::UGreaterThan32: return operation(Op::UGreaterThan32, value, context, depth, 2);
+            case IrOpcode::UGreaterThanEqual32: return operation(Op::UGreaterThanEqual32, value, context, depth, 2);
             case IrOpcode::LogicalAnd: return operation(Op::LogicalAnd, value, context, depth, 2);
             case IrOpcode::LogicalOr: return operation(Op::LogicalOr, value, context, depth, 2);
             case IrOpcode::LogicalXor: return operation(Op::LogicalXor, value, context, depth, 2);
@@ -396,7 +412,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         result = lhs < rhs ? 1u : 0u;
         return true;
     }
-    std::array<std::uint64_t, 5> operand{};
+    std::array<std::uint64_t, 6> operand{};
     std::int32_t origin = -1;
     const bool addressCone = node.op == Op::Read || node.op == Op::ReadConstBuffer;
     for (std::uint8_t index = 0; index < node.argumentCount; ++index) {
@@ -432,15 +448,14 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
             std::uint64_t address = 0;
             if (node.op == Op::ReadConstBuffer) {
                 const auto records = d;
-                const auto byteOffset = static_cast<std::uint64_t>(immediate) + static_cast<std::uint32_t>(c);
-                const auto aligned = byteOffset & ~std::uint64_t {3};
+                const auto byteOffset = static_cast<std::uint64_t>(immediate & ~std::int64_t {3}) + (static_cast<std::uint32_t>(c) & ~3u);
                 const auto stride = (static_cast<std::uint32_t>(b) >> 16u) & 0x3fffu;
                 const auto size = stride == 0u ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(records)) : static_cast<std::uint64_t>(stride) * static_cast<std::uint32_t>(records);
-                if (aligned > size || size - aligned < sizeof(std::uint32_t)) {
+                if (byteOffset > size || size - byteOffset < sizeof(std::uint32_t)) {
                     result = 0;
                     return true;
                 }
-                address = ((base & ~std::uint64_t {3}) + byteOffset) & ~std::uint64_t {3};
+                address = (base & ~std::uint64_t {3}) + byteOffset;
             } else {
                 const auto relative = (immediate & ~std::int64_t {3}) + static_cast<std::int64_t>(static_cast<std::uint32_t>(c) & ~3u);
                 if (!AddSignedAddress(base & ~std::uint64_t {3}, relative, address)) return false;
@@ -496,6 +511,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::FPOrdGreaterThanEqual32: result = float32(a) >= float32(b) ? 1u : 0u; return true;
         case Op::FPUnordLessThanEqual32: result = !(float32(a) > float32(b)) ? 1u : 0u; return true;
         case Op::FPUnordGreaterThanEqual32: result = !(float32(a) < float32(b)) ? 1u : 0u; return true;
+        case Op::NanPropagateF32: result = PropagateNanF32(operand); return true;
         case Op::IAdd32: result = static_cast<std::uint32_t>(a + b); return true;
         case Op::IAdd64: result = a + b; return true;
         case Op::ISub32: result = static_cast<std::uint32_t>(a - b); return true;
@@ -504,11 +520,16 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::IMul64: result = a * b; return true;
         case Op::SMin32: result = static_cast<std::uint32_t>(std::min(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
         case Op::UMin32: result = std::min(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
+        case Op::SMax32: result = static_cast<std::uint32_t>(std::max(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)), std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)))); return true;
+        case Op::UMax32: result = std::max(static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b)); return true;
         case Op::BitwiseAnd32: result = static_cast<std::uint32_t>(a & b); return true;
         case Op::BitwiseAnd64: result = a & b; return true;
         case Op::BitwiseOr32: result = static_cast<std::uint32_t>(a | b); return true;
         case Op::BitwiseXor32: result = static_cast<std::uint32_t>(a ^ b); return true;
         case Op::BitwiseNot32: result = ~static_cast<std::uint32_t>(a); return true;
+        case Op::BitCount32: result = static_cast<std::uint32_t>(std::popcount(static_cast<std::uint32_t>(a))); return true;
+        case Op::FindILsb32: result = static_cast<std::uint32_t>(a) == 0u ? 0xffffffffu : static_cast<std::uint32_t>(std::countr_zero(static_cast<std::uint32_t>(a))); return true;
+        case Op::FindUMsb32: result = static_cast<std::uint32_t>(a) == 0u ? 0xffffffffu : static_cast<std::uint32_t>(31 - std::countl_zero(static_cast<std::uint32_t>(a))); return true;
         case Op::ShiftLeftLogical32: result = static_cast<std::uint32_t>(a) << (b & 31u); return true;
         case Op::ShiftLeftLogical64: result = a << (b & 63u); return true;
         case Op::ShiftRightLogical32: result = static_cast<std::uint32_t>(a) >> (b & 31u); return true;
@@ -553,6 +574,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
         case Op::IEqual32: result = static_cast<std::uint32_t>(a) == static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
         case Op::INotEqual32: result = static_cast<std::uint32_t>(a) != static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
         case Op::SLessThan32: result = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(a)) < std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(b)) ? 1u : 0u; return true;
+        case Op::UGreaterThanEqual32: result = static_cast<std::uint32_t>(a) >= static_cast<std::uint32_t>(b) ? 1u : 0u; return true;
         case Op::ULessThan32:
         case Op::UGreaterThan32: return false;
         case Op::LogicalAnd:

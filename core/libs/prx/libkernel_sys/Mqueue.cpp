@@ -1,9 +1,11 @@
+#include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "SceTypes.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel_sys/MqueueWait.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include <atomic>
@@ -153,7 +155,7 @@ auto FindQueueSlot(std::string_view name) {
 }
 
 int Fail(int error) {
-    *__error_nid_postfix() = error;
+    *__error_nid_no_patch() = error;
     return -1;
 }
 
@@ -202,37 +204,53 @@ const bool g_observerRegistered = [] {
     return true;
 }();
 
-struct QueueName {
-    std::array<char, NameBytes> storage{};
-    std::size_t length = 0;
-
-    std::string_view View() const {
-        return {storage.data(), length};
-    }
-};
-
-int CheckName(const char* path, QueueName& name) {
-    if (path == nullptr) return GuestEfault;
-    const std::size_t length = strnlen(path, NameBytes);
-    if (length == NameBytes) return GuestEnametoolong;
-    if (length > 0) std::memcpy(name.storage.data(), path, length);
-    name.length = length;
-    const std::string_view view = name.View();
-    if (length < 2 || view[0] != '/' || view.find('/', 1) != std::string_view::npos) return GuestEinval;
+int CheckName(const char* path, std::string& name) {
+    const int savedErrno = errno;
+    const int error = CopyGuestString_nid_no_patch(path, NameBytes, name);
+    errno = savedErrno;
+    if (error != 0) return error;
+    const std::string_view view = name;
+    if (view.size() < 2 || view[0] != '/' || view.find('/', 1) != std::string_view::npos) return GuestEinval;
     return 0;
 }
 
 std::uint64_t MonotonicDeadline(const GuestTimespec* abstime) {
     KernelTimespec realtime{};
-    clock_gettime_nid_postfix(GuestClockRealtime, &realtime);
+    clock_gettime_nid_no_patch(GuestClockRealtime, &realtime);
     return MqueueWait::MonotonicDeadline(abstime->seconds, abstime->nanoseconds, realtime.tv_sec, realtime.tv_nsec,
                                          TimedWait::NowNanos());
 }
 
+struct OpenWaitCleanup {
+    std::shared_ptr<Open>* open;
+    PooledBuffer* scratch;
+};
+
+static const auto ReleaseOpenOnThreadExit = [](void* argument) APS5_VABI {
+    auto* context = static_cast<OpenWaitCleanup*>(argument);
+    context->open->reset();
+    if (context->scratch) context->scratch->data.reset();
+};
+
+class OpenWaitGuard {
+public:
+    explicit OpenWaitGuard(std::shared_ptr<Open>& open, PooledBuffer* scratch = nullptr) : context{&open, scratch} {
+        __pthread_cleanup_push_imp_nid_no_patch(ReleaseOpenOnThreadExit, &context, &handler);
+    }
+    ~OpenWaitGuard() { __pthread_cleanup_pop_imp_nid_no_patch(0); }
+    OpenWaitGuard(const OpenWaitGuard&) = delete;
+    OpenWaitGuard& operator=(const OpenWaitGuard&) = delete;
+
+private:
+    OpenWaitCleanup context;
+    CleanupHandler handler{};
+};
+
 template <typename Ready>
-int WaitFor(const Open& open, std::unique_lock<std::mutex>& lock, TimedWait::Condition& signal, const GuestTimespec* abstime, Ready ready) {
+int WaitFor(std::shared_ptr<Open>& open, std::unique_lock<std::mutex>& lock, TimedWait::Condition& signal, const GuestTimespec* abstime, Ready ready, PooledBuffer* scratch = nullptr) {
     if (ready()) return 0;
-    if (open.nonblocking) return GuestEagain;
+    if (open->nonblocking) return GuestEagain;
+    OpenWaitGuard guard(open, scratch);
     if (abstime == nullptr) {
         signal.Wait(lock, ready);
         return 0;
@@ -265,9 +283,8 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
         if (localAttr.maxmsg <= 0 || localAttr.maxmsg > MaxMessages) return Fail(GuestEinval);
         if (localAttr.msgsize <= 0 || localAttr.msgsize > MaxMessageSize) return Fail(GuestEinval);
     }
-    QueueName nameBuffer;
-    if (const int error = CheckName(path, nameBuffer)) return Fail(error);
-    const std::string_view name = nameBuffer.View();
+    std::string name;
+    if (const int error = CheckName(path, name)) return Fail(error);
     std::lock_guard lock(g_mqueueLock);
     std::shared_ptr<Queue> queue;
     const auto found = FindQueueSlot(name);
@@ -286,6 +303,7 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
     }
     const int descriptor = ReserveDescriptor();
     if (descriptor < 0) return Fail(errno == ENFILE ? GuestEnfile : GuestEmfile);
+    RecordMessageQueueDescriptor_nid_no_patch(descriptor);
     if (!exists) g_queues.emplace(found, std::string(name), queue);
     auto open = std::make_shared<Open>();
     open->queue = std::move(queue);
@@ -296,9 +314,8 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
 }
 
 int APS5_VABI kmq_unlink_nid_postfix(const char* path) {
-    QueueName nameBuffer;
-    if (const int error = CheckName(path, nameBuffer)) return Fail(error);
-    const std::string_view name = nameBuffer.View();
+    std::string name;
+    if (const int error = CheckName(path, name)) return Fail(error);
     std::lock_guard lock(g_mqueueLock);
     const auto found = FindQueueSlot(name);
     if (found == g_queues.end() || found->first != name) return Fail(GuestEnoent);
@@ -331,7 +348,7 @@ int APS5_VABI kmq_setattr_nid_postfix(int descriptor, const GuestMqAttr* attr, G
 }
 
 int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std::size_t length, unsigned int priority, const GuestTimespec* abstime) {
-    const auto open = Find(descriptor);
+    auto open = Find(descriptor);
     if (!open || (open->access != GuestOWronly && open->access != GuestORdwr)) return Fail(GuestEbadf);
     GuestTimespec deadline{};
     if (!ReadDeadline(abstime, deadline)) return Fail(GuestEfault);
@@ -353,7 +370,7 @@ int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std
     }
     std::unique_lock lock(queue.lock);
     const auto space = [&] { return static_cast<std::int64_t>(queue.Count()) < queue.maxmsg; };
-    if (const int error = WaitFor(*open, lock, queue.writable, abstime != nullptr ? &deadline : nullptr, space)) return Fail(error);
+    if (const int error = WaitFor(open, lock, queue.writable, abstime != nullptr ? &deadline : nullptr, space, &heapScratch)) return Fail(error);
     if (queue.head == queue.messages.size()) {
         queue.messages.clear();
         queue.head = 0;
@@ -375,7 +392,7 @@ int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std
 }
 
 std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer, std::size_t length, unsigned int* priority, const GuestTimespec* abstime) {
-    const auto open = Find(descriptor);
+    auto open = Find(descriptor);
     if (!open || open->access == GuestOWronly) return Fail(GuestEbadf);
     GuestTimespec deadline{};
     if (!ReadDeadline(abstime, deadline)) return Fail(GuestEfault);
@@ -384,7 +401,7 @@ std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer
     if (buffer == nullptr) return Fail(GuestEfault);
     std::unique_lock lock(queue.lock);
     const auto available = [&] { return queue.Count() > 0; };
-    if (const int error = WaitFor(*open, lock, queue.readable, abstime != nullptr ? &deadline : nullptr, available)) return Fail(error);
+    if (const int error = WaitFor(open, lock, queue.readable, abstime != nullptr ? &deadline : nullptr, available)) return Fail(error);
     Message entry = std::move(queue.messages[queue.head++]);
     if (queue.head == queue.messages.size()) {
         queue.messages.clear();
@@ -402,6 +419,10 @@ std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer
     if (entry.size > 0 && !GuestCopyOut_nid_no_patch(buffer, copySource, entry.size)) return Fail(GuestEfault);
     if (priority != nullptr && !GuestCopyOut_nid_no_patch(priority, &entry.priority, sizeof(entry.priority))) return Fail(GuestEfault);
     return static_cast<std::int64_t>(entry.size);
+}
+
+std::size_t MqueueLiveQueuesForTest_nid_no_patch() {
+    return static_cast<std::size_t>(g_liveQueues.load());
 }
 
 }

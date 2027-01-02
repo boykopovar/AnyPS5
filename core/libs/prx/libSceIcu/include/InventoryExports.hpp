@@ -4,18 +4,7 @@
 
 extern "C" {
 
-int APS5_VABI ubrk_setUText();
-int APS5_VABI ucnv_close();
-int APS5_VABI ucnv_convertEx();
-int APS5_VABI ucnv_fromUnicode();
 const char* APS5_VABI ucnv_getCanonicalName(const char* alias, const char* standard, std::int32_t* status);
-int APS5_VABI ucnv_getName();
-int APS5_VABI ucnv_open();
-int APS5_VABI ucnv_reset();
-int APS5_VABI ucnv_setFallback();
-int APS5_VABI ucnv_setSubstChars();
-int APS5_VABI ucnv_toUChars();
-int APS5_VABI ucnv_toUnicode();
 int APS5_VABI ucurr_getName();
 int APS5_VABI ucurr_openISOCurrencies();
 std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result, std::int32_t capacity, std::int32_t* status);
@@ -47,6 +36,5 @@ double APS5_VABI uprv_getUTCtime_nid_postfix();
 int APS5_VABI ures_getByKey();
 int APS5_VABI ures_getStringByKey();
 int APS5_VABI ures_open();
-int APS5_VABI utext_openConstUnicodeString();
 
 }

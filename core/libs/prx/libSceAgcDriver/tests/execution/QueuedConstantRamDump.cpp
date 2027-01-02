@@ -42,6 +42,12 @@ struct DriverTestAccess {
         return driver.drawEntryCounters.misses[static_cast<std::size_t>(DrawMiss::QueuedStores)];
     }
 
+    static std::uint64_t DrawLookups() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.drawCacheMutex);
+        return driver.drawEntryCounters.lookups;
+    }
+
     static std::uint64_t DispatchQueuedStoreMisses() {
         auto& driver = Driver::Get();
         std::lock_guard lock(driver.dispatchCacheMutex);
@@ -227,6 +233,14 @@ int DrawsReadQueuedDumps() {
     std::memcpy(block.Data() + TableOffset, before.data(), TableWords * 4u);
     const auto first = Table(1.0f);
     const auto second = Table(0.2f);
+    for (int round = 0; round < 2; ++round) {
+        std::vector<std::uint32_t> cached;
+        AppendState(cached);
+        AppendConstantDraw(cached, block.Address() + ColorOffsets[1], destination);
+        Packet packet{cached.data(), static_cast<std::uint32_t>(cached.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "queued constant RAM dump: the submission that caches the second draw failed");
+        AgcDriverWaitIdle_nid_postfix();
+    }
     std::vector<std::uint32_t> commands;
     AppendState(commands);
     AppendConstantDraw(commands, block.Address() + ColorOffsets[0], destination);
@@ -241,6 +255,7 @@ int DrawsReadQueuedDumps() {
     const auto captureDrainsBefore = DrawPipeline::DrainRequestsByReason(DrawPipeline::DrainReason::Capture);
     const auto knownBefore = AgcDriver::ShaderMemory::KnownValues();
     const auto queuedStoreMissesBefore = DriverTestAccess::DrawQueuedStoreMisses();
+    const auto lookupsBefore = DriverTestAccess::DrawLookups();
     std::atomic<bool> released{false};
     struct Release {
         std::atomic<bool>& flag;
@@ -259,6 +274,7 @@ int DrawsReadQueuedDumps() {
     AgcDriverWaitIdle_nid_postfix();
     const auto known = AgcDriver::ShaderMemory::KnownValues();
     const auto queuedStoreMisses = DriverTestAccess::DrawQueuedStoreMisses() - queuedStoreMissesBefore;
+    const auto lookups = DriverTestAccess::DrawLookups() - lookupsBefore;
 
     AgcDriver::GuestMemory::FlushGpuWrites(destination, TableWords * 4u);
     Require(std::memcmp(block.Data() + TableOffset, second.data(), TableWords * 4u) == 0, "queued constant RAM dump: the table in guest memory is not the second dump's");
@@ -275,6 +291,7 @@ int DrawsReadQueuedDumps() {
         Require(captureDrains == 0, "queued constant RAM dump: a capture after a queued dump drained the draw pipeline " + std::to_string(captureDrains) + " times instead of reading the queued bytes");
         Require(drains == 0, "queued constant RAM dump: the submission drained the draw pipeline " + std::to_string(drains) + " times");
         Require(queuedStoreMisses != 0, "queued constant RAM dump: no draw-cache miss was counted as a recapture over queued stores");
+        Require(lookups == expected.size(), "queued constant RAM dump: three draws looked up the draw cache " + std::to_string(lookups) + " times, so a draw over queued bytes was captured again");
     }
     std::cout << "three draws around two queued constant RAM dumps read " << known.served - knownBefore.served << " dumped words without draining the draw pipeline, " << queuedStoreMisses << " draw-cache misses recaptured over queued stores\n";
     return 0;

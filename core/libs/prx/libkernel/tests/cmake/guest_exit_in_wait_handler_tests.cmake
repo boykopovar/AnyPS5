@@ -1,4 +1,4 @@
-if(BUILD_TESTING AND WIN32)
+if(BUILD_TESTING)
     add_test_executable(guest_exit_in_wait_handler_tests ${LIBS_INCLUDE_DIR}/tests/GuestExitInWaitHandler.cpp)
     target_include_directories(guest_exit_in_wait_handler_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_exit_in_wait_handler_tests PRIVATE libkernel libc)
