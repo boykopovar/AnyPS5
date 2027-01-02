@@ -272,7 +272,7 @@ A device with `shaderDenormFlushToZeroFloat32` and an f32 denormal behaviour ind
 
 If the first probe passes, `ProbeFloat32FlushBesideFloat16` repeats the comparison with f32 arithmetic and two f16 conversions (`v_cvt_f16_f32` and `v_cvt_pkrtz_f16_f32`) in the same module. On the RTX 3090 (NVIDIA 615.78.08), declaring `DenormPreserve 16` disables the driver's default f32 flush. The two paths then differ on 162 of 3,648 results.
 
-Any mismatch sets `SpirvTarget::float32FlushExcludesFloat16Modes`. Shaders using the hardware f32 flush on that device omit 16-bit float modes. They use integer conversions and f32 arithmetic for f16. If the device shares one denormal mode between f16 and f64, these shaders also omit `DenormPreserve 64` because it would require `DenormPreserve 16`. The driver may then flush f64 denormals. Shaders that keep f32 denormals can still use native f16. The cache key includes the flag. The replay switch `--f32-flush-excludes-f16-modes` sets it for older captures.
+Any mismatch sets `SpirvTarget::float32FlushExcludesFloat16Modes`. Shaders using the hardware f32 flush on that device omit 16-bit float modes. They use integer conversions and f32 arithmetic for f16. If the device shares one denormal mode between f16 and f64, these shaders also omit `DenormPreserve 64` because it would require `DenormPreserve 16`. The driver may then flush f64 denormals. Shaders that keep f32 denormals can still use native f16. The cache key includes the flag. When set, it is saved as [request field](#shader-request-fields) 27744. For older captures, `agc_shader_replay --f32-flush-excludes-f16-modes` sets it at replay time.
 
 ### Hardware f32 denormal preserve
 
