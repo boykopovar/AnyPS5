@@ -78,7 +78,7 @@ LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings
     LoadedDocument result{DecodeDocument(source.bytes, source.encoding, settings.defaultEncoding, source.isMarkup), nullptr, std::nullopt};
     if (!result.decoded.text) return result;
     const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), WtfAbi::MakeString(KnownNameOf(result.decoded.decodedAs)), settings.origin, settings.isHttpEquivEnabled, settings.secureSchemes,
-        source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), source.hasContentSecurityPolicy, source.lastModified};
+        source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), WtfAbi::MakeString(source.policy), WtfAbi::MakeString(source.reportOnlyPolicy), settings.policyBypassingSchemes, source.lastModified};
     if (!source.isMarkup) {
         result.document = Html::ParseTextDocument(*result.decoded.text, {true, false, caller, page, pageSettings}, source.url);
         return result;

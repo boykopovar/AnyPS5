@@ -89,6 +89,7 @@
 
 #include "prx/libSceNKWebKit/include/HtmlSpaceTrimExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
@@ -117,7 +118,8 @@ std::string SchemeOf(const WtfAbi::URL& url) {
 }
 
 bool IsNamedIn(const std::vector<std::string>& schemes, const std::string& scheme) {
-    const auto lowered = [](char character) { return static_cast<char>(character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character); };
+    const bool ignoresCase = ProgramWebKitVersion() != WebKitVersion::V616;
+    const auto lowered = [ignoresCase](char character) { return static_cast<char>(ignoresCase && character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character); };
     return std::ranges::any_of(schemes, [&](const std::string& name) { return std::ranges::equal(name, scheme, {}, lowered); });
 }
 
@@ -129,7 +131,10 @@ Security SecurityOf(const LoadedPage& page, const WtfAbi::URL& url) {
 }
 
 bool MayHaveHttpsOrigin(const Document& document) {
-    return UnsupportedStateOf(document).isOriginUnknown || WtfAbi::EqualsLiteral(ViewSecurityOrigin(SecurityOriginOf(document)).data.protocol.impl, "https");
+    if (UnsupportedStateOf(document).isOriginUnknown) return true;
+    const SecurityOriginView origin = ViewSecurityOrigin(SecurityOriginOf(document));
+    const bool isAddressChecked = origin.isUnique && ProgramWebKitVersion() == WebKitVersion::V616;
+    return isAddressChecked ? _ZNK3WTF3URL10protocolIsEPKc(&document.url, "https") : WtfAbi::EqualsLiteral(origin.data.protocol.impl, "https");
 }
 
 bool HasTitleText(const Document& document) {
@@ -155,8 +160,7 @@ void CheckFormAction(const Element& form) {
         security = SecurityOf(*page, url);
     }
     if (security == Security::Secure) return;
-    const bool mayHaveUniqueOrigin = page->hasContentSecurityPolicy && ProgramWebKitVersion() != WebKitVersion::V616;
-    if (security == Security::Unknown || state.isOriginUnknown || mayHaveUniqueOrigin) state.hasUncertainFormAction = true;
+    if (security == Security::Unknown || state.isOriginUnknown) state.hasUncertainFormAction = true;
     else if (state.insecureContent == InsecureContent::None) state.insecureContent = HasTitleText(document) ? InsecureContent::ShownAfterTitle : InsecureContent::ShownBeforeTitle;
 }
 

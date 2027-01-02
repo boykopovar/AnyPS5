@@ -107,7 +107,7 @@ void TestAddressesOfAPage() {
     const OwnedUrl address = _ZNK7WebCore17HTMLAnchorElement4hrefEv(ById(*blank, "a"));
     Require(WtfAbi::EqualsLiteral(address.impl, "x") && !Dom::IsValid(address));
 
-    const auto restricted = Parse(u"<meta http-equiv=content-security-policy content=\"base-uri 'none'\"><base id=base href=/other/><a id=a href=x>");
+    const auto restricted = Parse(u"<meta http-equiv=content-security-policy content=\"base-uri 'self'\"><base id=base href=http://host/other/><a id=a href=x>", PageWithEncoding(u"UTF-8"), u"blob:http://host/1");
     Require(Is(BaseAddressOf(ById(*restricted, "base")), "http://host/other/"));
     RequireThrows<std::runtime_error>([&] { _ZNK7WebCore17HTMLAnchorElement4hrefEv(ById(*restricted, "a")); });
     RequireThrows<std::runtime_error>([&] { _ZNK7WebCore17HTMLAnchorElement6originEv(ById(*restricted, "a")); });

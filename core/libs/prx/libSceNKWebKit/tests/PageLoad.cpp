@@ -1187,7 +1187,10 @@ void TestInsecureFormActions() {
         {"<form action=blob:http://a.test/1></form>", https, Uncertain},
         {"<base href=http://a.test/><form action=x></form>", https, Insecure},
         {"<base href=http://a.test/><form action='?'></form>", https, Insecure},
-        {"<meta http-equiv=content-security-policy content=x><base href=https://a.test/><form action=x></form>", https, Uncertain},
+        {"<meta http-equiv=content-security-policy content=x><base href=https://a.test/><form action=x></form>", https, Secure},
+        {"<meta http-equiv=content-security-policy content=x><base href=http://a.test/><form action=x></form>", https, Insecure},
+        {"<meta http-equiv=content-security-policy content=\"base-uri 'none'\"><base href=http://a.test/><form action=x></form>", https, Secure},
+        {"<meta http-equiv=content-security-policy content=\"base-uri 'self'\"><base href=http://a.test/><form action=x></form>", "blob:https://example.test/1", Uncertain},
         {"<base href=http://a.test/><form action=//b.test/x></form>", https, Insecure},
         {"<form action=http://a.test/></form>", "blob:https://example.test/1", Uncertain},
         {"<form action=http://a.test/></form>", "HTTPS://example.test:1234", Insecure},
@@ -1198,6 +1201,8 @@ void TestInsecureFormActions() {
         {"<form action=http://a.test/></form>", "http://example.test/a", Secure},
         {"<meta http-equiv=content-security-policy content=x><base href=http://a.test/><form action=x></form>", "http://example.test/a", Secure},
         {"<form action=http://a.test/></form>", "file:///a", Secure},
+        {"<form action=http://a.test/></form>", "x", Secure},
+        {"<form action=http://a.test/></form>", "https://a b/", Secure},
         {"<form action=http://a.test/></form>", nullptr, Secure},
         {"<form action=https://a.test/></form><form action=x><input></form><form action=//a.test/></form>", https, Secure},
         {"<form action=about:blank></form><form action=data:,x></form><form action=wss://a.test/></form>", https, Secure},
@@ -1224,7 +1229,8 @@ void TestInsecureFormActions() {
                 continue;
             }
             load();
-            const bool usesNetwork = form.address && !std::string_view(form.address).starts_with("file:") && !std::string_view(form.address).starts_with("blob:");
+            const std::string_view address(form.address ? form.address : "");
+            const bool usesNetwork = (address.starts_with("http") || address.starts_with("HTTPS")) && address.find(' ') == std::string_view::npos;
             const std::string states = std::string(form.security == Insecure ? " wSec dSec" : "") + (version == 0x05500000 ? " wTitle dTitle" : "") + (usesNetwork ? " wNet dNet" : "");
             ExpectEvents(EventsOfParsing(scene), states.empty() ? states : "\n." + states, __LINE__);
             Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
@@ -2336,6 +2342,21 @@ void TestInsecureContentOfAPage() {
         scene.Load("<form action=secured:x></form><form action=other:x></form>", "https://example.test/2");
         WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("Secured").Get());
         ExpectEvents(EventsOfParsing(scene), "\n. wNet dNet", __LINE__);
+
+        Scene waiting("a scheme that another context calls secure before the process starts");
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("another").Get());
+        waiting.Load("<form action=another:x></form>");
+        ExpectEvents(EventsOfParsing(waiting), "\n. wNet dNet", __LINE__);
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("late").Get());
+        waiting.Load("<form action=late:x></form>", "https://example.test/2");
+        ExpectEvents(EventsOfParsing(waiting), "\n. wSec dSec wNet dNet", __LINE__);
+    }
+    for (const std::uint32_t version : {0x08600000, 0x09000000}) {
+        const ProgramOf program(version);
+        Scene scene("a secure scheme that the program writes in capitals");
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("Capital").Get());
+        scene.Load("<form action=capital:x></form>");
+        ExpectEvents(EventsOfParsing(scene), version == 0x08600000 ? "\n. wNet dNet" : "\n. wSec dSec wNet dNet", __LINE__);
     }
     {
         const ProgramOf program(0x08600000);
@@ -6951,6 +6972,42 @@ void TestManyLoadsOfAnotherThread() {
 #endif
 }
 
+void TestSchemesOfTheProcessThatALoadStarts() {
+    constexpr const char* form = "<form action=blob:https://a.test/1></form><title>yes</title>";
+    constexpr const char* stop = "WKPageLoadHTMLString: a document with a form action that may be insecure not implemented";
+    const ProgramOf program(0x08600000);
+    Scene running("a process older than the secure scheme");
+    running.Load("<title>x</title>");
+    running.Turn();
+    const Owned configuration(WKPageConfigurationCreate());
+    const Owned context(WKContextCreate());
+    WKContextSetUsesSingleWebProcess(context.Get(), true);
+    WKPageConfigurationSetContext(configuration.Get(), context.Get());
+    const Owned first(WKViewCreate(configuration.Get())), second(WKViewCreate(configuration.Get()));
+    WKPageLoadPlainTextString(WKViewGetPage(first.Get()), Text("x").Get());
+    RunUntilIdle();
+    Scene restarted("a page whose process starts again before the registration");
+    Scene waiting("a page that joins the process of its related page again", false, restarted.page);
+    restarted.Load("<title>x</title>");
+    restarted.Turn();
+    WKPageTerminate(restarted.page);
+    restarted.Turn();
+    restarted.Load("<title>x</title>");
+    restarted.Turn();
+
+    Scene registering("a context that calls blob secure");
+    WKContextRegisterURLSchemeAsSecure(WKPageGetContext(registering.page), Text("blob").Get());
+    ExpectEvents(Stopped([&] { running.Load(form); }), stop, __LINE__);
+    Scene related("a page that joins the older process", false, running.page);
+    ExpectEvents(Stopped([&] { related.Load(form); }), stop, __LINE__);
+    ExpectEvents(Stopped([&] { WKPageLoadHTMLString(WKViewGetPage(second.Get()), Text(form).Get(), Address("https://example.test/a").Get()); }), stop, __LINE__);
+    ExpectEvents(Stopped([&] { waiting.Load(form); }), stop, __LINE__);
+    Scene starting("a page whose process starts after the registration");
+    starting.Load(form);
+    ExpectEvents(EventsOfParsing(starting), "\n. wNet dNet", __LINE__);
+    Require(Quoted(Owned(WKPageCopyTitle(starting.page))) == "'yes'");
+}
+
 }  // namespace
 
 void TestPresentationOfAProcessThatIsGone() {
@@ -7151,4 +7208,5 @@ int main() {
     TestLoadsOfTwoThreads();
     TestLoadsDuringLoadsOfOnePage();
     TestManyLoadsOfAnotherThread();
+    TestSchemesOfTheProcessThatALoadStarts();
 }

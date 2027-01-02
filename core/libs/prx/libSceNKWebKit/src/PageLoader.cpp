@@ -278,6 +278,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -471,6 +472,15 @@ Retained<URL> UnreachableURLOf(const DocumentLoad& load) {
 
 void SetUnreachableURL(Frame& frame, Retained<URL> unreachableURL) {
     frame.lastUnreachableURL = std::exchange(frame.unreachableURL, std::move(unreachableURL));
+}
+
+std::shared_ptr<WebProcess> SharedProcessOf(const ProcessPool& pool) {
+    if (!pool.usesSingleWebProcess) return nullptr;
+    for (const auto& candidate : pool.webProcesses) {
+        const auto running = candidate.lock();
+        if (running && running->running) return running;
+    }
+    return nullptr;
 }
 
 ProcessPool& PoolOf(const Page& page) {
@@ -1107,13 +1117,26 @@ void PageLoader::Terminate() {
     error.Throw();
 }
 
+UrlSchemes PageLoader::schemesOfProcess() const {
+    if (hasRunningProcess()) return process->schemesAtLaunch;
+    const auto* related = static_cast<const Page*>(page.configuration->relatedPage.Get());
+    if (related && !related->isClosed && related->loader) return related->loader->schemesOfProcess();
+    const auto shared = SharedProcessOf(PoolOf(page));
+    return shared ? shared->schemesAtLaunch : SchemesOfProgram();
+}
+
 DocumentSettings PageLoader::documentSettings() const {
+    const UrlSchemes schemes = schemesOfProcess();
     const Preferences& preferences = PreferencesOf(page);
+    const auto joined = [](std::vector<std::string> schemes, const std::vector<std::string>& more) {
+        std::ranges::copy_if(more, std::back_inserter(schemes), [&](const std::string& scheme) { return std::ranges::find(schemes, scheme) == schemes.end(); });
+        return schemes;
+    };
     return {preferences.GetString(u"DefaultTextEncodingName").value_or(std::u16string()), preferences.GetBool(u"UsesEncodingDetector"),
         preferences.GetBool(u"JavaScriptEnabled"), preferences.GetBool(u"HTTPEquivEnabled"),
         {preferences.GetBool(u"WebSecurityEnabled"), preferences.GetBool(u"AllowUniversalAccessFromFileURLs"), preferences.GetBool(u"AllowFileAccessFromFileURLs"),
             preferences.GetBool(u"NeedsStorageAccessFromFileURLsQuirk"), static_cast<WebCoreAbi::StorageBlockingPolicy>(preferences.GetUInt32(u"StorageBlockingPolicy"))},
-        PoolOf(page).secureSchemes};
+        joined(PoolOf(page).secureSchemes, schemes.secure), joined(PoolOf(page).bypassingCSPSchemes, schemes.bypassingCSP)};
 }
 
 void PageLoader::startSettings() {
@@ -1347,15 +1370,13 @@ void PageLoader::launchProcess(const char* function) {
     const auto related = Retained<Page>::Share(static_cast<Page*>(page.configuration->relatedPage.Get()));
     auto launched = related && !related->isClosed ? Of(related.Get(), function).EnsureRunningProcess(function) : nullptr;
     std::erase_if(pool.webProcesses, [](const auto& candidate) { return candidate.expired(); });
-    for (const auto& candidate : pool.webProcesses) {
-        const auto running = candidate.lock();
-        if (!launched && pool.usesSingleWebProcess && running && running->running) launched = running;
-    }
+    if (!launched) launched = SharedProcessOf(pool);
     if (!launched) {
         launched = std::make_shared<WebProcess>();
         launched->launched = true;
         launched->running = true;
         launched->context = Retained<Object>::Share(&pool);
+        launched->schemesAtLaunch = SchemesOfProgram();
         launched->connection = Make<Connection>();
         launched->objectIdentifier = WtfAbi::GenerateObjectIdentifier();
         dispatchInOrder([launching = std::weak_ptr(launched), sharedPool = Retained<ProcessPool>::Share(&pool)] {

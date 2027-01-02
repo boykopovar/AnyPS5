@@ -100,7 +100,9 @@ struct LoadedPage {
     bool isHttpEquivEnabled{true};
     std::vector<std::string> secureSchemes{};
     String contentLanguage{};
-    bool hasContentSecurityPolicy{};
+    String policy{};
+    String reportOnlyPolicy{};
+    std::vector<std::string> policyBypassingSchemes{};
     std::string lastModified{};
 };
 
@@ -116,7 +118,6 @@ struct ParserEnvironment {
 enum class InsecureContent : std::uint8_t { None, ShownBeforeTitle, ShownAfterTitle };
 
 struct UnsupportedState {
-    bool hasContentSecurityPolicy{};
     bool isBaseUrlUnknown{};
     bool isOriginUnknown{};
     bool hasWheelEventHandler{};
@@ -130,6 +131,7 @@ const Document& RequireDocument(const Document& document);
 const ParserEnvironment& ParserEnvironmentOf(const Document& document);
 const LoadedPage* LoadedPageOf(const Document& document);
 void LeavePage(Document& document);
+void DisableScripting(Document& document);
 UnsupportedState& UnsupportedStateOf(Document& document);
 const UnsupportedState& UnsupportedStateOf(const Document& document);
 bool IsHtmlDocument(const Document& document);

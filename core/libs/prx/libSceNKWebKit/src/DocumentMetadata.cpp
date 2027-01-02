@@ -101,6 +101,7 @@
 
 #include "prx/libSceNKWebKit/src/DocumentMetadata.hpp"
 
+#include "prx/libSceNKWebKit/src/DocumentPolicy.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreViewport.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
@@ -193,16 +194,7 @@ void ProcessMetaElement(const Element& meta) {
         document.contentLanguage = String(content);
     }
     const bool isPolicy = WtfAbi::EqualsIgnoringAsciiCase(header, "content-security-policy");
-    if (isPolicy && IsDescendantOf(meta, HeadOf(document))) UnsupportedStateOf(document).hasContentSecurityPolicy = true;
-}
-
-void MetadataElementInserted(const Element& element) {
-    if (HasElementName(element, ElementName::HTML_base)) ProcessBaseElement(DocumentOf(element));
-    else if (HasElementName(element, ElementName::HTML_meta)) ProcessMetaElement(element);
-}
-
-void MetadataElementRemoved(const Element& element, Document& document) {
-    if (HasElementName(element, ElementName::HTML_base)) ProcessBaseElement(document);
+    if (isPolicy && IsDescendantOf(meta, HeadOf(document))) ApplyMetaPolicy(document, *content);
 }
 
 }

@@ -19,7 +19,8 @@ struct DocumentSource {
     bool isMarkup = false;
     std::u16string mimeType;
     std::u16string contentLanguage{};
-    bool hasContentSecurityPolicy = false;
+    std::u16string policy{};
+    std::u16string reportOnlyPolicy{};
     std::string lastModified{};
     bool isComplete = true;
 };

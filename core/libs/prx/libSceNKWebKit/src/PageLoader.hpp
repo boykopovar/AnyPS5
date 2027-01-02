@@ -69,6 +69,7 @@
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/UrlSchemes.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
 #include <atomic>
@@ -121,6 +122,7 @@ struct WebProcess {
     std::optional<std::string> site;
     std::set<std::string> readableDirectories;
     Retained<Connection> connection;
+    UrlSchemes schemesAtLaunch;
 
     std::size_t synchronousMessages = 0;
     std::deque<NumberedMessage> waitingMessages;
@@ -355,6 +357,7 @@ private:
         bool endsWithCommit;
     };
 
+    UrlSchemes schemesOfProcess() const;
     DocumentSettings documentSettings() const;
     void startSettings();
     void changeSettings(LaunchSettings::Change change);

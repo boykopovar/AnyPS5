@@ -15,6 +15,7 @@ struct DocumentSettings {
     bool isHttpEquivEnabled = false;
     Dom::OriginSettings origin{};
     std::vector<std::string> secureSchemes{};
+    std::vector<std::string> policyBypassingSchemes{};
 
     bool operator==(const DocumentSettings&) const = default;
 };

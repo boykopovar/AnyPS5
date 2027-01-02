@@ -310,7 +310,8 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
         load->source.isComplete = false;
         load->source.encoding = received.Encoding();
         load->source.contentLanguage = received.ContentLanguage();
-        load->source.hasContentSecurityPolicy = !received.Header("content-security-policy").empty();
+        load->source.policy = Latin1Text(received.Header("content-security-policy"));
+        load->source.reportOnlyPolicy = Latin1Text(received.Header("content-security-policy-report-only"));
         load->source.lastModified = EncodeUtf8(Latin1Text(received.Header("last-modified")));
         load->progress.Expect(received.expectedLength);
         loader.webPageReceiveResponse(load);
