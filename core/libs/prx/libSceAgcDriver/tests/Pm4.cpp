@@ -1613,10 +1613,10 @@ void testWriteChangedKeepingGuestKeepsCpuWrites() {
 }
 
 void testWriteChangedCommittedLeavesCpuPages() {
-    constexpr std::size_t Page = 4096, Lead = 3;
-    alignas(Page) static std::uint8_t guest[3 * Page + 13];
-    std::vector<std::byte> original(sizeof(guest)), current(sizeof(guest));
-    for (std::size_t i = 0; i < sizeof(guest); ++i) {
+    constexpr std::size_t Page = 4096, Lead = 3, Size = 3 * Page + 13;
+    alignas(Page) static std::uint8_t guest[(Size + 7) & ~std::size_t{7}];
+    std::vector<std::byte> original(Size), current(Size);
+    for (std::size_t i = 0; i < Size; ++i) {
         original[i] = static_cast<std::byte>(i * 7u);
         current[i] = i % 3 == 0 ? original[i] : static_cast<std::byte>(i * 7u + 1u);
         guest[i] = static_cast<std::uint8_t>(original[i]);
@@ -1624,10 +1624,10 @@ void testWriteChangedCommittedLeavesCpuPages() {
     const auto begin = reinterpret_cast<std::uintptr_t>(guest);
     guest[0] ^= 1u;
     guest[Page + 5] ^= 1u;
-    const std::vector<std::uint8_t> cpu(guest, guest + sizeof(guest));
+    const std::vector<std::uint8_t> cpu(guest, guest + Size);
     const auto left = AgcDriver::GuestMemory::WriteChangedCommitted(begin + Lead, std::span(current).subspan(Lead), std::span(original).subspan(Lead));
     check(left.size() == 1 && left.front() == std::pair<std::uint64_t, std::uint64_t>{begin + Page, begin + 2 * Page}, "an image write-back did not name exactly the page the CPU changed");
-    for (std::size_t i = 0; i < sizeof(guest); ++i) check(guest[i] == (i < Lead || i / Page == 1 ? cpu[i] : static_cast<std::uint8_t>(current[i])), "an image write-back did not store exactly the pages the CPU left alone");
+    for (std::size_t i = 0; i < Size; ++i) check(guest[i] == (i < Lead || i / Page == 1 ? cpu[i] : static_cast<std::uint8_t>(current[i])), "an image write-back did not store exactly the pages the CPU left alone");
 }
 
 void testWriteChangedCommittedDuringCpuWrites() {
