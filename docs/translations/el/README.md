@@ -32,6 +32,19 @@
 
 Η κατάσταση κάθε παιχνιδιού και οι αναφορές δοκιμών βρίσκονται στις συζητήσεις του [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), ένα νήμα ανά τίτλο. Δείτε επίσης [anyps5.gg](https://anyps5.gg).
 
+## Εκτέλεση δοκιμών
+
+Οι [δοκιμές του relinker](../../dev/BUILD.md#relinker-only) δεν απαιτούν submodules ή GPU.
+Από τη ρίζα του αποθετηρίου, εκτελέστε:
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+Για την πλήρη σουίτα δοκιμών, δείτε [Build and test](../../../CONTRIBUTING.md#build-and-test).
+
 ## AnyPS5 Diagnostics
 
 Αναλύστε τοπικά αναφορές εκτέλεσης και ίχνη επιδόσεων με Python 3.10 ή νεότερη έκδοση. Εκτελέστε την εντολή από τη ρίζα του αποθετηρίου για να δείτε το παράδειγμα χωρίς να μεταγλωττίσετε το AnyPS5 ή να ξεκινήσετε παιχνίδι.

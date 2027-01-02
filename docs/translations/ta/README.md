@@ -36,6 +36,19 @@ relinker-only build, Apple Silicon உட்பட macOS-லும் இயங�
 
 ஒவ்வொரு Game-க்கும் தனித்தனி Discussion Thread உள்ளது. மேலும் பார்க்க [anyps5.gg](https://anyps5.gg).
 
+## சோதனைகளை இயக்குதல்
+
+[relinker சோதனைகளுக்கு](../../dev/BUILD.md#relinker-only) submodules அல்லது GPU தேவையில்லை.
+களஞ்சியத்தின் மூலக் கோப்புறையிலிருந்து இதை இயக்கவும்:
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+முழு சோதனைத் தொகுப்பிற்கும் [Build and test](../../../CONTRIBUTING.md#build-and-test) பகுதியைப் பார்க்கவும்.
+
 ## AnyPS5 Diagnostics
 
 Python 3.10 அல்லது அதற்குப் பிந்தைய பதிப்பைப் பயன்படுத்தி இயக்க அறிக்கைகளையும் செயல்திறன் பதிவுகளையும் உங்கள் கணினியில் ஆய்வு செய்யலாம். AnyPS5 ஐக் கட்டமைக்காமலும் விளையாட்டைத் தொடங்காமலும் மாதிரி அறிக்கையைப் பார்க்கக் களஞ்சியத்தின் முதன்மைக் கோப்பகத்தில் இந்தக் கட்டளையை இயக்கவும்.

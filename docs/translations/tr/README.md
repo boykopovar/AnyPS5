@@ -32,6 +32,19 @@ Yalnızca relinker'dan oluşan derleme macOS'ta da çalışır, Apple silicon da
 
 Oyunların tek tek durumu ve test raporları [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) tartışmalarında yer alır; her oyun için ayrı bir konu açılır. Ayrıca bkz. [anyps5.gg](https://anyps5.gg).
 
+## Testleri çalıştırma
+
+[relinker testleri](../../dev/BUILD.md#relinker-only) alt modül veya GPU gerektirmez.
+Depo kökünden şunu çalıştırın:
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+Tam test paketi için [Build and test](../../../CONTRIBUTING.md#build-and-test) bölümüne bakın.
+
 ## AnyPS5 Diagnostics
 
 Çalıştırma raporlarını ve performans izlerini yerel olarak incelemek için Python 3.10 veya üstünü kullanın. AnyPS5’i derlemeden veya oyun başlatmadan örnek raporu depo kökünde inceleyebilirsiniz.

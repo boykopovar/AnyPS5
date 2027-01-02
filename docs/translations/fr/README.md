@@ -32,6 +32,19 @@ La compilation en mode relinker seul fonctionne sur macOS, y compris sur Apple s
 
 L'état par jeu et les rapports de test se trouvent dans les discussions [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), un fil par titre. Voir aussi [anyps5.gg](https://anyps5.gg).
 
+## Exécuter les tests
+
+Les [tests du relinker](../../dev/BUILD.md#relinker-only) ne nécessitent ni sous-modules ni GPU.
+Depuis la racine du dépôt, exécutez :
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+Pour la suite de tests complète, consultez [Build and test](../../../CONTRIBUTING.md#build-and-test).
+
 ## AnyPS5 Diagnostics
 
 Analysez les rapports d’exécution et les traces de performance en local avec Python 3.10 ou une version ultérieure. Depuis la racine du dépôt, examinez le rapport fourni sans compiler AnyPS5 ni lancer de jeu.
