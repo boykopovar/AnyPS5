@@ -1216,7 +1216,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             }
             break;
         case DescriptorRole::ImageTable:
-        case DescriptorRole::ImageStorageTable:
+        case DescriptorRole::ImageStorageTable: {
             if (tables == nullptr) fail("DescriptorBindingBuilder::Populate image table elements were not resolved");
             physical.guestDescriptor.reserve(tables->elements.size() * 8u);
             physical.imageShapes.reserve(physical.imageShapes.size() + tables->elements.size());
@@ -1226,6 +1226,8 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             physical.imageAtomic64.reserve(physical.imageAtomic64.size() + tables->elements.size());
             physical.imageUintStorage.reserve(physical.imageUintStorage.size() + tables->elements.size());
             physical.imageSamplers.reserve(physical.imageSamplers.size() + tables->elements.size());
+            const bool dynamicMips = physical.role == DescriptorRole::ImageStorageTable && std::ranges::any_of(tables->elements, [](const auto& element) { return element.mipCount > 1u; });
+            if (dynamicMips) physical.imageMips.reserve(physical.imageMips.size() + tables->elements.size());
             for (const auto& element : tables->elements) {
                 physical.guestDescriptor.insert(physical.guestDescriptor.end(), element.words.begin(), element.words.end());
                 ImageResource shape;
@@ -1236,6 +1238,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
                 physical.imageAtomic.push_back(element.atomic);
                 physical.imageAtomic64.push_back(element.atomic64);
                 physical.imageUintStorage.push_back(ImageBindingResourceClass(element.kind) == ImageResourceClass::Storage && RuntimeAbi::UintStorageImageBinding(static_cast<std::uint32_t>(element.kind)));
+                if (dynamicMips) physical.imageMips.push_back(element.mipOffset);
                 std::uint64_t samplers = 0;
                 element.samplers.ForEach([&](std::uint32_t sampler) {
                     if (sampler < entry.tableSamplerMasks.size()) samplers |= entry.tableSamplerMasks[sampler];
@@ -1244,6 +1247,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             }
             physical.count = static_cast<std::uint32_t>(tables->elements.size());
             break;
+        }
         case DescriptorRole::SamplerTable:
             if (tables == nullptr) fail("DescriptorBindingBuilder::Populate sampler table elements were not resolved");
             physical.guestDescriptor.reserve(tables->samplers.size() * 4u);

@@ -8472,18 +8472,33 @@ void verifyImageTableRegistration() {
     const auto* packedStoreTable = TableBinding(*packedStore.result, DescriptorRole::ImageStorageTable);
     require((packedStoreFault & Abi::PoisonFlag) == 0u && packedStoreTable != nullptr && packedStoreTable->count != 0u && std::all_of(packedStoreTable->imageWritten.begin(), packedStoreTable->imageWritten.end(), [](bool written) { return written; }), "image table registration: the image_store_pck table was not bound as written storage elements");
     require(TableBinding(*packedStore.result, DescriptorRole::ImageTable) == nullptr || TableBinding(*packedStore.result, DescriptorRole::ImageTable)->count == 0u, "image table registration: a packed store-only table bound sampled elements");
-    const std::array<std::pair<std::uint32_t, const char*>, 1> unsupportedStores{{{0xf0240f08u, "image_store_mip"}}};
-    for (const auto& [instruction, name] : unsupportedStores) {
-        auto code = storeCode;
-        code[8] = instruction;
-        const auto unsupported = CompileTable(TableRequest(code, userData));
-        const auto& plan = *unsupported.capture->plan;
-        require(plan.info.images.size() == 1u && plan.info.images[0].table == 0u && (plan.info.images[0].tableOperation == TableOperation::Unsupported || plan.info.images[0].mipMode == ImageMipMode::DynamicStorage), (std::string("image table registration: a table T# feeding ") + name + " was not planned as an unsupported or dynamic-mip table store").c_str());
-        const auto fault = TableMap(*unsupported.result)[Abi::TableHeader(0) + Abi::TableFault];
-        require((fault & Abi::PoisonFlag) != 0u && unsupported.result->imageTablePoison.at(fault & ~Abi::PoisonFlag).reason == static_cast<std::uint32_t>(Abi::PoisonReason::UnsupportedOperation) && unsupported.result->imageTableFaults != 0u, (std::string("image table registration: the ") + name + " table does not fault on use").c_str());
-        const auto* storage = TableBinding(*unsupported.result, DescriptorRole::ImageStorageTable);
-        require(storage == nullptr || storage->count == 0u, (std::string("image table registration: the unsupported ") + name + " bound storage table elements").c_str());
+    auto mipStoreCode = storeCode;
+    mipStoreCode[8] = 0xf0240f08u;
+    const auto mipStore = CompileTable(TableRequest(mipStoreCode, userData));
+    const auto& mipStorePlan = *mipStore.capture->plan;
+    require(mipStorePlan.info.images.size() == 1u && mipStorePlan.info.images[0].table == 0u && mipStorePlan.info.images[0].tableOperation == TableOperation::Supported && mipStorePlan.info.images[0].mipMode == ImageMipMode::DynamicStorage, "image table registration: a table T# feeding image_store_mip was not planned as a supported dynamic-mip table store");
+    const auto mipStoreFault = TableMap(*mipStore.result)[Abi::TableHeader(0) + Abi::TableFault];
+    const auto* mipStoreTable = TableBinding(*mipStore.result, DescriptorRole::ImageStorageTable);
+    require((mipStoreFault & Abi::PoisonFlag) == 0u && mipStoreTable != nullptr && mipStoreTable->count != 0u && std::all_of(mipStoreTable->imageWritten.begin(), mipStoreTable->imageWritten.end(), [](bool written) { return written; }), "image table registration: the image_store_mip table was not bound as written storage elements");
+    require(TableBinding(*mipStore.result, DescriptorRole::ImageTable) == nullptr || TableBinding(*mipStore.result, DescriptorRole::ImageTable)->count == 0u, "image table registration: a dynamic-mip store-only table bound sampled elements");
+    auto multiMipDescriptor = TableT(texture.bytes.data(), TableFormat32UInt, TableType2D, 3u, 0u);
+    multiMipDescriptor[3] = (multiMipDescriptor[3] & ~(0xffu << 12u)) | (2u << 16u);
+    guest.heap[0] = multiMipDescriptor;
+    const auto multiMip = CompileTable(TableRequest(mipStoreCode, userData));
+    const auto* multiMipTable = TableBinding(*multiMip.result, DescriptorRole::ImageStorageTable);
+    const auto multiMipMap = TableMap(*multiMip.result);
+    const auto multiMipCodes = TableCodes(multiMipMap, 0u);
+    const auto multiMipFault = multiMipMap[Abi::TableHeader(0) + Abi::TableFault];
+    std::string multiMipGot = multiMipTable == nullptr ? "null" : ("count=" + std::to_string(multiMipTable->count) + " mips=[");
+    if (multiMipTable != nullptr) {
+        for (std::size_t i = 0; i < multiMipTable->imageMips.size(); ++i) {
+            if (i != 0u) multiMipGot += ',';
+            multiMipGot += std::to_string(multiMipTable->imageMips[i]);
+        }
+        multiMipGot += "] fault=" + std::to_string(multiMipFault);
     }
+    require((multiMipFault & Abi::PoisonFlag) == 0u && multiMipTable != nullptr && multiMipTable->count == 4u && multiMipTable->imageMips == std::vector<std::uint32_t>{0u, 1u, 2u, 0u} && multiMipMap.at(multiMipCodes.at(0u) + Abi::ImageRecordElement) == 0u && multiMipMap.at(multiMipCodes.at(1u) + Abi::ImageRecordElement) == 3u, ("image table registration: a three-mip image_store_mip table entry did not allocate three consecutive mip slots (" + multiMipGot + ")").c_str());
+    guest.heap[0] = TableT(texture.bytes.data(), TableFormat32_32UInt, TableType2D);
 
     const std::vector<std::uint32_t> compareCode{0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000030u, 0x7e200500u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0xf0fc0108u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
     auto compareRequest = TableRequest(compareCode, userData);
