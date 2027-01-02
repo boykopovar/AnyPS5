@@ -312,7 +312,9 @@ On the Configuration page, open **Controller buttons** to assign an SDL button t
 
 If you reload the same tab with unsaved edits, the input mapper offers to restore or discard its session draft. The draft stays in the browser tab and depends on session storage being available. Copy or download the INI to keep your configuration outside that tab.
 
-Use Native settings to edit values such as `MouseSensitivity` or `ToggleActions`. Leave a setting blank to inherit its value. The configurator validates settings and controller assignments and includes them in the preview, clipboard and downloaded file. Invalid or duplicate entries are reported with their line number.
+Open **Input settings** under **Configuration** to edit `MouseSensitivity`, `ToggleActions` and other settings. Leave a setting blank to inherit its value. The configurator validates settings and controller assignments and includes them in the preview, clipboard and downloaded file. On import, it reports the line number of each invalid or duplicate entry.
+
+Numeric fields accept the digits of the selected interface language, and fields that take decimals also accept its decimal separator. For example, with French selected, enter `1,5` for `MouseSensitivity` and the mapper exports `MouseSensitivity = 1.5`. In an INI file, use digits `0` through `9` and a decimal point; a decimal comma is an error.
 
 From the repository root, with Node.js 22 or later:
 
