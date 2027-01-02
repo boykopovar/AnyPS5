@@ -24,11 +24,20 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <span>
 #include <string>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
 
 namespace {
 
@@ -58,11 +67,13 @@ constexpr std::size_t PitchedDepthOffset = StoredDepthOffset + DepthSliceBytes *
 constexpr std::size_t DepthSlicePitch = DepthSliceBytes * 2u;
 constexpr std::size_t MippedDepthOffset = PitchedDepthOffset + DepthSlicePitch * Layers;
 constexpr std::size_t MippedDepthReservePerSlice = 8u * 1024u * 1024u;
-constexpr std::size_t BlockBytes = MippedDepthOffset + MippedDepthReservePerSlice * Layers;
+constexpr std::size_t FailedDepthOffset = MippedDepthOffset + MippedDepthReservePerSlice * Layers;
+constexpr std::size_t BlockBytes = FailedDepthOffset + DepthSliceBytes * Layers;
 constexpr std::size_t HtileSliceBytes = ((Side + 1023u) / 1024u) * ((Side + 511u) / 512u) * 32768u;
 constexpr std::size_t MippedHtileSliceBytes = 0x20000u;
 
 alignas(256) std::array<std::uint32_t, HtileSliceBytes * Layers / 4u> Htile{};
+alignas(256) std::array<std::uint32_t, HtileSliceBytes * Layers / 4u> FailedHtile{};
 alignas(256) std::array<std::uint32_t, MippedHtileSliceBytes * Layers / 4u> MippedHtile{};
 
 alignas(256) constexpr std::array<std::uint32_t, 10> VertexCode{
@@ -184,6 +195,8 @@ struct Pass {
     std::uint32_t depthHeight = Side;
     std::uint64_t htileBase = 0;
     std::uint64_t htileSlicePitch = 0;
+    VkFormat depthFormat = VK_FORMAT_D32_SFLOAT;
+    std::uint32_t depthSwizzle = 0;
 };
 
 void Draw(AgcDriver::VulkanDevice& device, std::uint64_t surface, const Pass& pass) {
@@ -222,10 +235,11 @@ void Draw(AgcDriver::VulkanDevice& device, std::uint64_t surface, const Pass& pa
     const std::uint64_t slicePitch = pass.slicePitch != 0 ? pass.slicePitch : DepthSliceBytes;
     const auto htileSlicePitch = pass.htileSlicePitch != 0 ? pass.htileSlicePitch : HtileSliceBytes;
     const auto htileAddress = pass.htileBase != 0 ? pass.htileBase + pass.slice * htileSlicePitch : AddressOf(Htile.data()) + pass.slice * HtileSliceBytes;
-    state.depth = AgcDriver::Graphics::DepthTarget{depthBase + pass.slice * slicePitch, 0, {pass.depthWidth, pass.depthHeight}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, pass.htiled ? htileAddress : 0u, false};
+    state.depth = AgcDriver::Graphics::DepthTarget{depthBase + pass.slice * slicePitch, 0, {pass.depthWidth, pass.depthHeight}, pass.depthFormat, 1.0f, 0, pass.htiled ? htileAddress : 0u, false};
     state.depth->firstSlice = pass.slice;
     state.depth->lastSlice = pass.slice + pass.layers - 1u;
     state.depth->layers = pass.layers;
+    state.depth->depthSwizzle = pass.depthSwizzle;
     state.depth->depthSlicePitch = static_cast<std::uint32_t>(pass.slicePitch);
     state.depth->htileSlicePitch = pass.htileSlicePitch;
     state.depthTest = pass.depthTest;
@@ -441,6 +455,61 @@ void MippedHtileSliceClear(AgcDriver::VulkanDevice& device, std::uint8_t* texels
     for (std::uint32_t slice = 0; slice < Layers; ++slice) Expect(device, AddressOf(texels), slice, slice == 4u ? Threads : 4u * (slice + 1u), "a mip 1 layered draw after an HTILE clear of depth slice 4 alone");
 }
 
+PFN_vkGetDeviceProcAddr OriginalProc = nullptr;
+PFN_vkCreateImageView OriginalCreateImageView = nullptr;
+VkImageViewType FailedViewType = VK_IMAGE_VIEW_TYPE_2D;
+std::uint32_t FailedViews = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* callbacks, VkImageView* view) {
+    if (info->viewType != FailedViewType) return OriginalCreateImageView(device, info, callbacks, view);
+    ++FailedViews;
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkCreateImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&CreateImageView);
+    return OriginalProc(device, name);
+}
+
+void FailedCreationKeepsClear(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    const auto depth = AddressOf(texels + FailedDepthOffset);
+    const auto htile = AddressOf(FailedHtile.data());
+    std::fill_n(reinterpret_cast<std::uint16_t*>(texels + FailedDepthOffset), DepthSliceBytes * Layers / 2u, std::uint16_t{0x4000});
+    AgcDriver::GuestMemory::CollectWrites(depth, DepthSliceBytes * Layers);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    FailedHtile.fill(0xffffffffu);
+    AgcDriver::Graphics::NoteHtileDepthClear(htile + 4u * HtileSliceBytes, HtileSliceBytes);
+    auto failing = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    OriginalProc = failing.deviceProc;
+    OriginalCreateImageView = failing.Function<PFN_vkCreateImageView>("vkCreateImageView");
+    failing.functions = nullptr;
+    failing.deviceProc = &Resolve;
+    AgcDriver::Graphics::DepthTarget target{depth, 0, {Side, Side}, VK_FORMAT_D16_UNORM, 1.0f, 0, htile, false};
+    target.lastSlice = Layers - 1u;
+    target.layers = Layers;
+    target.depthSlicePitch = DepthSliceBytes;
+    target.htileSlicePitch = HtileSliceBytes;
+    target.depthSwizzle = AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
+    for (const auto type : {VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY}) {
+        const std::string view = type == VK_IMAGE_VIEW_TYPE_2D ? "slice" : "array";
+        FailedViewType = type;
+        FailedViews = 0;
+        bool threw = false;
+        try {
+            static_cast<void>(AgcDriver::Graphics::DepthSurfaceView(failing, target, false));
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        Require(threw && FailedViews == 1u, "a layered depth target whose " + view + " view cannot be created made " + std::to_string(FailedViews) + " failed views and " + (threw ? "threw" : "did not throw"));
+    }
+    const std::array<float, Layers> unused{};
+    Quads(Layers, false, unused);
+    Draw(device, AddressOf(texels), {0, Layers, false, false, VK_COMPARE_OP_ALWAYS, FillPixelCode});
+    Quads(Layers, true, unused);
+    Draw(device, AddressOf(texels), {0, Layers, true, false, VK_COMPARE_OP_LESS, PassPixelCode, true, depth, DepthSliceBytes, Side, Side, htile, HtileSliceBytes, VK_FORMAT_D16_UNORM, target.depthSwizzle});
+    for (std::uint32_t slice = 0; slice < Layers; ++slice) Expect(device, AddressOf(texels), slice, slice == 4u ? Threads : 8u, "a layered draw after an HTILE clear of depth slice 4 and two failed creations of the layered target");
+}
+
 void Run(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     const auto surface = AddressOf(texels);
     DepthAddress = surface + SurfaceBytes;
@@ -486,6 +555,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     StoredSliceFill(device, texels);
     PitchedSlices(device, texels);
     MippedHtileSliceClear(device, texels);
+    FailedCreationKeepsClear(device, texels);
 }
 
 }

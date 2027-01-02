@@ -6933,7 +6933,6 @@ VkImageView layeredDepthView(const Context& context, const DepthTarget& target, 
     std::lock_guard gpu(GuestMemory::GpuMutex());
     for (const auto& slice : slices) settlePendingHtileClear(context, slice.address);
     std::unique_lock lock(surfacesMutex());
-    const auto cleared = takeClearedHtiles(slices);
     auto& groups = layeredDepths();
     const auto match = [&](bool drawable) {
         return std::find_if(groups.begin(), groups.end(), [&](const auto& group) {
@@ -6972,6 +6971,7 @@ VkImageView layeredDepthView(const Context& context, const DepthTarget& target, 
         found = std::prev(groups.end());
     }
     const auto& group = **found;
+    const auto cleared = takeClearedHtiles(slices);
     for (std::uint32_t layer = 0; layer < target.layers; ++layer) bindSurface(context, group.slices[layer], slices[layer], created, cleared[layer], htileCleared[layer], depthWritten, stencilTested, stencilWritten, group.slices);
     drawnDepths.assign(group.slices.begin(), group.slices.end());
     return group.view;

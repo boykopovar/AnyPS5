@@ -56,6 +56,15 @@ void Fail(std::string failure) {
     failures.push_back(std::move(failure));
 }
 
+unsigned timedCases = 0;
+unsigned skippedCases = 0;
+constexpr const char* NoWrappedAllocator = "the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds";
+
+void Skip(const std::string& what, const char* reason) {
+    ++skippedCases;
+    std::printf("%s: skipped, %s\n", what.c_str(), reason);
+}
+
 constexpr std::uint64_t HeldWrite = 0x7f0000000000ull;
 constexpr std::uint64_t OuterWrite = 0x7f0000010000ull;
 constexpr std::uint64_t InnerWrite = 0x7f0000020000ull;
@@ -109,6 +118,7 @@ struct ReleaseOnExit {
 
 template <typename Case>
 void Timed(const char* name, Case&& run) {
+    ++timedCases;
     const auto start = std::chrono::steady_clock::now();
     run();
     std::printf("%s: %.0f ms\n", name, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -352,7 +362,7 @@ void InFlightGrowth(const Graphics::Context& context) {
     std::printf("%s: submit %zu grew the list with %zu allocations, each failed in turn, %zu after the batch reached the GPU\n", what.c_str(), growth.submit, cases, failedAfterSubmit);
 #else
     static_cast<void>(context);
-    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+    Skip(what, NoWrappedAllocator);
 #endif
 }
 
@@ -939,7 +949,7 @@ void ProfiledWaitSweep(const Graphics::Context& context) {
     std::printf("%s: %zu allocations failed one at a time without ending the process\n", what.c_str(), cases);
 #else
     static_cast<void>(context);
-    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+    Skip(what, NoWrappedAllocator);
 #endif
 }
 
@@ -984,7 +994,7 @@ void FlipReadSweep(const Graphics::Context& context) {
     std::printf("%s: %zu allocations failed one at a time, each batch finished with its completion and left the label table\n", what.c_str(), cases);
 #else
     static_cast<void>(context);
-    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+    Skip(what, NoWrappedAllocator);
 #endif
 }
 
@@ -1053,7 +1063,7 @@ void CompletionReportSweep(const Graphics::Context& context, bool unaligned) {
 #else
     static_cast<void>(context);
     static_cast<void>(unaligned);
-    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+    Skip(what, NoWrappedAllocator);
 #endif
 }
 
@@ -1109,7 +1119,7 @@ void SampleSweep(const Graphics::Context& context, bool segments) {
             recorder.Activate();
             recorder.CountSamples();
             if (Graphics::RecorderTestAccess::SegmentMode(recorder) != segments) {
-                std::printf("%s: skipped, the device %s occlusion segments\n", what.c_str(), segments ? "has no" : "only takes");
+                Skip(what, segments ? "the device has no occlusion segments" : "the device only takes occlusion segments");
                 return;
             }
             if (segments) recorder.PrepareSampleSlot();
@@ -1132,7 +1142,7 @@ void SampleSweep(const Graphics::Context& context, bool segments) {
     std::printf("%s: %zu allocations failed one at a time without ending the process\n", what.c_str(), cases);
 #else
     static_cast<void>(context);
-    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+    Skip(what, NoWrappedAllocator);
 #endif
 }
 
@@ -1250,7 +1260,7 @@ void TeardownAfterFailedSync(const Graphics::Context& context, const Graphics::C
     const std::string what = std::string("a recorder destroyed after its sync failed") + (timeline ? ", with a timeline waiter" : ", with batch fences") + (samples ? ", counting occlusion segments" : "") + (lost ? ", the device lost" : ", the device idle succeeding");
     const auto outcome = HeldTeardown(context, probed, timeline, lost, samples);
     if (samples && !outcome.segmented) {
-        std::printf("%s: skipped, the device has no occlusion segments\n", what.c_str());
+        Skip(what, "the device has no occlusion segments");
         return;
     }
     if (!outcome.handshake) {
@@ -1451,7 +1461,8 @@ int main(int argc, char** argv) {
         }
         if (!ran) Fail("no test part is named " + part);
         for (const auto& failure : failures) std::cerr << failure << '\n';
-        return failures.empty() ? 0 : 1;
+        if (!failures.empty()) return 1;
+        return timedCases != 0 && skippedCases == timedCases ? VulkanTestSkipped : 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
