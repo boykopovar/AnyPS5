@@ -490,7 +490,7 @@ def source_data_definitions(text):
     return _source_data_definitions_joined(_join_continuations(text))
 
 
-def collect_unknowns():
+def collect_unknown_stubs():
     found = {}
     for path in source_files(PRX):
         try:
@@ -499,8 +499,13 @@ def collect_unknowns():
             raise ValueError(f"{path}: {error}") from error
         for nid, name in source_aliases(text):
             if "unknown" in name.lower():
-                found.setdefault(nid, "%s:%s" % (path.relative_to(ROOT).as_posix(), name))
-    return found
+                location = "%s:%s" % (path.relative_to(ROOT).as_posix(), name)
+                found.setdefault(nid, set()).add(location)
+    return {nid: sorted(locations) for nid, locations in found.items()}
+
+
+def collect_unknowns():
+    return {nid: locations[0] for nid, locations in collect_unknown_stubs().items()}
 
 
 def collect_real_names():
@@ -694,9 +699,9 @@ def report(argv):
     try:
         db = {} if requested_nids and not args.nid else load_db(db_path, offline=args.offline)
         if requested_nids:
-            unknowns = {nid: "<cli>" for nid in (args.nid or [])}
+            unknowns = {nid: ["<cli>"] for nid in (args.nid or [])}
         else:
-            unknowns = collect_unknowns()
+            unknowns = collect_unknown_stubs()
         real_names = collect_real_names() if unknowns else set()
     except (OSError, ValueError) as error:
         parser.error(str(error))
@@ -714,16 +719,20 @@ def report(argv):
                 status = "name-in-use"
             else:
                 status = "rename-ready"
-        rows.append({"nid": nid, "stub": unknowns[nid],
+        rows.append({"nid": nid, "stub": unknowns[nid][0], "stubs": unknowns[nid],
                      "suggestion": suggestion, "status": status})
 
     if args.json:
         print(json.dumps({"db_entries": len(db), "rows": rows}, indent=1))
     else:
-        print("%-12s %-40s %-12s %s" % ("NID", "STUB", "STATUS", "SUGGESTION"))
+        print("%-12s %-12s %-40s %s" % ("NID", "STATUS", "STUB LOCATION", "SUGGESTION"))
         for row in rows:
-            print("%-12s %-40s %-12s %s" % (
-                row["nid"], row["stub"][:40], row["status"], row["suggestion"]))
+            for index, stub in enumerate(row["stubs"]):
+                print("%-12s %-12s %s%s" % (
+                    row["nid"] if index == 0 else "",
+                    row["status"] if index == 0 else "",
+                    stub,
+                    "  " + row["suggestion"] if index == 0 and row["suggestion"] else ""))
         print("%d unknowns, %d suggestions (%d names already in use)" % (
             len(rows), sum(1 for r in rows if r["suggestion"]),
             sum(1 for r in rows if r["status"] == "name-in-use")))

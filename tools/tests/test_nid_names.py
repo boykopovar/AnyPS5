@@ -404,7 +404,7 @@ class NidArgumentTests(unittest.TestCase):
                                 contextlib.redirect_stdout(io.StringIO()) as output, \
                                 contextlib.redirect_stderr(io.StringIO()) as error, \
                                 patch.object(nid_names, "load_db", return_value={}) as database, \
-                                patch.object(nid_names, "collect_unknowns", return_value={}) as sources, \
+                                patch.object(nid_names, "collect_unknown_stubs", return_value={}) as sources, \
                                 patch.object(nid_names, "collect_real_names", return_value=set()) as definitions:
                             with self.assertRaises(SystemExit) as exited:
                                 nid_names.main([*arguments, "--json"])
@@ -420,7 +420,7 @@ class NidArgumentTests(unittest.TestCase):
             with self.subTest(nid=nid):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error, \
                         patch.object(nid_names, "load_db", return_value={}) as database, \
-                        patch.object(nid_names, "collect_unknowns") as sources, \
+                        patch.object(nid_names, "collect_unknown_stubs") as sources, \
                         patch.object(nid_names, "collect_real_names", return_value=set()), \
                         self.assertRaises(SystemExit) as exited:
                     nid_names.main(["--nid=" + nid, "--json"])
@@ -446,6 +446,7 @@ class NidArgumentTests(unittest.TestCase):
             self.assertEqual(nid_names.main(["--nid=AAAAAAAAAA+", "--json"]), 0)
         row, = json.loads(output.getvalue())["rows"]
         self.assertEqual((row["nid"], row["status"]), ("AAAAAAAAAA+", "unknown"))
+        self.assertEqual((row["stub"], row["stubs"]), ("<cli>", ["<cli>"]))
 
     def test_nid_with_library_module_suffix_matches_the_bare_nid(self):
         results = []
@@ -745,8 +746,8 @@ class SourceCollectionTests(unittest.TestCase):
         text = text_result.stdout.decode("utf-8")
         self.assertIn(f"{stub_nid}  ", text)
         self.assertIn(f"{implementation_nid}  ", text)
-        self.assertIn("name-in-use  scePadPending", text)
-        self.assertIn("name-in-use  scePadImplemented", text)
+        self.assertIn("name-in-use  core/libs/prx/libSceExample/Export.cpp:exampleUnknown00  scePadPending", text)
+        self.assertIn("name-in-use  core/libs/prx/libSceExample/Export.cpp:exampleUnknown01  scePadImplemented", text)
         self.assertEqual(text.count("name-in-use"), 2)
         self.assertIn("2 names already in use", text)
 
@@ -946,7 +947,7 @@ auto example = "APS5_ASM_FUNCTION(\"sceQuoted_nid_postfix\")";
         cache = self.root / "aerolib.csv"
         cache.write_text("AAAAAAAAAAA example\n", encoding="utf-8")
         output = io.StringIO()
-        with patch.object(sys, "argv", ["nid_names.py", "--db", str(cache), "--nid", "--json"]), patch.object(nid_names, "collect_unknowns", side_effect=AssertionError("unexpected tree scan")), contextlib.redirect_stdout(output):
+        with patch.object(sys, "argv", ["nid_names.py", "--db", str(cache), "--nid", "--json"]), patch.object(nid_names, "collect_unknown_stubs", side_effect=AssertionError("unexpected tree scan")), contextlib.redirect_stdout(output):
             self.assertEqual(nid_names.main(), 0)
         self.assertEqual(json.loads(output.getvalue())["rows"], [])
 
@@ -954,7 +955,7 @@ auto example = "APS5_ASM_FUNCTION(\"sceQuoted_nid_postfix\")";
         cache = self.root / "aerolib.csv"
         cache.write_text("AAAAAAAAAAA example\n", encoding="utf-8")
         arguments = ["nid_names.py", "--db", str(cache), "--ni", "--json"]
-        with patch.object(sys, "argv", arguments), patch.object(nid_names, "collect_unknowns", side_effect=AssertionError("unexpected aliases scan")), patch.object(nid_names, "collect_real_names", side_effect=AssertionError("unexpected definitions scan")), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(sys, "argv", arguments), patch.object(nid_names, "collect_unknown_stubs", side_effect=AssertionError("unexpected aliases scan")), patch.object(nid_names, "collect_real_names", side_effect=AssertionError("unexpected definitions scan")), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(nid_names.main(), 0)
 
     def test_literals_and_digit_separators_keep_following_definitions(self):
@@ -1004,6 +1005,31 @@ int APS5_VABI sceReal() { return 0; }
     def test_spliced_line_comment_and_macro_tokens(self):
         self.write_source('// continued \\\nAPS5_EXPORT("AAAAAAAAAAA", exampleUnknown00);\nAPS5_EX\\\nPORT("BBBBBBBBBBB", exampleUnknown01);\n')
         self.assertEqual(nid_names.collect_unknowns(), {"BBBBBBBBBBB": "core/libs/prx/libSceExample/Export.cpp:exampleUnknown01"})
+
+    def test_shared_unknown_nid_reports_all_distinct_stub_locations(self):
+        nid = "AAAAAAAAAAA"
+        first = self.write_source(
+            f'APS5_EXPORT("{nid}", OneUnknown);\nAPS5_EXPORT("{nid}", OneUnknown);\n')
+        second = self.write_source(f'APS5_EXPORT("{nid}", TwoUnknown);\n', "../libSceExample2/Export.cpp")
+        expected = [
+            f"{first.relative_to(self.root).as_posix()}:OneUnknown",
+            f"{second.resolve().relative_to(self.root.resolve()).as_posix()}:TwoUnknown",
+        ]
+        with patch.object(nid_names, "load_db", return_value={}), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(nid_names.main(["--json"]), 0)
+        rows = json.loads(output.getvalue())["rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["stub"], expected[0])
+        self.assertEqual(rows[0]["stubs"], expected)
+
+        output = io.StringIO()
+        with patch.object(nid_names, "load_db", return_value={}), contextlib.redirect_stdout(output):
+            self.assertEqual(nid_names.main([]), 0)
+        text = output.getvalue()
+        self.assertIn(expected[0], text)
+        self.assertIn(expected[1], text)
+        self.assertEqual(text.count(nid), 1)
+        self.assertIn("1 unknowns, 0 suggestions", text)
 
     def test_main_reconfigures_streams(self):
         class Stream:
