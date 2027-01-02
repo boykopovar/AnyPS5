@@ -81,8 +81,8 @@ inline void AddPage(Records& records, std::uint64_t address, const Page& page) {
     ++uses->second;
 }
 
-template <class MapRun>
-void MapScattered(Records& records, std::uint64_t address, std::uint64_t bytes, std::int32_t type, std::int32_t protection, MapRun&& mapRun) {
+template <class MapRun, class Publish>
+void MapScattered(Records& records, std::uint64_t address, std::uint64_t bytes, std::int32_t type, std::int32_t protection, MapRun&& mapRun, Publish&& publish) {
     std::uint64_t free = 0;
     for (const auto& [offset, size] : records.pool) free += size;
     if (free < bytes) throw std::runtime_error("AMM: no free run of " + std::to_string(bytes) + " bytes in the direct memory given to the mapper");
@@ -125,8 +125,13 @@ void MapScattered(Records& records, std::uint64_t address, std::uint64_t bytes, 
     } else {
         for (const auto run : runs) records.pool.erase(run);
     }
-    records.pages.merge(stagedPages);
+    publish([&] { records.pages.merge(stagedPages); });
     records.pooledUses.merge(stagedUses);
+}
+
+template <class MapRun>
+void MapScattered(Records& records, std::uint64_t address, std::uint64_t bytes, std::int32_t type, std::int32_t protection, MapRun&& mapRun) {
+    MapScattered(records, address, bytes, type, protection, std::forward<MapRun>(mapRun), [](auto&& change) { change(); });
 }
 
 }

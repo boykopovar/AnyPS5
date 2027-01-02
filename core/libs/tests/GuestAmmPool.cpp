@@ -95,6 +95,24 @@ void TestScatteredMap() {
     RequireConsistent(records);
 }
 
+void TestPagesPublishedOnce() {
+    auto records = Fragmented();
+    const auto pagesBefore = records.pages.size();
+    std::size_t mapped = 0;
+    std::size_t published = 0;
+    AmmPool::MapScattered(records, address, 3 * page, 1, 3, [&](std::uint64_t, std::uint64_t, std::uint64_t) {
+        ++mapped;
+        Require(published == 0 && records.pages.size() == pagesBefore);
+    }, [&](auto&& change) {
+        Require(mapped == 3 && records.pages.size() == pagesBefore);
+        ++published;
+        change();
+        Require(records.pages.size() == pagesBefore + 3);
+    });
+    Require(published == 1);
+    RequireConsistent(records);
+}
+
 void TestSplitRun() {
     AmmPool::Records records;
     records.pool.emplace(0, page);
@@ -346,6 +364,7 @@ void TestReturnPagesCoalesceAndZeroBytes() {
 int main() {
     try {
         TestScatteredMap();
+        TestPagesPublishedOnce();
         TestSplitRun();
         TestSplitRunWithRemainder();
         TestWholeRunBeforeScattering();
