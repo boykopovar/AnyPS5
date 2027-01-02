@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <unordered_set>
 
 namespace {
@@ -33,12 +34,35 @@ bool WriteControlState(GuestOnce* control, std::int32_t state) {
     return copied;
 }
 
+struct WaitStateLock {
+    std::mutex& mutex;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+};
+
 struct RunningControl {
     GuestOnce* control;
 
     ~RunningControl() {
         {
-            std::lock_guard lock(onceMutex);
+            WaitStateLock stateLock{onceMutex};
+            std::lock_guard lock(stateLock);
             runningControls.erase(control);
         }
         onceChanged.NotifyAll();
@@ -46,9 +70,22 @@ struct RunningControl {
 };
 
 bool FinishControl(GuestOnce* control, std::int32_t state) {
-    const RunningControl running{control};
-    std::lock_guard lock(onceMutex);
-    return WriteControlState(control, state);
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral;
+    deferral.emplace();
+#endif
+    bool written = false;
+    {
+        const RunningControl running{control};
+        WaitStateLock stateLock{onceMutex};
+        std::lock_guard lock(stateLock);
+        written = WriteControlState(control, state);
+    }
+#ifndef _WIN32
+    deferral.reset();
+    TimedWait::DeliverDeferred();
+#endif
+    return written;
 }
 
 void APS5_VABI ResetOnce(void* control) {
@@ -59,7 +96,8 @@ void APS5_VABI ResetOnce(void* control) {
 extern "C" int APS5_VABI pthread_once_nid_postfix(
     GuestOnce* control, void (APS5_VABI *initialize)()) {
     if (!control || !initialize) return 22;
-    std::unique_lock lock(onceMutex);
+    WaitStateLock stateLock{onceMutex};
+    std::unique_lock lock(stateLock);
     onceChanged.Wait(lock, [&] {
         return !runningControls.contains(control);
     });
@@ -80,12 +118,12 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
         runningControls.erase(control);
         GuestFault_nid_no_patch(__func__);
     }
-    lock.unlock();
-    // Initializers may initialize other once controls. Never run guest code
-    // under the shared lock. The lock publishes all initializer writes.
     CleanupHandler reset{};
     void* const mark = ThreadCancel::CleanupMark();
     __pthread_cleanup_push_imp_nid_postfix(ResetOnce, control, &reset);
+    lock.unlock();
+    // Initializers may initialize other once controls. Never run guest code
+    // under the shared lock. The lock publishes all initializer writes.
 
     try {
         initialize();
