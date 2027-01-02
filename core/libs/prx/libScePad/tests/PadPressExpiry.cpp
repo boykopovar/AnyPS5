@@ -369,6 +369,71 @@ void CheckCommandTimestamps() {
         }
         std::fprintf(stderr, "\n");
     }
+
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    constexpr unsigned left = 0x200000, right = 0x400000;
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 2 4\n0 100 %u\n100 100 %u\n200 50 %u\n300 50 %u\n",
+        left, left | Circle, left | right, left);
+    std::fclose(file);
+    nowUs += 100000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    Publish(0, 0, 0, true);
+    nowUs += 10000;
+    Pad::ReadState();
+    Publish(0);
+    const auto check = [](const char* label, unsigned buttons, unsigned x) {
+        const auto data = Pad::ReadState();
+        if (data.buttons != buttons || data.touch_data_touch_num != (x != 0) || data.touch_data_touch0_x != x) {
+            ++failures;
+            std::fprintf(stderr, "%s: buttons %x contacts %u x %u\n", label, data.buttons,
+                data.touch_data_touch_num, data.touch_data_touch0_x);
+        }
+    };
+    nowUs += 10000;
+    check("held half after dialog", 0, 0);
+    nowUs += 90000;
+    check("adjacent hold with fresh button", Circle, 0);
+    nowUs += 100000;
+    check("fresh opposite half", TouchPad, kTouchPadWidth * 3 / 4);
+    nowUs += 100000;
+    check("new press after unsampled gap", TouchPad, kTouchPadWidth / 4);
+
+    Begin();
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 3 2\n10 30 %u\n100 50 %u\n", left, left);
+    std::fclose(file);
+    nowUs += 100000;
+    const auto origin3 = nowUs;
+    Expect("arm separated touches", 0);
+    nowUs += 20000;
+    Publish(Circle);
+    nowUs += 10000;
+    Publish(0);
+    nowUs += 5000;
+    if (Pad::Read(samples, 1) != 1 || samples[0].timestamp != origin3 + 10000 || samples[0].buttons != TouchPad) {
+        ++failures;
+        std::fprintf(stderr, "first touch missing before capture\n");
+    }
+    nowUs = origin3 + 110000;
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    const int queued = Pad::Read(samples, 8);
+    for (int i = 0; i < 2; ++i) {
+        if (queued <= i || samples[i].timestamp != origin3 + 20000 + i * 10000 ||
+            samples[i].buttons != (TouchPad | (i == 0 ? Circle : 0u)) ||
+            samples[i].touch_data_touch_num != 1 || samples[i].touch_data_touch0_x != kTouchPadWidth / 4) {
+            ++failures;
+            std::fprintf(stderr, "earlier touch lost from queued sample %d\n", i);
+        }
+    }
 }
 
 void CheckMixedDialog() {
