@@ -995,7 +995,9 @@ private:
     bool overlaps(std::uint64_t address, std::size_t bytes) const;
     bool pendingUnitsOverlap(std::uint64_t address, std::size_t bytes) const;
     bool pendingOverlapsRange(std::uint64_t address, std::size_t bytes) const;
-    static bool trapReadsAtLabel(const StorageTexture* texture);
+    static bool trapReadsAtLabel(const StorageTexture* texture, bool* eager = nullptr);
+    static std::size_t storeEagerOrTrap(const std::vector<std::pair<std::uint64_t, std::size_t>>& eager, const char* reason);
+    static bool trapResidentReads(std::uint64_t address, std::size_t bytes);
     // Whether the image is live (not released) and overlaps the fill: the test that gives ClassifyFill
     // its overlapping images, and that NoteKeysFill and ClearByKeysFill use to bound the key match.
     bool overlapsLive(std::uint64_t address, std::size_t bytes) const;
@@ -1140,6 +1142,7 @@ private:
     mutable std::atomic<bool> holdsTakenTraps{false};
     mutable std::vector<std::shared_ptr<const SharedReadTrap>> takenReadTraps;
     mutable std::uint64_t readTrapGeneration = 0;
+    std::atomic<std::uint64_t> writeBacksRecorded{0};
     bool drawnWhole = false;
     bool drawingTarget = false;
     bool pendingFromOthers = false;
