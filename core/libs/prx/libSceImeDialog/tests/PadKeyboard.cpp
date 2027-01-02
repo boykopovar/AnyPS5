@@ -222,9 +222,23 @@ void symbols() {
     key.state.cursorColumn = 5;
     check(key.SelectedLabel() == u"€", "the currency key follows the Euro default");
     Driver dollar({true, false, PadKeyboardFamily::Symbols, PadKeyboardCase::Lower, PadKeyboardCurrencyFor(0x4), 0});
+    dollar.Step(0);
     dollar.state.cursorRow = 3;
     dollar.state.cursorColumn = 5;
-    check(dollar.SelectedLabel() == u"$", "US English puts the dollar in the currency key");
+    check(dollar.SelectedLabel() == u"$" && dollar.Press(PadButtonCross).text == u"$", "US English puts the dollar in the currency key");
+    dollar.Press(PadButtonLeft);
+    check(dollar.SelectedLabel() == u"€" && dollar.Press(PadButtonCross).text == u"€", "the adjacent key still types the euro for US English");
+
+    Driver pound({true, false, PadKeyboardFamily::Symbols, PadKeyboardCase::Lower, PadKeyboardCurrencyFor(0x40000), 0});
+    pound.Step(0);
+    pound.state.cursorRow = 3;
+    pound.state.cursorColumn = 5;
+    check(pound.Press(PadButtonCross).text == u"£", "UK English puts the pound in the currency key");
+    pound.state.cursorRow = 2;
+    pound.state.cursorColumn = 9;
+    pound.Press(PadButtonCross);
+    pound.state.cursorColumn = 1;
+    check(pound.SelectedLabel() == u"€" && pound.Press(PadButtonCross).text == u"€", "the second page still types the euro for UK English");
     check(PadKeyboardCurrencyFor(0x4000 | 0x4) == PadKeyboardCurrency::Won && PadKeyboardCurrencyFor(0x2000) == PadKeyboardCurrency::Yen && PadKeyboardCurrencyFor(0x40000) == PadKeyboardCurrency::Pound, "the currency follows the supported languages");
 }
 
