@@ -1036,6 +1036,19 @@ bool GuestArenaStoreGuarded_nid_no_patch(std::uintptr_t destination, const void*
     return GuardedStore(destination, source, bytes) == 0;
 }
 
+bool GuestArenaStoreUntracked_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
+    constexpr std::size_t pageBytes = 4096;
+    if (bytes == 0 || bytes > pageBytes || bytes > std::numeric_limits<std::uintptr_t>::max() - destination) return false;
+    if (OwnedByGuest(destination, 1) || OwnedByGuest(destination + bytes - 1, 1)) return false;
+    return WindowsMappings::StoreBetweenPointerImports([&] {
+        Hooks::PrepareHostWrite(reinterpret_cast<const void*>(destination), bytes);
+        const auto token = GuestArenaBeginWrite_nid_no_patch(destination, bytes, true, nullptr);
+        const bool stored = GuestArenaStoreGuarded_nid_no_patch(destination, source, bytes);
+        GuestArenaEndWrite_nid_no_patch(token);
+        return stored;
+    });
+}
+
 bool GuestArenaRecoverWrite_nid_no_patch(EXCEPTION_POINTERS* exception) {
     const auto* record = exception->ExceptionRecord;
     const auto code = record->ExceptionCode;

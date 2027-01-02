@@ -571,14 +571,14 @@ public:
         auto spans = pointerImportSpans(address, end);
         if (hostStoresOverlap(spans)) return false;
         openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans), fence});
-        if (!fence) return true;
         try {
-            fencePages(address, end);
+            if (fence) fencePages(address, end);
         } catch (...) {
             openPointerImports.pop_back();
             pointerImportsDone.notify_all();
             throw;
         }
+        pointerImports.state.fetch_add(PointerImportBegun, std::memory_order_seq_cst);
         return true;
     }
 
@@ -590,8 +590,17 @@ public:
         if (found == openPointerImports.rend()) return;
         const bool fence = found->fence;
         openPointerImports.erase(std::next(found).base());
+        pointerImports.state.fetch_sub(PointerImportOpen, std::memory_order_seq_cst);
         pointerImportsDone.notify_all();
         if (fence) unfencePages(address, end);
+    }
+
+    template <typename TStore>
+    static bool StoreBetweenPointerImports(TStore store) {
+        const auto before = pointerImports.state.load(std::memory_order_acquire);
+        if (static_cast<std::uint32_t>(before) != 0 || !store()) return false;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return pointerImports.state.load(std::memory_order_acquire) == before;
     }
 
     static std::vector<bool> TouchedPages(std::uintptr_t start, std::size_t pages, void* const* written, std::size_t count) {
@@ -1208,6 +1217,13 @@ private:
     static constexpr std::uint8_t ArmFaultLimit = 4;
     static constexpr std::size_t ArmedBlockLimit = std::size_t{1} << 20;
 
+    struct alignas(64) PointerImports {
+        std::atomic<std::uint64_t> state;
+    };
+    static constexpr std::uint64_t PointerImportOpen = 1;
+    static constexpr std::uint64_t PointerImportBegun = (std::uint64_t{1} << 32) + PointerImportOpen;
+
+    static inline PointerImports pointerImports;
     static inline std::atomic<bool (*)()> armGate{nullptr};
     static inline std::atomic<void (*)(std::uintptr_t)> armHook{nullptr};
 

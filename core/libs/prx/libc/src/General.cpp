@@ -1618,11 +1618,15 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     const auto start = reinterpret_cast<std::uintptr_t>(destination);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
     const RestoreErrno restore;
+#ifdef _WIN32
+    const bool onHostStack = OnHostStack(start, bytes);
+    if (onHostStack && GuestArena::GuestArenaStoreUntracked_nid_no_patch(start, source, bytes)) return true;
+#endif
     const GuestArena::HostWrite guard(destination, bytes);
     if (!guard.Open()) return false;
 #ifdef _WIN32
     if (GuestArena::GuestArenaStoreOwned_nid_no_patch(start, source, bytes)) return true;
-    if (OnHostStack(start, bytes) && GuestArena::GuestArenaStoreGuarded_nid_no_patch(start, source, bytes)) return true;
+    if (onHostStack && GuestArena::GuestArenaStoreGuarded_nid_no_patch(start, source, bytes)) return true;
     auto* target = static_cast<std::uint8_t*>(destination);
     const auto* from = static_cast<const std::uint8_t*>(source);
     for (auto address = start; address < start + bytes;) {
