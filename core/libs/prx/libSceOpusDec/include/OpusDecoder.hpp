@@ -260,8 +260,9 @@ public:
         const auto value = arguments.value;
         auto* output = arguments.output;
         const auto get = [&](std::int32_t current) {
-            if (!output) return error(13);
-            *output = current;
+            if (!output || !GuestWritable_nid_no_patch(output, sizeof(*output)) ||
+                !GuestCopyOut_nid_no_patch(output, &current, sizeof(current)))
+                return error(13);
             return 0;
         };
         switch (request) {
@@ -291,8 +292,13 @@ public:
             auto* second = arguments.second;
             if (!output || !second) return error(13);
             if (decoder.decoded) NotImplemented_nid_no_patch(__func__);
-            *output = 0;
-            *second = 0;
+            if (!GuestWritable_nid_no_patch(output, sizeof(*output)) ||
+                !GuestWritable_nid_no_patch(second, sizeof(*second)))
+                return error(13);
+            const std::int32_t zero = 0;
+            if (!GuestCopyOut_nid_no_patch(output, &zero, sizeof(zero)) ||
+                !GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero)))
+                return error(13);
             return 0;
         }
         }
