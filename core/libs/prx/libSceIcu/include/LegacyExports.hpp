@@ -80,7 +80,8 @@ int APS5_VABI _ZN6icu_6810UnicodeSet10setPatternEPKDsi_nid_postfix();
 int APS5_VABI _ZNK6icu_686Locale16getDisplayScriptERKS0_RNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI _ZN6icu_6813ResourceTableC2EPKtPKiS2_PKjiRKNS_14ResourceTracerE_nid_postfix();
 int APS5_VABI _ZN6icu_6820CheckedArrayByteSink5ResetEv_nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEPKDsiiii_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEPKDsiiii_nid_postfix(const void* self, const char16_t* pattern, std::int32_t offset, std::int32_t count,
+    std::int32_t start, std::int32_t length);
 int APS5_VABI _ZNK6icu_6810ICUService6getKeyERNS_13ICUServiceKeyEPNS_13UnicodeStringEPKNS_17ICUServiceFactoryER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6812ResourceSinkD0Ev_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_1Zjsilgzlps_nid_no_patch();
@@ -381,7 +382,7 @@ int APS5_VABI _ZNK6icu_6810CharString6lengthEv_nid_postfix();
 int APS5_VABI _ZNK6icu_6816ReorderingBuffer9getLastCCEv_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_Equprw_minus_ihwk_nid_no_patch();
 int APS5_VABI _ZN6icu_6810UCharsTrie4stopEv_nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeString7indexOfEDs();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString7indexOfEDs(const void* self, char16_t unit);
 int APS5_VABI _ZNK6icu_6810ICUService14getDisplayNameERKNS_13UnicodeStringERS1_RKNS_6LocaleE_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_FLdhwv6GhXc_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_FPfmwCfcBV4_nid_no_patch();
