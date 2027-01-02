@@ -483,19 +483,29 @@ function droppedInput(item) {
   return { name: file.name, file };
 }
 
+async function readEntry(entry, read) {
+  try {
+    return await new Promise(read);
+  } catch (error) {
+    const name = entry.fullPath.slice(1);
+    throw localizedError(() => translate(locale, "errorPrefixed", { name, message: error.message || error.name }));
+  }
+}
+
 async function readFolder(folder, active) {
   const files = [];
   const folders = [folder];
   while (folders.length) {
-    const reader = folders.pop().createReader();
+    const directory = folders.pop();
+    const reader = directory.createReader();
     let entries;
     do {
-      entries = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      entries = await readEntry(directory, (resolve, reject) => reader.readEntries(resolve, reject));
       if (!active()) return null;
       folders.push(...entries.filter(entry => entry.isDirectory));
       files.push(...await Promise.all(entries.filter(entry => entry.isFile).map(async entry => ({
         path: entry.fullPath.slice(1),
-        file: await new Promise((resolve, reject) => entry.file(resolve, reject))
+        file: await readEntry(entry, (resolve, reject) => entry.file(resolve, reject))
       }))));
       if (!active()) return null;
     } while (entries.length);
@@ -554,7 +564,7 @@ async function selectInputs(inputs) {
     loadReleaseInfo();
   } catch (error) {
     if (currentWorker && currentWorker !== worker) return;
-    await fail(error.message);
+    await fail(error);
   }
 }
 

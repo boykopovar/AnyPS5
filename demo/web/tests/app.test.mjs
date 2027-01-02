@@ -192,9 +192,26 @@ test("a dropped folder that cannot be read reports the cause and permits retry",
   await setImmediate();
   assert.equal(workers[0].terminated, true);
   assert.equal(get("error").hidden, false);
-  assert.equal(get("error").children[0].textContent, "file is gone");
+  assert.equal(get("error").children[0].textContent, "app/eboot.bin: file is gone");
   drop(get, [droppedFile("replacement.zip")]);
   assert.equal(workers[1].messages[0].inputs[0].name, "replacement.zip");
+});
+
+test("a failed directory listing names the nested folder in the error and report", async t => {
+  const { get, workers } = await setup(t, "drop-unreadable-directory");
+  selectLanguage(get, "fr");
+  const nested = folderEntry("/app/data", []);
+  nested.createReader = () => ({
+    readEntries: (_resolve, reject) => reject(new DOMException("Unavailable", "NotReadableError"))
+  });
+  drop(get, [droppedFolder(folderEntry("/app", [[fileEntry("/app/eboot.bin"), nested]]))]);
+  await setImmediate();
+  const message = translate("fr", "errorPrefixed", { name: "app/data", message: "Unavailable" });
+  assert.equal(get("error").children[0].textContent, message);
+  assert.ok(get("error").children[1].children[1].textContent.includes(message));
+  assert.deepEqual(workers[0].messages, []);
+  selectLanguage(get, "en");
+  assert.equal(get("error").children[0].textContent, translate("en", "errorPrefixed", { name: "app/data", message: "Unavailable" }));
 });
 
 async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]) {
