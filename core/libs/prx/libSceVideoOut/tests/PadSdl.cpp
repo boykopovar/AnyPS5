@@ -217,15 +217,41 @@ void HandOff(PadInput& padInput, const DisplayWindow& window, int device) {
             focused(gameplayHeld ? 1 : 0);
             left(true);
             focused(0);
-            left(false);
 
             button(SDL_CONTROLLER_BUTTON_A, true);
             chosen = ModalDialogNoButton;
             Require(ModalDialogPoll_nid_postfix(chosen) == ModalDialogState::Answered && chosen == 0);
+
+            Require(ModalDialogOpen_nid_postfix(request));
             button(SDL_CONTROLLER_BUTTON_A, false);
+            focused(1);
+            left(false);
+            left(true);
+            focused(0);
+            left(false);
             ModalDialogReset_nid_postfix();
         }
     }
+
+    constexpr std::uint32_t Left = 0x0080;
+    button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, true);
+    Require((Pad::ReadState(0).buttons & (Left | Intercepted)) == Left);
+    Require(ModalDialogOpen_nid_postfix(request));
+    UpdateWithReports(padInput, window);
+    Require(Pad::ReadState(0).buttons == Intercepted);
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    chosen = ModalDialogNoButton;
+    Require(ModalDialogPoll_nid_postfix(chosen) == ModalDialogState::Answered && chosen == 1);
+    for (int update = 0; update < 3; ++update) {
+        UpdateWithReports(padInput, window);
+        Require((Pad::ReadState(0).buttons & (Left | Cross | Intercepted)) == 0);
+    }
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, false);
+    button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, true);
+    Require((Pad::ReadState(0).buttons & (Left | Intercepted)) == Left);
+    button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, false);
+    ModalDialogReset_nid_postfix();
     ModalDialogSetPresenter_nid_postfix(false);
 }
 

@@ -884,16 +884,14 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     slots[slot].intercepted = imeCaptures || ModalDialogCapturesInput_nid_postfix();
     if (slot == 0) {
         constexpr std::uint32_t directions = 0x00F0;
+        const auto activeDirections = state.buttons & directions;
         const int stick = ModalDialogStickDirection(state.sticks[0]);
-        if (!slots[slot].intercepted || imeCaptures) {
-            heldModalDirections = state.buttons & directions;
-            heldModalStick = stick;
-        } else {
-            heldModalDirections &= state.buttons;
+        if (slots[slot].intercepted && !imeCaptures) {
             state.buttons &= ~heldModalDirections;
-            if (stick != heldModalStick) heldModalStick = 0;
-            if (heldModalStick != 0) state.sticks[0] = 128;
+            if (stick != 0 && stick == heldModalStick) state.sticks[0] = 128;
         }
+        heldModalDirections = activeDirections;
+        heldModalStick = stick;
     }
     if (slots[slot].intercepted) {
         if (slot == 0) PadApplyInjectedInput_nid_postfix(&state);
