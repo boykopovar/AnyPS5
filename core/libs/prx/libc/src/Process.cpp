@@ -211,7 +211,7 @@ void StartExit() {
 
 extern "C" {
 
-[[noreturn]] static void TerminateWithCaller(int code, void* caller) {
+[[noreturn]] void LibcTerminateFrom_nid_no_patch(int code, void* caller) {
     static const bool trace = std::getenv("APS5_TRACE_EXIT") != nullptr;
     if (trace) {
         std::fprintf(stderr, "[libc] _Exit(%d) called from %p\n", code, caller);
@@ -220,12 +220,21 @@ extern "C" {
     LibcTerminate_nid_no_patch(code);
 }
 
+[[noreturn]] void LibcExitFrom_nid_no_patch(int code, void* caller) {
+    static const bool trace = std::getenv("APS5_TRACE_EXIT") != nullptr;
+    if (trace) {
+        std::fprintf(stderr, "[libc] exit(%d) called from %p\n", code, caller);
+        std::fflush(stderr);
+    }
+    LibcExit_nid_no_patch(code);
+}
+
 [[noreturn]] void APS5_VABI _Exit_nid_no_patch(int code) {
-    TerminateWithCaller(code, __builtin_return_address(0));
+    LibcTerminateFrom_nid_no_patch(code, __builtin_return_address(0));
 }
 
 [[noreturn]] void APS5_VABI _Exit_nid_postfix(int code) {
-    TerminateWithCaller(code, __builtin_return_address(0));
+    LibcTerminateFrom_nid_no_patch(code, __builtin_return_address(0));
 }
 
 [[noreturn]] void LibcTerminate_nid_no_patch(int code) {
@@ -281,19 +290,14 @@ bool LibcExitStarted_nid_no_patch() {
 }
 
 void APS5_VABI exit_nid_postfix(int code) {
-    static const bool trace = std::getenv("APS5_TRACE_EXIT") != nullptr;
-    if (trace) {
-        std::fprintf(stderr, "[libc] exit(%d) called from %p\n", code, __builtin_return_address(0));
-        std::fflush(stderr);
-    }
-    LibcExit_nid_no_patch(code);
+    LibcExitFrom_nid_no_patch(code, __builtin_return_address(0));
 }
 
 [[noreturn]] void APS5_VABI catchReturnFromMain_nid_postfix(int status) {
     LibcExit_nid_no_patch(status);
 }
 
-[[noreturn]] static void AbortWithCaller(void* caller) {
+[[noreturn]] void LibcAbortFrom_nid_no_patch(void* caller) {
     LibcRunEndFlush_nid_no_patch();
     std::fprintf(stderr, "[libc] abort() called from %p\n", caller);
     std::fflush(nullptr);
@@ -307,13 +311,13 @@ void APS5_VABI exit_nid_postfix(int code) {
 ) {
     (void)arg0; (void)arg1; (void)arg2;
     (void)arg3; (void)arg4; (void)arg5;
-    AbortWithCaller(__builtin_return_address(0));
+    LibcAbortFrom_nid_no_patch(__builtin_return_address(0));
 }
 
 [[noreturn]] void APS5_VABI abort_nid_postfix(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5) {
     (void)arg0; (void)arg1; (void)arg2;
     (void)arg3; (void)arg4; (void)arg5;
-    AbortWithCaller(__builtin_return_address(0));
+    LibcAbortFrom_nid_no_patch(__builtin_return_address(0));
 }
 
 int* APS5_VABI libc_error_nid_postfix() {
